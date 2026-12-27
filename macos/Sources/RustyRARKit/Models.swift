@@ -93,6 +93,16 @@ public struct ArchiveListing: Codable, Equatable, Sendable {
     public var unsafeEntries: [String]?
     public var unsafeEntryCount: Int?
 
+    /// `zipBombRatio`, but by the rule of the engine from the known sizes if there are others: its own is made
+    /// from placeholders then. Looks at every entry.
+    public var knownZipBombRatio: UInt64? {
+        guard zipBombRatio != nil, hasUnknownSizes else { return zipBombRatio }
+        var total = TotalSize()
+        for entry in entries where !entry.isDir { total.add(TotalSize(known: entry.knownSize ?? 0)) }
+        let ratio = total.known / max(archiveSize, 1)
+        return ratio >= 100 && total.known >= 100 << 20 ? ratio : nil
+    }
+
     public var hasUnknownSizes: Bool { sizesIncomplete == true || entries.contains { $0.sizeUnknown == true } }
     public var unsafePaths: [String] { unsafeEntries ?? [] }
     public var unsafeCount: Int { max(unsafeEntryCount ?? 0, unsafePaths.count) }

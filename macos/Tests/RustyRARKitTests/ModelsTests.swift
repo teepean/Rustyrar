@@ -131,6 +131,42 @@ final class ListingFieldsTests: XCTestCase {
         XCTAssertEqual(listing.unsafeCount, 1234)
     }
 
+    /// The example of the engine that has the new fields. Nothing of it may be lost.
+    func testTheNewExample() throws {
+        let data = Data(#"""
+            {"ok": {"archivePath": "/tmp/a.zip", "format": "zip", "formatLabel": "ZIP", "archiveSize": 450, "volumeCount": 1, "totalUncompressed": 10, "sizesIncomplete": false, "totalCompressed": 12, "entryCount": 2, "folderCount": 0, "hasEncryptedEntries": false, "entries": [{"path": "d/a.txt", "name": "a.txt", "parent": "d", "isDir": false, "size": 5, "sizeUnknown": false, "compressedSize": 7, "ratio": -40.0, "modified": "2026-12-27 10:00:00", "encrypted": false, "method": "Deflated", "crc32": 907060870}, {"path": "d/link", "name": "link", "parent": "d", "isDir": false, "size": 5, "sizeUnknown": false, "compressedSize": 5, "ratio": 0.0, "modified": "2026-12-27 10:00:00", "encrypted": false, "method": "Stored", "crc32": 3253467066, "linkKind": "symbolic", "linkTarget": "a.txt"}], "unsafeEntries": ["../b.txt"], "unsafeEntryCount": 1, "zipBombRatio": 1000}}
+            """#.utf8)
+        func plain(_ data: Data) throws -> NSObject { try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? NSObject) }
+        let reply = try JSONDecoder().decode([String: ArchiveListing].self, from: data)
+        XCTAssertEqual(try plain(JSONEncoder().encode(reply)), try plain(data))
+    }
+
+    /// RAR has 2^63 - 1 for a size that it does not know, and the sum has all of them in it.
+    func testPlaceholdersAreNeverUsed() throws {
+        let open = UInt64(Int64.max)
+        let entries = (0..<3).map { #"{"path": "\#($0)", "name": "\#($0)", "parent": "", "isDir": false, "size": \#(open), "sizeUnknown": true, "encrypted": false, "method": "RAR"}"# }
+            + [#"{"path": "k", "name": "k", "parent": "", "isDir": false, "size": 7, "sizeUnknown": false, "encrypted": false, "method": "RAR"}"#]
+        for sum in [open * 2, .max] {
+            let json = """
+                {"archivePath": "/tmp/a.rar", "format": "rar", "formatLabel": "RAR", "archiveSize": 1, "volumeCount": 1,
+                 "totalUncompressed": \(sum), "totalCompressed": 7, "entryCount": 4, "folderCount": 0, "hasEncryptedEntries": false,
+                 "sizesIncomplete": true, "zipBombRatio": \(sum), "entries": [\(entries.joined(separator: ", "))]}
+                """
+            let listing = try JSONDecoder().decode(ArchiveListing.self, from: Data(json.utf8))
+            let tree = EntryTree(entries: listing.entries)
+            XCTAssertEqual(tree.size, TotalSize(known: 7, isComplete: false))
+            XCTAssertEqual(tree.sorted(by: .size, ascending: true).roots.first?.name, "k")
+            XCTAssertEqual(tree.roots.filter { $0.text(for: .size).isEmpty }.count, 3)
+            let need = SpaceNeed(listing, selected: [])
+            XCTAssertEqual(need.bytes, 7)
+            XCTAssertNil(need.warning(free: 7))
+        }
+        // Known sizes can be absurd too.
+        var sum = TotalSize(known: .max)
+        sum.add(TotalSize(known: .max))
+        XCTAssertEqual(sum.known, .max)
+    }
+
     func testOtherValues() throws {
         let listing = try decode(", \"sizeUnknown\": null, \"linkKind\": \"hard\", \"linkTarget\": null",
                                  ", \"sizesIncomplete\": null, \"unsafeEntries\": [\"../x\"], \"unsafeEntryCount\": null")

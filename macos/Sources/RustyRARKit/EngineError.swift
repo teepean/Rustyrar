@@ -21,7 +21,7 @@ public struct EngineError: Error, Equatable {
         case "cancelled": text = L("Cancelled.")
         case "already_exists": text = L("A file with the same name is in the way.")
         case "unsupported": text = L("This archive, or something in it, is not supported.")
-        case "unsafe_path": text = L("The archive tries to write outside of the destination folder.")
+        case "unsafe_path": text = L("The archive has an item with a name or path that is not allowed.")
         case "damaged": text = L("The archive is damaged.")
         case "io": text = L("A disk or file could not be read or written.")
         case "invalid_request": text = L("Something that is needed is missing, or can't be used.")

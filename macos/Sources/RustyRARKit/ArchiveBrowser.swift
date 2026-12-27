@@ -176,7 +176,7 @@ import Foundation
         stamp = content.stamp
         unsafePaths = content.listing.unsafePaths
         unsafeCount = content.listing.unsafeCount
-        zipBombRatio = content.listing.zipBombRatio
+        zipBombRatio = content.zipBombRatio
         rows = Rows(tree: content.tree, found: nil)
         folder = place.flatMap(content.tree.folder)
         history = History()
@@ -568,6 +568,7 @@ private func isAboutPassword(_ error: EngineError) -> Bool { ["password_required
 private struct Content: Sendable {
     let listing: ArchiveListing
     let tree: EntryTree
+    let zipBombRatio: UInt64?
     let stamp: FileStamp?
     /// While it was read.
     let hasChanged: Bool
@@ -578,10 +579,10 @@ private func read(_ archive: URL, _ engine: ArchiveEngine, _ password: String?,
     let before = try await onDisk { try FileStamp(archive) }
     let listing = try await engine.list(archive, password: password)
     let after = try await onDisk { try FileStamp(archive) }
-    let tree = try await inBackground {
-        try EntryTree(checking: listing.entries).sorted(checkingBy: order.key, ascending: order.ascending)
+    let (tree, ratio) = try await inBackground {
+        (try EntryTree(checking: listing.entries).sorted(checkingBy: order.key, ascending: order.ascending), listing.knownZipBombRatio)
     }
-    return Content(listing: listing, tree: tree, stamp: before, hasChanged: before != after)
+    return Content(listing: listing, tree: tree, zipBombRatio: ratio, stamp: before, hasChanged: before != after)
 }
 
 /// Computes on another thread, and is cancelled with the task that waits for it.

@@ -432,8 +432,13 @@ final class JobQueueTests: XCTestCase {
         XCTAssertEqual(found, .large(bytes: 20 << 30))
         found = await warning(known: 10, free: 0, selected: ["u"])
         XCTAssertNil(found)
+        // The ratio of the engine is made from the wrong sizes too.
         found = await warning(known: 10, free: .max, bomb: 1000)
-        XCTAssertEqual(found, .zipBomb(ratio: 1000))
+        XCTAssertNil(found)
+        // `listing` says how large the archive is.
+        let size = listing(archive).archiveSize
+        found = await warning(known: 1 << 30, free: .max, bomb: 1 << 50)
+        XCTAssertEqual(found, .zipBomb(ratio: (1 << 30) / size))
     }
 
     func testTestTakesAPassword() async throws {

@@ -453,7 +453,7 @@ struct SpaceNeed: Sendable {
         }
         bytes = total.known
         // The ratio is about the whole archive. The engine warns from this size.
-        zipBombRatio = !chosen.isEmpty && bytes < 100 << 20 ? nil : listing.zipBombRatio
+        zipBombRatio = !chosen.isEmpty && bytes < 100 << 20 ? nil : listing.knownZipBombRatio
     }
 
     /// Whether the entry or a folder that it is in was selected.
