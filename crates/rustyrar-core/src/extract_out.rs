@@ -676,8 +676,10 @@ impl<'a> Extractor<'a> {
             return false;
         }
         fs::read_link(&landed.path).map_or(true, |target| {
-            target == Path::new(&link.target)
-                && !self.stays_inside(parent_of(&landed.path), target)
+            // An inode identity has settled that this is the same link.
+            let is_same =
+                cfg!(all(unix, not(path_ids))) || target == Path::new(&link.target);
+            is_same && !self.stays_inside(parent_of(&landed.path), target)
         })
     }
 
@@ -933,4 +935,35 @@ fn set_details(file: &File, meta: EntryMeta) -> io::Result<()> {
 #[cfg(not(unix))]
 fn set_details(_file: &File, _meta: EntryMeta) -> io::Result<()> {
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// The system may store a target in another form than the one asked for. An inode identity
+    /// still says that this is the link, so it must be checked where it really leads.
+    #[test]
+    fn a_link_stored_with_another_target_is_judged_by_that_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tracker = ProgressTracker::noop("extract");
+        let cancel = CancelToken::new();
+        let ex = Extractor::new(tmp.path(), false, None, &tracker, &cancel).unwrap();
+        let path = tmp.path().join("y");
+        make_symlink("..", &path).unwrap();
+        let link = Link {
+            slot: Slot {
+                key: "y".into(),
+                name: "y".into(),
+                path: path.clone(),
+                seq: 0,
+                is_link: true,
+            },
+            target: "asked for".into(),
+            hard: false,
+        };
+        let landed = NewFile::read(&path).unwrap();
+        // A path identity cannot tell this from a later link, which is checked on its own.
+        assert_eq!(ex.leads_out(&link, &landed), cfg!(not(path_ids)));
+    }
 }
