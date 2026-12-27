@@ -36,9 +36,10 @@ import XCTest
         XCTAssertTrue(FileManager.default.createFile(atPath: file.exactPath, contents: Data(text.utf8)))
     }
 
-    private func deliver(_ archive: URL, _ entry: String, as name: String? = nil, password: String? = nil) async -> JobQueue.State {
+    private func deliver(_ archive: URL, _ entry: String, as name: String? = nil, known: KnownPasswords? = nil) async -> JobQueue.State {
         let place = target.appending(exactName: name ?? URL(exactPath: "/" + entry).lastPathComponent)
-        return await queue.end(of: queue.add(.deliver(DeliverRequest(archivePath: archive, entry: entry, destination: place, password: password))))
+        let kind = entry.hasSuffix(".txt") ? EntryKind.file : .folder
+        return await queue.end(of: queue.add(.deliver(DeliverRequest(archivePath: archive, entry: entry, destination: place, kind: kind)), known: known))
     }
 
     /// All files below the target, with their contents.
@@ -109,7 +110,7 @@ import XCTest
         let asked = Signal(), never = Signal()
         prompter.onConflict = { _ in asked.set(); await never.wait(); return (.replace, true) }
         let place = target.appending(exactName: "sub")
-        let id = queue.add(.deliver(DeliverRequest(archivePath: archive, entry: "top/sub", destination: place)))
+        let id = queue.add(.deliver(DeliverRequest(archivePath: archive, entry: "top/sub", destination: place, kind: .folder)))
         await asked.wait()
         queue.cancel(id)
         let state = await queue.end(of: id)
@@ -142,15 +143,17 @@ import XCTest
                                     format: .zip, password: "right")
         let archive = try await RustEngine().create(request, job: EngineJob(), progress: { _ in }).outputPath
         prompter.onPassword = { _ in "right" }
-        let state = await deliver(archive, "ro", password: "wrong")
+        let known = KnownPasswords()
+        known.remember("wrong")
+        let state = await deliver(archive, "ro", known: known)
         XCTAssertNil(promiseError(for: state))
-        XCTAssertEqual(prompter.asked, ["wrong password"])
+        XCTAssertEqual(prompter.asked, ["password"])
+        XCTAssertEqual(known.all, ["wrong", "right"])
         XCTAssertEqual(files, ["ro/a": "a"])
         var info = stat()
         XCTAssertEqual(stat(target.exactPath + "/ro", &info), 0)
         XCTAssertEqual(info.st_mode & 0o777, 0o555)
         chmod(target.exactPath + "/ro", 0o755)
-        if case .deliver(let request) = queue.jobs[0].work { XCTAssertNil(request.password) } else { XCTFail() }
     }
 
     // ---- The moves ----
@@ -169,6 +172,35 @@ import XCTest
         XCTAssertEqual(try carryOut(moves).map(\.lastPathComponent), ["new", "both 2", "over"])
         staging.remove()
         XCTAssertEqual(files, ["new": "theirs", "both": "mine", "both 2": "theirs", "over": "theirs"])
+    }
+
+    /// The hidden folder has the user's file then, so it stays and the user is told.
+    func testAFileThatCannotBePutBackIsNotLost() throws {
+        let staging = try Staging(in: target)
+        write(staging.url.appending(exactName: "a"), "theirs")
+        write(target.appending(exactName: "a"), "mine")
+        let moves = [Move(from: staging.url.appending(exactName: "a"), to: target.appending(exactName: "a"), kind: .replace),
+                     Move(from: staging.url.appending(exactName: "missing"), to: target.appending(exactName: "b"), kind: .new)]
+        var swaps = 0
+        XCTAssertThrowsError(try carryOut(moves, swap: { a, b in
+            swaps += 1
+            return swaps == 1 ? swapFiles(a, b) : EIO
+        })) { error in
+            XCTAssertTrue(error is NotPutBack)
+            XCTAssertTrue(error.localizedDescription.contains(staging.url.exactPath + "/a"), error.localizedDescription)
+        }
+        XCTAssertEqual(read(staging.url.appending(exactName: "a")), "mine")
+    }
+
+    /// The user agreed to replace a file, and a folder is there by now.
+    func testAFolderIsNotReplacedByALateSwap() throws {
+        let staging = try Staging(in: target)
+        write(staging.url.appending(exactName: "a"), "theirs")
+        XCTAssertEqual(mkdir(target.exactPath + "/a", 0o755), 0)
+        write(target.appending(exactName: "a/kept"), "mine")
+        _ = try carryOut([Move(from: staging.url.appending(exactName: "a"), to: target.appending(exactName: "a"), kind: .replace)])
+        staging.remove()
+        XCTAssertEqual(files, ["a/kept": "mine", "a 2": "theirs"])
     }
 
     /// Taken after it was looked at.

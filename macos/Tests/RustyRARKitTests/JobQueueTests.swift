@@ -441,23 +441,6 @@ final class JobQueueTests: XCTestCase {
         XCTAssertEqual(found, .zipBomb(ratio: (1 << 30) / size))
     }
 
-    func testTestTakesAPassword() async throws {
-        let archive = try folder.file("a.zip")
-        let passwords = Shared<[String?]>([])
-        engine.onTest = { path, password, _ in
-            passwords.change { $0.append(password) }
-            if password != "right" { throw invalidPassword }
-            return tested(path)
-        }
-        prompter.onPassword = { _ in "right" }
-        for password in ["right", "wrong"] { queue.add(.test(archive, password: Secret(wrappedValue: password))) }
-        XCTAssertFalse("\(queue.jobs)".contains("wrong"))
-        await queue.waitUntilFinished()
-        XCTAssertEqual(passwords.value, ["right", "wrong", "right"])
-        XCTAssertEqual(prompter.asked, ["wrong password"])
-        XCTAssertEqual(queue.jobs.map(\.work), [.test(archive), .test(archive)])
-    }
-
     func testTheEndOfAJob() async throws {
         let archive = try folder.file("a")
         let started = Signal()

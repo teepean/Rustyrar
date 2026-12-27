@@ -92,7 +92,7 @@ import XCTest
         await load()
         XCTAssertEqual(asked, [.init(entry: nil, wrong: false), .init(entry: nil, wrong: true)])
         XCTAssertEqual(browser.state, .open)
-        XCTAssertEqual(browser.test, .test(archive, password: Secret(wrappedValue: "right")))
+        XCTAssertEqual(browser.passwords.all, ["right"])
         // Reading it again needs no new answer.
         await load()
         XCTAssertEqual(asked.count, 2)
@@ -298,7 +298,7 @@ import XCTest
         browser.preview(try node("d"))
         XCTAssertEqual(browser.preview, .none)
         // Their folders go away.
-        while !folder.names(in: temporary.own).isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        while !folder.names(in: temporary.own(.preview)).isEmpty { try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertFalse(browser.showsCopyNote)
     }
 
@@ -353,7 +353,7 @@ import XCTest
         await wait(browser.$activities) { $0.first?.percent == 40 }
         browser.stopCopies()
         XCTAssertEqual(browser.activities, [])
-        while !folder.names(in: temporary.own).isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        while !folder.names(in: temporary.own(.opened)).isEmpty { try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertNil(browser.message)
         XCTAssertEqual(opened, [])
     }
@@ -383,7 +383,7 @@ import XCTest
         try await open("d/e/b.txt", 3)
         try await open("c.txt", 4)
         XCTAssertEqual(asked.count, 3)
-        XCTAssertEqual(browser.test, .test(archive, password: Secret(wrappedValue: "main")))
+        XCTAssertEqual(browser.passwords.all, ["main", "other"])
     }
 
     func testNoPasswordForAnEntryIsNoError() async throws {
@@ -462,7 +462,7 @@ import XCTest
         entries.change { $0 = [entry("d/e/b.txt", 6), entry("c.txt", 7)] }
         await load()
         let (d, e) = (try node("d"), try node("d/e"))
-        guard case .extract(let request) = browser.extraction(of: [e, d], to: .toFolder) else { return XCTFail() }
+        guard case .extract(let request)? = await browser.extraction(of: [e, d], to: .toFolder) else { return XCTFail() }
         // `d` has `e` in it.
         XCTAssertEqual(request.selectedEntries, ["d"])
     }
@@ -508,7 +508,7 @@ import XCTest
         await load()
         for node in old {
             _ = browser.promise(of: node)
-            _ = browser.extraction(of: [node], to: .here)
+            _ = await browser.extraction(of: [node], to: .here)
             browser.enter(node)
             XCTAssertNil(browser.folder)
             XCTAssertEqual(browser.rows.tree.children(of: node), [])

@@ -55,7 +55,15 @@ extension ArchiveWindowController: @preconcurrency QLPreviewPanelDataSource, @pr
         panel?.reloadData()
     }
 
-    func closePreview() { if isPreviewOpen { panel?.orderOut(nil) } }
+    /// The panel does not keep the window, and would ask it after its end.
+    func closePreview() {
+        guard QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared() else { return }
+        if panel.dataSource === self {
+            if panel.isVisible { panel.orderOut(nil) }
+            panel.dataSource = nil
+        }
+        if panel.delegate === self { panel.delegate = nil }
+    }
 
     func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
         switch browser.preview {

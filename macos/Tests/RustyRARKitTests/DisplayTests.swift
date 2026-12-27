@@ -24,6 +24,15 @@ final class DisplayTests: XCTestCase {
         XCTAssertLessThan(displayName("a" + String(repeating: "\u{301}", count: 100_000)).unicodeScalars.count, 500)
     }
 
+    func testAGapDoesNotHideTheEnd() {
+        for blank in [" ", "\u{A0}", "\u{3000}", "\u{2800}", "\u{3164}", "\t", " \u{200B}"] {
+            XCTAssertEqual(displayName("invoice.pdf" + String(repeating: blank, count: 300) + ".command"), "invoice.pdf … .command")
+        }
+        XCTAssertEqual(displayName("a   b"), "a   b")
+        // Its marks have no width, and there are more than three.
+        XCTAssertEqual(displayName("🏴󠁧󠁢󠁥󠁮󠁧󠁿.txt"), "🏴󠁧󠁢󠁥󠁮󠁧󠁿.txt")
+    }
+
     func testLinksShowTheirTarget() {
         XCTAssertEqual(node("l") { $0.linkKind = .symbolic; $0.linkTarget = "../a\nb" }.displayName, "l → ../a b")
         XCTAssertEqual(node("l") { $0.linkKind = .hard }.displayName, "l → link")

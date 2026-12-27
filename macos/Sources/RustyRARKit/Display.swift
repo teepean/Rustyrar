@@ -4,21 +4,40 @@ import UniformTypeIdentifiers
 
 // How the rows of the archive window look. Names and all other texts of an archive come from strangers.
 
-/// A name on one line, without marks that change its direction, and not too long to draw.
+/// A name on one line, without marks that change its direction, and not too long to draw. A long gap, which could
+/// push the real end of the name away, is "…".
 public func displayName(_ name: String) -> String {
-    let limit = 400
-    let count = name.unicodeScalars.count
-    var scalars = String.UnicodeScalarView()
-    if count > limit {
-        scalars += name.unicodeScalars.prefix(limit / 2)
-        scalars.append("…")
-        scalars += name.unicodeScalars.suffix(limit / 2)
-    } else {
-        scalars = name.unicodeScalars
+    let limit = 400, widestGap = 3
+    var scalars = String.UnicodeScalarView(), gap = String.UnicodeScalarView()
+    func closeGap() {
+        scalars += gap.count > widestGap ? " … ".unicodeScalars : gap
+        gap = String.UnicodeScalarView()
+    }
+    for scalar in name.unicodeScalars {
+        // What has no width can only be a part of a gap, and else belongs to an emoji or a word.
+        if isBlank(scalar) || !gap.isEmpty && scalar.properties.isDefaultIgnorableCodePoint {
+            if gap.count <= widestGap { gap.append(scalar) }
+        } else {
+            closeGap()
+            scalars.append(scalar)
+        }
+    }
+    closeGap()
+    if scalars.count > limit {
+        var short = String.UnicodeScalarView(scalars.prefix(limit / 2))
+        short.append("…")
+        short += scalars.suffix(limit / 2)
+        scalars = short
     }
     // The marks for a direction, which `singleLine` leaves.
     let marks: Set<UInt32> = [0x061C, 0x200E, 0x200F]
     return singleLine(String(String.UnicodeScalarView(scalars.map { marks.contains($0.value) ? " " : $0 })))
+}
+
+private func isBlank(_ scalar: Unicode.Scalar) -> Bool {
+    guard !scalar.isASCII else { return scalar.value <= 0x20 || scalar.value == 0x7F }
+    // The Braille pattern without dots and the Hangul fillers look like spaces, but are none for Unicode.
+    return scalar.properties.isWhitespace || [0x2800, 0x3164, 0x115F, 0x1160, 0xFFA0].contains(scalar.value)
 }
 
 public func sizeText(_ bytes: UInt64) -> String {
@@ -63,6 +82,25 @@ extension EntryNode {
     public var spokenText: String {
         let size = isFolder ? "" : self.size.map(sizeText) ?? L("unknown size")
         return [displayName, kindText, size].filter { !$0.isEmpty }.joined(separator: ", ")
+    }
+}
+
+extension SameName {
+    /// Beside the name of the row.
+    public var note: String {
+        switch self {
+        case .replaced: return L("replaced by a later item")
+        case .fileAndFolder: return L("same name twice")
+        }
+    }
+
+    func reason(_ name: String) -> String {
+        switch self {
+        case .replaced:
+            return fill(L("This \"%@\" can't be extracted, because the archive has a later item with the same name that replaces it."), name)
+        case .fileAndFolder:
+            return fill(L("\"%@\" can't be extracted on its own, because the archive has both a file and a folder with this name."), name)
+        }
     }
 }
 

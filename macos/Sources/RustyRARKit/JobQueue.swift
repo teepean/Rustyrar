@@ -31,6 +31,8 @@ import Foundation
     private let email: @MainActor (OperationSummary) -> Void
     private let freeSpace: @Sendable (URL) -> UInt64?
     private var running: Running?
+    /// For the jobs of archive windows that have not ended.
+    private var known: [Job.ID: KnownPasswords] = [:]
     /// Those who wait for the end of a job.
     private var watchers: [Job.ID: [CheckedContinuation<State, Never>]] = [:]
 
@@ -42,8 +44,12 @@ import Foundation
         var isCancelled = false
         var dismissQuestion: (() -> Void)?
         var choiceForAll: ConflictChoice?
+        let known: KnownPasswords?
 
-        init(id: Job.ID) { self.id = id }
+        init(id: Job.ID, known: KnownPasswords?) {
+            self.id = id
+            self.known = known
+        }
     }
 
     /// `email` gets each new archive that is to be emailed.
@@ -60,9 +66,11 @@ import Foundation
 
     // ---- The queue ----
 
+    /// `known` are tried before the user is asked for a password, and learn a new one that works.
     @discardableResult
-    public func add(_ work: JobWork) -> Job.ID {
+    public func add(_ work: JobWork, known passwords: KnownPasswords? = nil) -> Job.ID {
         let job = Job(work: work)
+        known[job.id] = passwords
         jobs.append(job)
         startNext()
         return job.id
@@ -114,7 +122,8 @@ import Foundation
     private func cancelWaiting() {
         let waiting = jobs.filter { $0.state == .waiting }.map(\.id)
         defer { waiting.forEach { tellWatchers(of: $0, .cancelled) } }
-        guard jobs.contains(where: { $0.state == .waiting }) else { return }
+        guard !waiting.isEmpty else { return }
+        waiting.forEach { known[$0] = nil }
         jobs = jobs.map { job in
             guard job.state == .waiting else { return job }
             var job = job
@@ -138,6 +147,7 @@ import Foundation
     }
 
     private func finish(_ id: Job.ID, _ state: State, _ result: JobResult? = nil) {
+        known[id] = nil
         change(id) { job in
             job.work.forgetPassword()
             job.result = result
@@ -161,7 +171,7 @@ import Foundation
     private func startNext() {
         guard running == nil, let index = jobs.firstIndex(where: { $0.state == .waiting }) else { return }
         jobs[index].state = .running
-        let next = Running(id: jobs[index].id)
+        let next = Running(id: jobs[index].id, known: known[jobs[index].id])
         let work = jobs[index].work
         running = next
         next.task = Task { await run(work, next) }
@@ -200,9 +210,9 @@ import Foundation
         case .deliver(let request):
             try await check([request.archivePath], running)
             return .extracted(try await deliver(request, running, progress))
-        case .test(let archive, let known):
+        case .test(let archive):
             try await check([archive], running)
-            var password = known.wrappedValue
+            var password: String?
             let summary = try await withPassword(&password, archive, running) { [engine] password in
                 try await engine.test(archive, password: password, job: running.engineJob, progress: progress)
             }
@@ -270,7 +280,7 @@ import Foundation
     /// it is ready and the user has answered all questions. So nothing is left behind before that.
     private func deliver(_ request: DeliverRequest, _ running: Running,
                          _ progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> OperationSummary {
-        var password = request.password
+        var password: String?
         let folder = request.destination.deletingLastPathComponent()
         try await confirm(SpaceNeed(bytes: request.neededBytes, zipBombRatio: request.zipBombRatio), in: folder, running)
         let staging = try await onDisk { try Staging(in: folder) }
@@ -286,6 +296,7 @@ import Foundation
             if try await onDisk({ firstMissing(of: [source]) }) != nil {
                 throw JobFailure(text: summary.skipped.first?.reason ?? L("Something went wrong."))
             }
+            guard try await onDisk({ try isKind(request.kind, source) }) else { throw JobFailure(text: anotherKindText) }
 
             var moves: [Move] = [], open = [(source, request.destination)]
             while let (from, to) = open.popLast() {
@@ -316,7 +327,8 @@ import Foundation
             try await onDisk { staging.remove() }
             return summary
         } catch {
-            try await onDisk { staging.remove() }
+            // A file of the user can be in it.
+            if !(error is NotPutBack) { try await onDisk { staging.remove() } }
             throw error
         }
     }
@@ -378,17 +390,30 @@ import Foundation
 
     // ---- Questions ----
 
-    /// Does `work`, and asks for the password until it is right or the user gives up.
+    /// Does `work`. Tries the known passwords, and then asks until one is right or the user gives up.
     private func withPassword<Value>(_ password: inout String?, _ archive: URL, _ running: Running,
                                      _ work: (String?) async throws -> Value) async throws -> Value {
+        var tried: Set<String> = [], isAnswer = false
+        if password == nil { password = running.known?.all.first }
         while true {
             do {
-                return try await work(password)
-            } catch let error as EngineError where ["password_required", "invalid_password"].contains(error.code) {
-                let wrong = error.code == "invalid_password"
+                let value = try await work(password)
+                if isAnswer, let password { running.known?.remember(password) }
+                return value
+            } catch let error as EngineError where isAboutPassword(error) {
+                if let password { tried.insert(password) }
+                if let next = running.known?.all.first(where: { !tried.contains($0) }) {
+                    password = next
+                    isAnswer = false
+                    continue
+                }
+                // The user did not enter a known one now, so nothing is said about it.
+                let isKnown = !isAnswer && password.map { running.known?.all.contains($0) ?? false } ?? false
+                let wrong = error.code == "invalid_password" && !isKnown
                 guard let answer = try await ask(running, { await $0.password(for: archive, wrong: wrong) })
                 else { throw CancellationError() }
                 password = answer
+                isAnswer = true
             }
         }
     }

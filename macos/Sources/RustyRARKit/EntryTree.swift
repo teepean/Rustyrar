@@ -23,9 +23,23 @@ public final class EntryNode: Hashable, Sendable {
     public var crc32: UInt32? { isFolder ? nil : entry?.crc32 }
     public var method: String? { isFolder ? nil : entry?.method }
     public var isLink: Bool { entry?.linkKind != nil }
+    public var kind: EntryKind { isFolder ? .folder : isLink ? .link : .file }
 
     public static func == (a: EntryNode, b: EntryNode) -> Bool { a === b }
     public func hash(into hasher: inout Hasher) { hasher.combine(ObjectIdentifier(self)) }
+}
+
+/// What a row shows, so that nothing else is handed out for it.
+public enum EntryKind: Sendable {
+    /// A hard link is extracted as an ordinary file, so a link can be both.
+    case file, folder, link
+}
+
+/// Why an entry can't be had on its own: the engine finds entries by their path, and there are more with this one.
+public enum SameName: Equatable, Sendable {
+    /// A later entry replaces it when everything is extracted.
+    case replaced
+    case fileAndFolder
 }
 
 public enum SortKey: String, Codable, CaseIterable, Sendable {
@@ -65,6 +79,8 @@ public struct EntryTree: Sendable {
     /// By name, for the other orders to start from.
     private var byName: [[EntryNode]] = [[]]
     private var lists: [[EntryNode]] = [[]]
+    /// The next entry with the same path, or the folder for a file and the other way round. There are few or none.
+    private var rivals: [Int: Int] = [:]
     private var key = SortKey.name
     private var ascending = true
 
@@ -103,6 +119,8 @@ public struct EntryTree: Sendable {
         var drafts: [Draft] = []
         drafts.reserveCapacity(entries.count)
         var folders: [FolderKey: Int32] = [:]
+        var files: [FolderKey: Int32] = [:]
+        files.reserveCapacity(entries.count)
 
         for (number, entry) in entries.enumerated() {
             if number % 1024 == 0 { try check() }
@@ -120,6 +138,9 @@ public struct EntryTree: Sendable {
                 guard !isLast || entry.isDir else {
                     parents.append(parent)
                     drafts.append(Draft(name: part, isFolder: false, entry: entry))
+                    if let earlier = files.updateValue(Int32(drafts.count), forKey: FolderKey(parent: parent, name: part)) {
+                        rivals[Int(earlier) - 1] = drafts.count - 1
+                    }
                     break
                 }
                 let key = FolderKey(parent: parent, name: part)
@@ -136,6 +157,11 @@ public struct EntryTree: Sendable {
         }
 
         try check()
+        for (key, folder) in folders {
+            guard let file = files[key] else { continue }
+            rivals[Int(file) - 1] = Int(folder) - 1
+            rivals[Int(folder) - 1] = Int(file) - 1
+        }
         allNodes = drafts.enumerated().map { EntryNode(id: $0, name: $1.name, isFolder: $1.isFolder, entry: $1.entry) }
         sizes = Array(repeating: TotalSize(), count: allNodes.count + 1)
         byName = Array(repeating: [], count: allNodes.count + 1)
@@ -172,6 +198,19 @@ public struct EntryTree: Sendable {
         guard contains(node) else { return nil }
         let parent = parents[node.id + 1]
         return parent == 0 ? nil : allNodes[Int(parent) - 1]
+    }
+
+    public func sameName(_ node: EntryNode) -> SameName? {
+        guard contains(node), let rival = rivals[node.id] else { return nil }
+        return node.isFolder || allNodes[rival].isFolder ? .fileAndFolder : .replaced
+    }
+
+    /// One of the nodes for which the engine would extract another entry. None if that other one is there too:
+    /// then the result is the same as when everything is extracted.
+    func misleading(_ nodes: [EntryNode]) -> EntryNode? {
+        guard !rivals.isEmpty else { return nil }
+        let ids = Set(nodes.lazy.map(\.id))
+        return nodes.first { node in rivals[node.id].map { !ids.contains($0) } ?? false }
     }
 
     /// As the engine names it.

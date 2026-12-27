@@ -41,43 +41,77 @@ func meeting(of from: URL, with to: URL) throws -> Meeting {
     return onFolder ? .folders(try FileManager.default.contentsOfDirectory(atPath: from.exactPath)) : .folderOnFile
 }
 
+/// A file of the user is still in the hidden folder, which must stay then.
+struct NotPutBack: LocalizedError {
+    let files: [(name: String, place: URL)]
+    var errorDescription: String? {
+        files.map { fill(L("Your file \"%@\" could not be put back. It is now here: %@"), singleLine($0.name), singleLine($0.place.exactPath)) }
+            .joined(separator: "\n")
+    }
+}
+
+let anotherKindText = L("The archive has something else under this name than the window shows.")
+
+/// Whether the file is what the row shows. Does not follow links.
+func isKind(_ kind: EntryKind, _ file: URL) throws -> Bool {
+    guard let mode = try mode(of: file) else { return false }
+    switch kind {
+    case .folder: return mode & S_IFMT == S_IFDIR
+    case .file: return mode & S_IFMT == S_IFREG
+    case .link: return [S_IFLNK, S_IFREG].contains(mode & S_IFMT)
+    }
+}
+
+/// Exchanges two files. The result is 0 or an error number.
+func swapFiles(_ a: URL, _ b: URL) -> Int32 { renamex_np(a.exactPath, b.exactPath, UInt32(RENAME_SWAP)) == 0 ? 0 : errno }
+
 /// Does all moves, or none if one fails. Returns the new places. Without the user's `.replace`, nothing is
-/// ever replaced: a name that was taken in the meantime gets a number.
-func carryOut(_ moves: [Move]) throws -> [URL] {
-    var undo: [() -> Void] = []
+/// ever replaced: a name that was taken in the meantime gets a number. `swap` is another one only in tests.
+func carryOut(_ moves: [Move], swap: @escaping (URL, URL) -> Int32 = swapFiles) throws -> [URL] {
+    var undo: [() -> (name: String, place: URL)?] = []
     do {
         return try moves.map { move in
-            if move.kind == .replace {
+            var kind = move.kind
+            // The user has agreed to replace a file. It can be a folder by now, and that would be exchanged too.
+            if kind == .replace, try isKind(.folder, move.to) { kind = .keepBoth }
+            if kind == .replace {
                 // The old file goes into the hidden folder, and back if something fails.
-                if renamex_np(move.from.exactPath, move.to.exactPath, UInt32(RENAME_SWAP)) == 0 {
-                    undo.append { _ = renamex_np(move.from.exactPath, move.to.exactPath, UInt32(RENAME_SWAP)) }
+                let error = swap(move.from, move.to)
+                if error == 0 {
+                    undo.append {
+                        if swap(move.from, move.to) == 0 || (try? renameToFree(move.from, move.to)) == true { return nil }
+                        return (move.to.lastPathComponent, move.from)
+                    }
                     return move.to
                 }
-                if errno == ENOTSUP || errno == EINVAL {
+                if error == ENOTSUP || error == EINVAL {
                     guard rename(move.from.exactPath, move.to.exactPath) == 0 else { throw failure() }
                     return move.to
                 }
                 // It may be gone by now.
-                guard errno == ENOENT else { throw failure() }
+                guard error == ENOENT else { throw failure(error) }
             }
             var place = move.to
-            var isPlaced = move.kind == .keepBoth ? false : try renameToFree(move.from, place)
+            var isPlaced = kind == .keepBoth ? false : try renameToFree(move.from, place)
             while !isPlaced {
                 place = uniqueURL(in: move.to.deletingLastPathComponent(), name: move.to.lastPathComponent) {
                     (try? mode(of: $0)) != .some(nil)
                 }
                 isPlaced = try renameToFree(move.from, place)
             }
-            undo.append { [place] in rename(place.exactPath, move.from.exactPath) }
+            undo.append { [place] in
+                rename(place.exactPath, move.from.exactPath)
+                return nil
+            }
             return place
         }
     } catch {
-        undo.reversed().forEach { $0() }
-        throw error
+        let left = undo.reversed().compactMap { $0() }
+        throw left.isEmpty ? error : NotPutBack(files: left)
     }
 }
 
-private func failure() -> EngineError { EngineError(code: "io", message: String(cString: strerror(errno))) }
+private func failure(_ error: Int32 = errno) -> EngineError { EngineError(code: "io", message: String(cString: strerror(error))) }
 
 /// Nil if there is nothing. Does not follow links.
 private func mode(of file: URL) throws -> mode_t? {
@@ -147,12 +181,15 @@ func removeTree(_ folder: URL) {
     }
 }
 
+func promiseError(_ text: String) -> Error {
+    NSError(domain: "dev.rustyrar.native", code: 1, userInfo: [NSLocalizedDescriptionKey: text])
+}
+
 /// How Finder's request for a dragged item ends. Nil if all is well.
 public func promiseError(for state: JobQueue.State) -> Error? {
     switch state {
     case .done: return nil
-    case .failed(let text):
-        return NSError(domain: "dev.rustyrar.native", code: 1, userInfo: [NSLocalizedDescriptionKey: text])
+    case .failed(let text): return promiseError(text)
     case .cancelled, .waiting, .running, .paused: return CocoaError(.userCancelled)
     }
 }

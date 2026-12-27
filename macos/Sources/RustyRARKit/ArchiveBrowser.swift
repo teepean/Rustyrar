@@ -88,9 +88,10 @@ import Foundation
     private let searchDelay: Duration
 
     private var history = History()
-    private var password: String?
-    /// Those of single entries. The last one that worked is first.
-    private var otherPasswords: [String] = []
+    /// For the jobs of this window.
+    public let passwords = KnownPasswords()
+    /// So many items can be dragged at once.
+    public private(set) var dragLimit = ArchiveBrowser.mostDragged
     private var zipBombRatio: UInt64?
     private var stamp: FileStamp?
     private var watch: FileWatch?
@@ -146,7 +147,7 @@ import Foundation
         message = nil
         watch = nil
         reading = Task { [weak self, engine, archive] in
-            var attempt = self?.password
+            var attempt = self?.passwords.all.first
             while true {
                 let order = self?.order ?? RowOrder()
                 do {
@@ -172,11 +173,12 @@ import Foundation
 
     private func show(_ content: Content, _ password: String?) {
         let place = folder.map(rows.tree.path)
-        self.password = password
+        if let password { passwords.rememberFirst(password) }
         stamp = content.stamp
         unsafePaths = content.listing.unsafePaths
         unsafeCount = content.listing.unsafeCount
         zipBombRatio = content.zipBombRatio
+        dragLimit = Self.dragLimit(content.listing.format, max(content.tree.size.known, content.listing.archiveSize))
         rows = Rows(tree: content.tree, found: nil)
         folder = place.flatMap(content.tree.folder)
         history = History()
@@ -195,8 +197,7 @@ import Foundation
         updating?.cancel()
         stopCopies()
         watch = nil
-        password = nil
-        otherPasswords = []
+        passwords.close()
         // Freeing very many rows takes a moment.
         let old = rows
         rows = Rows(tree: EntryTree(entries: []), found: nil)
@@ -323,26 +324,47 @@ import Foundation
     /// the only condition for that. The text about it is `unsafeText` in the app.
     private var isRefused: Bool { unsafeCount > 0 }
 
-    /// Everything if there are no nodes.
-    public func extraction(of nodes: [EntryNode], to target: ExtractTarget) -> JobWork {
-        let paths = rows.tree.topmost(nodes).map(rows.tree.path)
-        return .extract(ExtractRequest(archivePath: archive, target: target, password: password, selectedEntries: paths))
+    /// Why the row can't be opened, looked at or dragged. Nil if it can.
+    public func refusal(of node: EntryNode) -> String? { rows.tree.sameName(node)?.reason(displayName(node.name)) }
+
+    /// Everything if there are no nodes. Nil, with a message, if the engine would extract something else than what
+    /// was selected.
+    public func extraction(of nodes: [EntryNode], to target: ExtractTarget) async -> JobWork? {
+        // There can be very many.
+        let tree = rows.tree
+        let found = try? await inBackground {
+            let nodes = tree.topmost(nodes)
+            return (paths: nodes.map(tree.path), misleading: tree.misleading(nodes))
+        }
+        guard let found, isUsable else { return nil }
+        if let node = found.misleading {
+            message = tree.sameName(node)?.reason(displayName(node.name))
+            return nil
+        }
+        return .extract(ExtractRequest(archivePath: archive, target: target, selectedEntries: found.paths))
     }
 
-    public var test: JobWork { .test(archive, password: Secret(wrappedValue: password)) }
+    public var test: JobWork { .test(archive) }
+
+    static let mostDragged = 500
+
+    /// Each dragged item is a job of its own. In these formats, each one unpacks all that comes before it, so
+    /// together they must not unpack more than about 10 GB.
+    static func dragLimit(_ format: ArchiveFormat, _ size: UInt64) -> Int {
+        switch format {
+        case .sevenZ, .rar, .tarGz, .tarZst, .tarBz2, .tarXz, .cab: return Int(min(max(10_000_000_000 / max(size, 1), 10), UInt64(mostDragged)))
+        case .zip, .tar, .gz, .zst, .bz2, .xz, .iso, .lha: return mostDragged
+        }
+    }
 
     /// For an entry that is dragged somewhere.
     public func promise(of node: EntryNode) -> EntryPromise {
-        EntryPromise(self, DeliverRequest(archivePath: archive, entry: rows.tree.path(of: node), destination: archive,
-                                          neededBytes: rows.tree.size(of: node).known, zipBombRatio: zipBombRatio))
+        EntryPromise(self, refusal(of: node),
+                     DeliverRequest(archivePath: archive, entry: rows.tree.path(of: node), destination: archive, kind: node.kind,
+                                    neededBytes: rows.tree.size(of: node).known, zipBombRatio: zipBombRatio))
     }
 
-    fileprivate func filled(_ request: DeliverRequest) -> DeliverRequest? {
-        guard trouble == nil, !isRefused else { return nil }
-        var request = request
-        request.password = password
-        return request
-    }
+    fileprivate var canDeliver: Bool { trouble == nil && !isRefused }
 
     /// "128 items, 240 MB", and what is found or selected.
     public func status(selected: Int) -> String {
@@ -363,10 +385,15 @@ import Foundation
         }
         endPreview()
         guard let node, !node.isFolder, node.entry?.linkKind != .symbolic, isUsable else { return }
+        if let refusal = refusal(of: node) {
+            message = refusal
+            preview = .failed(node)
+            return
+        }
         preview = .extracting(node)
         let activity = begin(node)
         previewing = (activity, Task { [weak self] in
-            let result = await self?.copy(node, activity)
+            let result = await self?.copy(node, .preview, activity)
             guard let self, let result, !Task.isCancelled else {
                 if case .success(let file)? = result { self?.discard(file.folder) }
                 return
@@ -398,9 +425,10 @@ import Foundation
     /// Opens a copy in the app for it.
     public func open(_ node: EntryNode) {
         guard !node.isFolder, isUsable, !openings.values.contains(where: { $0.node == node }) else { return }
+        if let refusal = refusal(of: node) { return message = refusal }
         let activity = begin(node)
         openings[activity] = (node, Task { [weak self] in
-            let result = await self?.copy(node, activity)
+            let result = await self?.copy(node, .opened, activity)
             guard let self, let result, !Task.isCancelled else {
                 if case .success(let file)? = result { self?.discard(file.folder) }
                 return
@@ -448,7 +476,13 @@ import Foundation
     private func tell(_ error: Error, _ node: EntryNode) {
         // Said by the trouble itself, or the user gave no password.
         guard trouble == nil, !(error is CancellationError) else { return }
-        message = fill(L("\"%@\" could not be extracted."), displayName(node.name)) + "\n" + error.localizedDescription
+        let text = error is NotUsed ? L("\"%@\" was not opened.") : L("\"%@\" could not be extracted.")
+        message = fill(text, displayName(node.name)) + "\n" + error.localizedDescription
+    }
+
+    /// The copy was made, but is not what it should be.
+    private struct NotUsed: LocalizedError {
+        let errorDescription: String?
     }
 
     private struct Copy: Sendable {
@@ -456,23 +490,26 @@ import Foundation
         let url: URL
     }
 
-    private func copy(_ node: EntryNode, _ activity: Activity.ID) async -> Result<Copy, Error> {
+    private func copy(_ node: EntryNode, _ purpose: TemporaryFolders.Purpose, _ activity: Activity.ID) async -> Result<Copy, Error> {
         do {
             guard await findTrouble() == nil else { throw CancellationError() }
             try Task.checkCancellation()
-            let folder = try await onDisk { [temporary] in try temporary.make() }
+            let folder = try await onDisk { [temporary] in try temporary.make(for: purpose) }
             do {
                 let free = try await onDisk { [freeSpace] in freeSpace(folder) }
                 if let size = node.size, let free, size > free {
                     throw EngineError(code: "io", message: fill(L("It needs %@, and %@ is free."), sizeText(size), sizeText(free)))
                 }
                 let entry = rows.tree.path(of: node)
-                let url = try await withPassword(for: node) { [engine, archive] password in
+                let copy = try await withPassword(for: node) { [engine, archive] password in
                     try await engine.extractEntry(archive, entry: entry, password: password, to: folder, job: EngineJob()) { event in
                         DispatchQueue.main.async { MainActor.assumeIsolated { [weak self] in self?.show(event, activity) } }
-                    }.path
+                    }
                 }
-                return .success(Copy(folder: folder, url: url))
+                // Such as the mark of a download, without which macOS would not ask before it runs a program.
+                if let skipped = copy.skipped.first { throw NotUsed(errorDescription: displayName(skipped.reason)) }
+                guard try await onDisk({ [kind = node.kind] in try isKind(kind, copy.path) }) else { throw NotUsed(errorDescription: anotherKindText) }
+                return .success(Copy(folder: folder, url: copy.path))
             } catch {
                 discard(folder)
                 throw error
@@ -502,7 +539,7 @@ import Foundation
 
     /// Tries the known passwords and then asks. The first one is kept, also if this entry has another.
     private func withPassword<Value>(for node: EntryNode, _ work: (String?) async throws -> Value) async throws -> Value {
-        var untried = [password] + otherPasswords.map(Optional.some)
+        var untried = passwords.all.isEmpty ? [nil] : passwords.all.map(Optional.some)
         var tried: Set<String> = []
         var isAnswer = false
         while true {
@@ -510,13 +547,13 @@ import Foundation
             do {
                 let value = try await work(attempt)
                 try Task.checkCancellation()
-                if let attempt { remember(attempt) }
+                if let attempt { passwords.remember(attempt) }
                 return value
             } catch let error as EngineError where isAboutPassword(error) {
                 if let attempt { tried.insert(attempt) }
                 guard untried.isEmpty else { continue }
                 // One that was entered for another entry meanwhile.
-                let newer = ([password].compactMap { $0 } + otherPasswords).first { !tried.contains($0) }
+                let newer = passwords.all.first { !tried.contains($0) }
                 if let newer {
                     untried = [newer]
                     continue
@@ -528,42 +565,36 @@ import Foundation
             }
         }
     }
-
-    private func remember(_ working: String) {
-        guard !isClosed, working != password else { return }
-        guard password != nil else { return password = working }
-        otherPasswords.removeAll { $0 == working }
-        otherPasswords.insert(working, at: 0)
-        // Each one that is tried costs time.
-        if otherPasswords.count > 5 { otherPasswords.removeLast() }
-    }
 }
 
-/// Can live longer than its window, as the system keeps the last drag. So it does not have the password.
+/// Can live longer than its window, as the system keeps the last drag. So it does not have the passwords.
 @MainActor public final class EntryPromise {
     private weak var browser: ArchiveBrowser?
+    private let refusal: String?
     private var request: DeliverRequest
 
-    fileprivate init(_ browser: ArchiveBrowser, _ request: DeliverRequest) {
+    fileprivate init(_ browser: ArchiveBrowser, _ refusal: String?, _ request: DeliverRequest) {
         self.browser = browser
+        self.refusal = refusal
         self.request = request
     }
 
     /// Puts the entry at `place`, and returns when that is done or has failed.
     public func keep(at place: URL, in queue: JobQueue) async -> Error? {
+        if let refusal { return promiseError(refusal) }
+        if let browser, !browser.canDeliver { return promiseError(L("The archive has changed or is not there any more.")) }
         request.destination = place
-        var work = request
-        if let browser {
-            guard let filled = browser.filled(request) else {
-                return promiseError(for: .failed(L("The archive has changed or is not there any more.")))
-            }
-            work = filled
-        }
-        return promiseError(for: await queue.end(of: queue.add(.deliver(work))))
+        let job = queue.add(.deliver(request), known: browser?.passwords)
+        if let error = promiseError(for: await queue.end(of: job)) { return error }
+        // "Keep Both". The other app expects the item at `place`, where the older file still is. With an error it does
+        // not use that one: `NSFilePromiseReceiver` says that the URL is to be ignored then.
+        guard let real = queue.jobs.last(where: { $0.id == job })?.result?.summary?.outputPath, real != place else { return nil }
+        return promiseError(fill(L("\"%@\" was there already, so the item from the archive is beside it as \"%@\"."),
+                                 displayName(place.lastPathComponent), displayName(real.lastPathComponent)))
     }
 }
 
-private func isAboutPassword(_ error: EngineError) -> Bool { ["password_required", "invalid_password"].contains(error.code) }
+func isAboutPassword(_ error: EngineError) -> Bool { ["password_required", "invalid_password"].contains(error.code) }
 
 private struct Content: Sendable {
     let listing: ArchiveListing

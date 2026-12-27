@@ -105,7 +105,7 @@ extension JobWork {
         switch self {
         case .extract(let request): return singleLine(request.archivePath.lastPathComponent)
         case .create(let request, _): return singleLine(request.outputPath.lastPathComponent)
-        case .test(let archive, _): return singleLine(archive.lastPathComponent)
+        case .test(let archive): return singleLine(archive.lastPathComponent)
         case .deliver(let request): return singleLine(request.destination.lastPathComponent)
         case .checksum: return L("Checksums")
         }

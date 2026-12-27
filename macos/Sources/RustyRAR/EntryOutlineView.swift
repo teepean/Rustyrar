@@ -7,6 +7,8 @@ import UniformTypeIdentifiers
 final class EntryOutlineView: NSOutlineView {
     var onOpen: () -> Void = {}
     var onPreview: () -> Void = {}
+    /// Whether so many rows can be dragged.
+    var onDrag: (Int) -> Bool = { _ in true }
 
     override func keyDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
@@ -15,6 +17,11 @@ final class EntryOutlineView: NSOutlineView {
         case " " where modifiers.isEmpty: onPreview()
         default: super.keyDown(with: event)
         }
+    }
+
+    /// Asked once for a drag, before the rows are.
+    override func canDragRows(with rowIndexes: IndexSet, at mouseDownPoint: NSPoint) -> Bool {
+        super.canDragRows(with: rowIndexes, at: mouseDownPoint) && onDrag(rowIndexes.count)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -31,8 +38,6 @@ final class EntryOutlineView: NSOutlineView {
     let view = EntryOutlineView()
     let scroll = NSScrollView()
     var onSelect: () -> Void = {}
-    /// What can be dragged at once. Each item is a job of its own.
-    static let dragLimit = 500
     /// So many rows can be open in place. The outline view needs a noticeable time on the main thread for each
     /// one, also when sorting. A folder with more is entered instead.
     static let openLimit = 20_000
@@ -44,6 +49,8 @@ final class EntryOutlineView: NSOutlineView {
     private var icons: [UTType: NSImage] = [:]
     private var isSettingUp = true
     private var entering: EntryNode?
+    /// The answer for the drag that starts now.
+    private var mayDrag: Bool?
 
     init(browser: ArchiveBrowser, queue: JobQueue, defaults: UserDefaults) {
         self.browser = browser
@@ -66,6 +73,7 @@ final class EntryOutlineView: NSOutlineView {
         view.headerView?.menu = ColumnMenu(title: L("Columns"))
         view.dataSource = self
         view.delegate = self
+        view.onDrag = { [weak self] in self?.mayDrag($0) ?? false }
         view.setDraggingSourceOperationMask(.copy, forLocal: false)
         view.setDraggingSourceOperationMask([], forLocal: true)
         scroll.documentView = view
@@ -142,11 +150,10 @@ final class EntryOutlineView: NSOutlineView {
         let cell = view.makeView(withIdentifier: id, owner: nil) as? EntryCell ?? EntryCell(id, isName: key == .name, isNumber: key.isNumber)
         let text = node.text(for: key)
         if key == .name {
-            var place = ""
-            if browser.rows.found != nil, let parent = browser.rows.tree.parent(of: node) {
-                place = displayName(browser.rows.tree.path(of: parent))
-            }
-            cell.show(text, place: place, icon: icon(of: node), spoken: node.spokenText)
+            let tree = browser.rows.tree, note = tree.sameName(node)?.note
+            let place = browser.rows.found == nil ? nil : tree.parent(of: node).map { displayName(tree.path(of: $0)) }
+            cell.show(text, note: [note, place].compactMap { $0 }.joined(separator: "  –  "), isDimmed: note != nil, icon: icon(of: node),
+                      spoken: [node.spokenText, note].compactMap { $0 }.joined(separator: ", "))
         } else {
             cell.textField?.stringValue = text
         }
@@ -210,14 +217,26 @@ final class EntryOutlineView: NSOutlineView {
 
     // ---- Dragging ----
 
+    /// Decided once for each drag, as all rows are asked for in one go.
+    private func mayDrag(_ count: Int) -> Bool {
+        if let mayDrag { return mayDrag }
+        let answer = browser.isUsable && count <= browser.dragLimit
+        if browser.isUsable, !answer {
+            browser.message = fill(L("At most %@ items of this archive can be dragged at once. Use Extract for more, or drag the folder that they are in."),
+                                   "\(browser.dragLimit)")
+        }
+        mayDrag = answer
+        DispatchQueue.main.async { [weak self] in self?.mayDrag = nil }
+        return answer
+    }
+
     func outlineView(_ outlineView: NSOutlineView, pasteboardWriterForItem item: Any) -> NSPasteboardWriting? {
-        guard let node = item as? EntryNode, browser.isUsable else { return nil }
+        guard mayDrag ?? mayDrag(selectedCount), let node = item as? EntryNode, browser.isUsable else { return nil }
+        if let refusal = browser.refusal(of: node) {
+            browser.message = refusal
+            return nil
+        }
         if view.isRowSelected(view.row(forItem: node)) {
-            guard selectedCount <= Self.dragLimit else {
-                browser.message = fill(L("At most %@ items can be dragged at once. Use Extract for more, or drag the folder that they are in."),
-                                       "\(Self.dragLimit)")
-                return nil
-            }
             // It comes with its folder.
             var parent = view.parent(forItem: node)
             while let folder = parent {
@@ -261,6 +280,8 @@ final class ColumnMenu: NSMenu {
 
 private final class EntryCell: NSTableCellView {
     private let label = NSTextField(labelWithString: "")
+    /// A label of its own, so that it can never push the end of the name away.
+    private let note = NSTextField(labelWithString: "")
     private let icon = NSImageView()
 
     init(_ id: NSUserInterfaceItemIdentifier, isName: Bool, isNumber: Bool) {
@@ -289,32 +310,42 @@ private final class EntryCell: NSTableCellView {
             ])
             start = icon.trailingAnchor
         }
+        var end = trailingAnchor
+        if isName {
+            note.lineBreakMode = .byTruncatingMiddle
+            note.usesSingleLineMode = true
+            note.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+            note.textColor = .secondaryLabelColor
+            // It gives up its width first, and then the name is cut.
+            note.setContentCompressionResistancePriority(.init(100), for: .horizontal)
+            note.setContentHuggingPriority(.init(100), for: .horizontal)
+            label.setContentHuggingPriority(.init(300), for: .horizontal)
+            note.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(note)
+            NSLayoutConstraint.activate([
+                note.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
+                note.firstBaselineAnchor.constraint(equalTo: label.firstBaselineAnchor),
+            ])
+            end = note.leadingAnchor
+        }
         NSLayoutConstraint.activate([
             label.leadingAnchor.constraint(equalTo: start, constant: isName ? 6 : 2),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
+            label.trailingAnchor.constraint(equalTo: end, constant: isName ? -8 : -2),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
 
     required init?(coder: NSCoder) { nil }
 
-    /// `place` is the folder of something that was found.
-    func show(_ name: String, place: String, icon image: NSImage, spoken: String) {
-        if place.isEmpty {
-            label.stringValue = name
-        } else {
-            let text = NSMutableAttributedString(string: name, attributes: [.font: NSFont.systemFont(ofSize: NSFont.systemFontSize)])
-            text.append(NSAttributedString(string: "  –  " + place, attributes: [
-                .foregroundColor: NSColor.secondaryLabelColor, .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
-            ]))
-            let style = NSMutableParagraphStyle()
-            style.lineBreakMode = .byTruncatingMiddle
-            text.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: text.length))
-            label.attributedStringValue = text
-        }
+    /// `text` is the folder of something that was found, or what is special about the entry.
+    func show(_ name: String, note text: String, isDimmed: Bool, icon image: NSImage, spoken: String) {
+        label.stringValue = name
+        label.textColor = isDimmed ? .secondaryLabelColor : .labelColor
+        note.stringValue = text
         icon.image = image
         // Name, kind and size as one thing.
         label.setAccessibilityElement(false)
+        note.setAccessibilityElement(false)
         icon.setAccessibilityElement(false)
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)

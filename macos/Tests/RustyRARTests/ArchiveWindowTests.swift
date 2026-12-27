@@ -223,6 +223,19 @@ private final class MemoryDefaults: UserDefaults {
         XCTAssertEqual(unsafeText(3), "3 items have unsafe paths. For safety, nothing can be extracted from this archive.")
     }
 
+    /// The panel outlives the window, and does not keep it.
+    func testThePanelForgetsAClosedWindow() async throws {
+        let holiday = holiday, listing = listing(holiday)
+        try await open { listing }
+        let panel = try XCTUnwrap(QLPreviewPanel.shared())
+        panel.dataSource = controller
+        panel.delegate = controller
+        controller.window?.close()
+        XCTAssertNil(panel.dataSource)
+        XCTAssertNil(panel.delegate)
+        XCTAssertFalse(panel.isVisible)
+    }
+
     func testDragging() async throws {
         let holiday = holiday, listing = listing(holiday)
         try await open { listing }
@@ -244,6 +257,34 @@ private final class MemoryDefaults: UserDefaults {
         }
         await fulfillment(of: [told], timeout: 10)
         XCTAssertFalse(FileManager.default.fileExists(atPath: place.exactPath))
+    }
+
+    /// AppKit asks for every selected row.
+    func testDraggingFarTooMuch() async throws {
+        let entries = (0..<200_000).map { item("file \($0).txt", 1) }, listing = listing(entries)
+        try await open { listing }
+        list.selectAll(nil)
+        try await settle()
+        let start = ContinuousClock.now
+        for row in 0..<20_000 { XCTAssertNil(controller.list.outlineView(list, pasteboardWriterForItem: list.item(atRow: row)!)) }
+        let time = ContinuousClock.now - start
+        print("LAP 20,000 of 200,000 rows refused: \(time)")
+        if !hasThreadSanitizer { XCTAssertLessThan(time, .milliseconds(100)) }
+        XCTAssertTrue(controller.browser.message?.contains("500") ?? false)
+        // Mostly it does not come so far, as the view asks once for all.
+        try await settle()
+        XCTAssertFalse(controller.list.view.onDrag(200_000))
+        try await settle()
+        XCTAssertTrue(controller.list.view.onDrag(500))
+
+        // All but one: then each row has to be looked at.
+        try await settle()
+        list.deselectRow(5)
+        let second = ContinuousClock.now
+        let nodes = controller.list.selection
+        print("LAP selection of 199,999 rows: \(ContinuousClock.now - second)")
+        XCTAssertEqual(nodes.count, 199_999)
+        if !hasThreadSanitizer { XCTAssertLessThan(ContinuousClock.now - second, .milliseconds(500)) }
     }
 
     /// No work for each entry on the main thread that a user would notice.
@@ -291,6 +332,32 @@ private final class MemoryDefaults: UserDefaults {
         await clock.value
     }
 
+    func testLongNoticesHaveRoom() async throws {
+        let holiday = holiday, listing = listing(holiday)
+        try await open { listing }
+        let window = try XCTUnwrap(controller.window)
+        func height() async throws -> CGFloat {
+            window.layoutIfNeeded()
+            try await settle()
+            window.layoutIfNeeded()
+            return window.contentLayoutRect.height - controller.list.scroll.frame.height
+        }
+        window.setContentSize(NSSize(width: 480, height: 480))
+        let none = try await height()
+        controller.browser.message = "short"
+        let one = try await height() - none
+        controller.browser.message = String(repeating: "a long text that needs more than a line ", count: 5)
+        let many = try await height() - none
+        XCTAssertGreaterThan(one, 20)
+        XCTAssertGreaterThan(many, one + 25)
+        window.setContentSize(NSSize(width: 1500, height: 480))
+        let wide = try await height() - none
+        XCTAssertEqual(wide, one, accuracy: 1)
+        controller.browser.message = nil
+        let after = try await height()
+        XCTAssertEqual(after, none, accuracy: 1)
+    }
+
     // ---- Pictures to look at ----
 
     /// Only with RUSTYRAR_PICTURES, the folder for them. Nothing gets on the screen.
@@ -314,6 +381,10 @@ private final class MemoryDefaults: UserDefaults {
         }
         var listing = listing(holiday)
         listing.unsafeEntries = ["../../x"]
+        let long = "Photos/A folder with a long name/Another folder with a long name/"
+        listing.entries += [item(long + "invoice.pdf" + String(repeating: " ", count: 200) + ".command", 900),
+                            item(long + "A very long report about nothing in particular, final version.pdf.command", 900),
+                            item("notes.txt", 5000)]
         let safe = listing
         try await open { safe }
         let window = try XCTUnwrap(controller.window)
@@ -324,6 +395,9 @@ private final class MemoryDefaults: UserDefaults {
         try save(window, "list-dark", dark: true)
         controller.browser.search("o")
         try await settle()
+        list.tableColumn(withIdentifier: .init("name"))?.width = 200
+        try save(window, "narrow")
+        list.tableColumn(withIdentifier: .init("name"))?.width = 340
         controller.browser.message = "\"notes.txt\" could not be extracted.\nThe archive is damaged."
         controller.browser.showsCopyNote = true
         unlink(archive.exactPath)

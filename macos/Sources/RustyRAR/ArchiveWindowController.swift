@@ -47,10 +47,10 @@ import SwiftUI
         DispatchQueue.global(qos: .utility).async { temporary.removeOld() }
     }
 
-    /// When the app ends.
+    /// When the app ends. What was opened in other apps stays, as the user may still work with it.
     func removeCopies() {
         controllers.values.forEach { $0.browser.close() }
-        temporary.removeAll()
+        temporary.removePreviews()
     }
 }
 
@@ -73,6 +73,7 @@ import SwiftUI
     private var buttons: [NSToolbarItem] = []
     private lazy var stateView = NSHostingView(rootView: ArchiveStateView(browser: browser))
     private var announced = ""
+    private var noticeHeight: NSLayoutConstraint?
 
     init(archive: URL, engine: ArchiveEngine, temporary: TemporaryFolders, queue: JobQueue, defaults: UserDefaults = .standard,
          drop: @escaping ([URL]) -> Void, add: @escaping () -> Void) {
@@ -142,8 +143,13 @@ import SwiftUI
     }
 
     private func makeContent() -> NSView {
-        let notices = NSHostingView(rootView: ArchiveNotices(browser: browser, loadAgain: { [weak self] in self?.browser.load() },
-                                                             showUnsafe: { [weak self] in self?.showUnsafe() }))
+        let notices = NSHostingView(rootView: ArchiveNotices(
+            browser: browser, loadAgain: { [weak self] in self?.browser.load() }, showUnsafe: { [weak self] in self?.showUnsafe() },
+            onHeight: { [weak self] in self?.noticeHeight?.constant = $0 }))
+        // Its own size would be that of texts on one line.
+        notices.sizingOptions = []
+        noticeHeight = notices.heightAnchor.constraint(equalToConstant: 0)
+        noticeHeight?.isActive = true
         let status = NSHostingView(rootView: ArchiveStatus(browser: browser, selected: selected))
         let state = stateView
         let content = NSView()
@@ -153,11 +159,9 @@ import SwiftUI
             view.leadingAnchor.constraint(equalTo: content.leadingAnchor).isActive = true
             view.trailingAnchor.constraint(equalTo: content.trailingAnchor).isActive = true
         }
-        for view in [notices, status] {
-            view.setContentHuggingPriority(.required, for: .vertical)
-            view.setContentCompressionResistancePriority(.required, for: .vertical)
-            view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        }
+        status.setContentHuggingPriority(.required, for: .vertical)
+        status.setContentCompressionResistancePriority(.required, for: .vertical)
+        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         NSLayoutConstraint.activate([
             notices.topAnchor.constraint(equalTo: content.safeAreaLayoutGuide.topAnchor),
             list.scroll.topAnchor.constraint(equalTo: notices.bottomAnchor),
@@ -279,7 +283,9 @@ import SwiftUI
     @objc func find(_ sender: Any?) { search.beginSearchInteraction() }
     @objc func loadAgain(_ sender: Any?) { browser.load() }
     @objc func addToArchive(_ sender: Any?) { add() }
-    @objc func testArchive(_ sender: Any?) { if browser.isUsable { queue.add(browser.test) } }
+    @objc func testArchive(_ sender: Any?) {
+        if browser.isUsable { queue.add(browser.test, known: browser.passwords) }
+    }
 
     @objc func toggleColumn(_ sender: NSMenuItem) {
         if let key = (sender.representedObject as? String).flatMap(SortKey.init) { list.toggle(key) }
@@ -300,8 +306,8 @@ import SwiftUI
         guard browser.isUsable, window?.attachedSheet == nil else { return }
         let nodes = list.selection
         Task {
-            guard let target = await target(), browser.isUsable else { return }
-            queue.add(browser.extraction(of: nodes, to: target))
+            guard let target = await target(), let work = await browser.extraction(of: nodes, to: target) else { return }
+            queue.add(work, known: browser.passwords)
         }
     }
 
@@ -463,6 +469,8 @@ struct ArchiveNotices: View {
     @ObservedObject var browser: ArchiveBrowser
     let loadAgain: () -> Void
     let showUnsafe: () -> Void
+    /// What the notices need at the width that they have.
+    let onHeight: (CGFloat) -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -474,7 +482,7 @@ struct ArchiveNotices: View {
                 }
                 if browser.unsafeCount > 0 { notice("shield", unsafeText(browser.unsafeCount)) { Button(L("Show Names…"), action: showUnsafe) } }
                 if browser.showsCopyNote {
-                    notice("info.circle", L("The opened file is a temporary copy. Changes to it are not saved into the archive.")) {
+                    notice("info.circle", L("The opened file is a temporary copy. Changes are not saved into the archive. To keep the file, save it in another place.")) {
                         Button(L("OK")) { browser.showsCopyNote = false }
                     }
                 }
@@ -484,6 +492,11 @@ struct ArchiveNotices: View {
             }
         }
         .frame(maxWidth: .infinity)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(GeometryReader { place in
+            Color.clear.onAppear { onHeight(place.size.height) }.onChange(of: place.size.height) { onHeight($0) }
+        })
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 
     private func notice(_ symbol: String, _ text: String, @ViewBuilder button: () -> some View) -> some View {
