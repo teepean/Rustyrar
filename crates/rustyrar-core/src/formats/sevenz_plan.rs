@@ -109,18 +109,50 @@ fn nameable(size: u64) -> u64 {
     if size - power >= power / 2 { power + power / 2 } else { power }
 }
 
+/// Which files are next to each other in a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Order {
+    /// By extension, then by name.
+    Extension,
+    /// By the path in the archive, about like 7-Zip.
+    Path,
+}
+
+impl Order {
+    /// The better order for `level`, measured on source code, on mixed documents and images, and on
+    /// 324 MB of Rust build files.
+    ///
+    /// Copies often have the same name and another extension (`x.rlib`, `x.rmeta`). By path they
+    /// are neighbours. By extension they can be further apart than the dictionary reaches: the
+    /// build files took 68 MB instead of 38 MB with `Normal`, and 67 MB instead of 37 MB with
+    /// `Maximum`. The dictionary of `Ultra` reaches far enough, and there the order by extension
+    /// was 0.2% smaller.
+    pub fn of(level: CompressionLevel) -> Self {
+        match level {
+            CompressionLevel::Ultra => Self::Extension,
+            _ => Self::Path,
+        }
+    }
+}
+
 /// Group the files and links for solid compression, at most `solid_block_size` bytes in a block
-/// unless a single file is larger. Similar files are next to each other: they are sorted by
-/// extension, then by name. x86 programs have blocks of their own.
+/// unless a single file is larger. They are sorted, so the order in which the disk lists them does
+/// not matter. x86 programs have blocks of their own.
 ///
 /// With a block size of 0 each file is on its own, in the order of `items`.
-pub(crate) fn plan_blocks(mut items: Vec<InputItem>, solid_block_size: u64) -> Vec<Block> {
-    if solid_block_size > 0 {
-        items.sort_by_cached_key(|item| {
+pub(crate) fn plan_blocks(
+    mut items: Vec<InputItem>,
+    solid_block_size: u64,
+    order: Order,
+) -> Vec<Block> {
+    match order {
+        _ if solid_block_size == 0 => {}
+        Order::Extension => items.sort_by_cached_key(|item| {
             let path = Path::new(&item.archive_path);
             let part = |part: Option<&std::ffi::OsStr>| part.map(|p| p.to_owned());
             (part(path.extension()), part(path.file_name()), item.archive_path.clone())
-        });
+        }),
+        Order::Path => items.sort_by(|a, b| a.archive_path.cmp(&b.archive_path)),
     }
     // In a sorted list the programs come after the rest.
     let (programs, rest): (Vec<_>, Vec<_>) = items.into_iter().partition(is_x86_program);
@@ -281,12 +313,23 @@ mod tests {
                 .map(|(name, size)| item(name, size))
                 .to_vec()
         };
-        let blocks = plan_blocks(items(), 10);
+        let blocks = plan_blocks(items(), 10, Order::Extension);
         let expected = [vec!["none"], vec!["big.rs"], vec!["c.rs", "z/a.txt"], vec!["b.txt"]];
         assert_eq!(names(&blocks), expected);
-        let blocks = plan_blocks(items(), 0);
-        assert_eq!(names(&blocks), [["b.txt"], ["z/a.txt"], ["c.rs"], ["big.rs"], ["none"]]);
-        assert!(plan_blocks(Vec::new(), 10).is_empty());
+        let blocks = plan_blocks(items(), 10, Order::Path);
+        let expected = [vec!["b.txt"], vec!["big.rs"], vec!["c.rs", "none", "z/a.txt"]];
+        assert_eq!(names(&blocks), expected);
+        for order in [Order::Extension, Order::Path] {
+            // The order on the disk makes no difference.
+            let mut reversed = items();
+            reversed.reverse();
+            let blocks = plan_blocks(items(), 10, order);
+            assert_eq!(names(&plan_blocks(reversed, 10, order)), names(&blocks));
+
+            let blocks = plan_blocks(items(), 0, order);
+            assert_eq!(names(&blocks), [["b.txt"], ["z/a.txt"], ["c.rs"], ["big.rs"], ["none"]]);
+            assert!(plan_blocks(Vec::new(), 10, order).is_empty());
+        }
     }
 
     #[test]

@@ -163,23 +163,28 @@ fn blocks_are_solid_and_sorted() {
     fx.write("src/c.rs", b"code");
     fx.write("src/program", &x86_program());
     fx.write("src/none", b"");
-    let archive = create(&fx.options(CompressionLevel::Normal));
-    let read = header(&archive);
-    let expected = [vec!["src/c.rs", "src/x/a.txt", "src/b.txt"], vec!["src/program"]];
-    assert_eq!(blocks(&read), expected);
-    assert!(!methods(&read, 0).contains(&"BCJ_X86"));
-    assert!(methods(&read, 1).contains(&"BCJ_X86"));
-    fx.extract(&archive, None, &[]).unwrap();
-    assert!(fs::read(fx.out().join("src/program")).unwrap() == x86_program());
-    assert_eq!(fs::read(fx.out().join("src/none")).unwrap(), b"");
+    // Ultra puts files of one type together, the other levels files with similar paths.
+    let by_path = vec!["src/b.txt", "src/c.rs", "src/x/a.txt"];
+    let by_extension = vec!["src/c.rs", "src/x/a.txt", "src/b.txt"];
+    for (level, sorted) in [
+        (CompressionLevel::Fast, &by_path),
+        (CompressionLevel::Normal, &by_path),
+        (CompressionLevel::Maximum, &by_path),
+        (CompressionLevel::Ultra, &by_extension),
+    ] {
+        let archive = create(&fx.options(level));
+        let read = header(&archive);
+        assert_eq!(blocks(&read), [sorted.clone(), vec!["src/program"]], "{level:?}");
+        assert!(!methods(&read, 0).contains(&"BCJ_X86"));
+        assert!(methods(&read, 1).contains(&"BCJ_X86"));
+        fx.extract(&archive, None, &[]).unwrap();
+        assert!(fs::read(fx.out().join("src/program")).unwrap() == x86_program());
+        assert_eq!(fs::read(fx.out().join("src/none")).unwrap(), b"");
+    }
 
     // A small limit splits them.
     let archive = create(&with_blocks_of(fx.options(CompressionLevel::Normal), 10));
-    let expected = [
-        vec!["src/c.rs", "src/x/a.txt"],
-        vec!["src/b.txt"],
-        vec!["src/program"],
-    ];
+    let expected = [vec!["src/b.txt", "src/c.rs"], vec!["src/x/a.txt"], vec!["src/program"]];
     assert_eq!(blocks(&header(&archive)), expected);
 }
 

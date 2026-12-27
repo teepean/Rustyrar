@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use crate::RustyRarError;
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::sevenz_plan::{
-    Block, blocks_at_once, check_advanced, physical_memory, plan_blocks, settings,
+    Block, Order, blocks_at_once, check_advanced, physical_memory, plan_blocks, settings,
 };
 use crate::formats::{
     InputFile, InputItem, Inputs, ItemKind, add_symlink, build_listing_from_volumes,
@@ -441,7 +441,7 @@ pub fn create_7z(
         stopped: AtomicBool::new(false),
         error: Mutex::new(None),
     };
-    let blocks = plan_blocks(packed, settings.solid_block_size);
+    let blocks = plan_blocks(packed, settings.solid_block_size, Order::of(level));
     let threads = thread_count(threads, level);
     let mut rest = blocks.as_slice();
     while !rest.is_empty() {
