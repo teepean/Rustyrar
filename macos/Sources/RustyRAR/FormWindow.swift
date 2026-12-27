@@ -90,12 +90,13 @@ struct FormRow<Content: View>: View {
 struct Caption: View {
     let text: String
     var symbol: String?
+    /// Names can be very long. Nil for a text without any.
+    var lines: Int? = 4
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 5) {
             if let symbol { Image(systemName: symbol).accessibilityHidden(true) }
-            // Names can be very long.
-            Text(verbatim: text).lineLimit(4).truncationMode(.middle).fixedSize(horizontal: false, vertical: true)
+            Text(verbatim: text).lineLimit(lines).truncationMode(.middle).fixedSize(horizontal: false, vertical: true)
         }
         .font(.callout).foregroundColor(.secondary)
         .accessibilityElement(children: .combine)

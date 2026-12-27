@@ -1,0 +1,194 @@
+import AppKit
+import FinderShared
+import SwiftUI
+import UniformTypeIdentifiers
+import XCTest
+@testable import RustyRAR
+@testable import RustyRARKit
+
+/// Stands in for macOS. The real default apps are neither read nor changed.
+@MainActor private final class FakeDefaultApps: DefaultAppService {
+    static let us = "dev.rustyrar.native"
+    var ours: Set<UTType> = []
+    var allows = true
+    var asked = 0
+
+    func type(for suffix: String) -> UTType? { UTType(importedAs: "dev.rustyrar.test." + (suffix == "tbz" ? "tbz2" : suffix)) }
+    func app(for type: UTType) -> DefaultApp? {
+        if ours.contains(type) { return DefaultApp(identifier: Self.us, name: "RustyRAR") }
+        if type == self.type(for: "iso") { return DefaultApp(identifier: "a", name: "DiskImageMounter") }
+        if ["cab", "001"].contains(where: { self.type(for: $0) == type }) { return nil }
+        return DefaultApp(identifier: "b", name: type == self.type(for: "rar") ? "An App With a Very Long Name for Opening Many Kinds of Archives" : "Archive Utility")
+    }
+    func makeDefault(for type: UTType) async throws {
+        asked += 1
+        if allows { ours.insert(type) } else { throw CocoaError(.userCancelled) }
+    }
+}
+
+/// The settings window, which never gets on the screen here.
+@MainActor final class SettingsWindowTests: XCTestCase {
+    private var defaults: MemoryDefaults!
+    private var system: FakeDefaultApps!
+    private var settings: SettingsWindow!
+    private var isExtensionOn = true
+    private var opened = 0
+
+    override func setUp() async throws {
+        _ = NSApplication.shared
+        defaults = MemoryDefaults()
+        system = FakeDefaultApps()
+        isExtensionOn = true
+        opened = 0
+        make()
+    }
+
+    override func tearDown() async throws {
+        settings.window.close()
+        settings = nil
+    }
+
+    private func make() {
+        let suffixes = ["zip", "7z", "rar", "tar", "tgz", "gz", "tzst", "zst", "zstd", "tbz2", "tbz", "bz2", "txz", "xz", "iso", "cab", "lha", "lzh", "001", "r00"]
+        settings = SettingsWindow(
+            model: SettingsModel(defaults: defaults, isExtensionOn: { [unowned self] in isExtensionOn }),
+            apps: DefaultApps(suffixes: suffixes, identifier: FakeDefaultApps.us, system: system),
+            defaults: defaults, openExtensionSettings: { [unowned self] in opened += 1 })
+    }
+
+    private func settle() async throws {
+        for _ in 1...6 {
+            try await Task.sleep(for: .milliseconds(15))
+            settings.window.contentView?.layoutSubtreeIfNeeded()
+            settings.window.layoutIfNeeded()
+        }
+    }
+
+    private func key(_ characters: String, _ code: UInt16, _ modifiers: NSEvent.ModifierFlags = []) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: settings.window.windowNumber, context: nil,
+            characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+    }
+
+    // ---- Tests ----
+
+    func testPages() async throws {
+        XCTAssertEqual(settings.page, .general)
+        try await settle()
+        let window = settings.window, top = window.frame.maxY
+        XCTAssertEqual(window.toolbar?.items.map(\.label), ["General", "Finder Menu", "File Types"])
+        XCTAssertTrue(window.performKeyEquivalent(with: try key("2", 19, .command)))
+        try await settle()
+        XCTAssertEqual(settings.page, .finder)
+        XCTAssertEqual(window.title, "Finder Menu")
+        XCTAssertEqual(window.toolbar?.selectedItemIdentifier?.rawValue, "finder")
+        XCTAssertEqual(window.frame.maxY, top, accuracy: 1)
+        XCTAssertEqual(window.contentLayoutRect.width, 580, accuracy: 1)
+        XCTAssertGreaterThan(window.contentLayoutRect.height, 300)
+        // Remembered for the next window.
+        make()
+        XCTAssertEqual(settings.page, .finder)
+        XCTAssertEqual(settings.window.title, "Finder Menu")
+        XCTAssertTrue(settings.window.performKeyEquivalent(with: try key("\t", 48, .control)))
+        XCTAssertEqual(settings.page, .fileTypes)
+        XCTAssertTrue(settings.window.performKeyEquivalent(with: try key("\t", 48, .control)))
+        XCTAssertEqual(settings.page, .general)
+        XCTAssertTrue(settings.window.performKeyEquivalent(with: try key("\t", 48, [.control, .shift])))
+        XCTAssertEqual(settings.page, .fileTypes)
+        XCTAssertFalse(settings.window.performKeyEquivalent(with: try key("4", 21, .command)))
+    }
+
+    func testEscapeCloses() async throws {
+        for page in SettingsPage.allCases {
+            make()
+            settings.select(page)
+            try await settle()
+            var closed = 0
+            let watching = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: settings.window, queue: nil) { _ in closed += 1 }
+            settings.window.cancelOperation(nil)
+            XCTAssertEqual(closed, 1, "\(page)")
+            NotificationCenter.default.removeObserver(watching)
+        }
+    }
+
+    func testTheStateOfTheExtensionIsReadAgain() {
+        XCTAssertTrue(settings.model.isExtensionOn)
+        isExtensionOn = false
+        settings.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
+        XCTAssertFalse(settings.model.isExtensionOn)
+    }
+
+    /// A line appears. The page grows downwards.
+    func testTheTopStaysWhenThePageGrows() async throws {
+        settings.select(.fileTypes)
+        try await settle()
+        let before = settings.window.frame
+        system.allows = false
+        await settings.apps.use(settings.apps.rows[0])
+        try await settle()
+        XCTAssertGreaterThan(settings.window.frame.height, before.height + 5)
+        XCTAssertEqual(settings.window.frame.maxY, before.maxY, accuracy: 1)
+    }
+
+    func testAPageThatIsHigherThanTheScreen() {
+        func size(_ height: CGFloat) -> CGSize { NSHostingController(rootView: SettingsPane(limit: 300) { Color.red.frame(height: height) }).view.fittingSize }
+        XCTAssertEqual(size(100), CGSize(width: 580, height: 140))
+        XCTAssertEqual(size(1000), CGSize(width: 580, height: 300))
+    }
+
+    func testTextsOfTheRows() {
+        settings.select(.fileTypes)
+        XCTAssertEqual(settings.apps.rows.map(\.title), [
+            ".zip", ".7z", ".rar", ".tar", ".tgz", ".gz, .tar.gz", ".tzst", ".zst, .tar.zst", ".zstd", ".tbz2, .tbz", ".bz2, .tar.bz2", ".txz", ".xz, .tar.xz",
+            ".iso – disk image", ".cab", ".lha", ".lzh", ".001 – first part of a split archive", ".r00 – part of a split RAR",
+        ])
+        XCTAssertEqual(settings.apps.rows[0].appText, "Opens with Archive Utility")
+        XCTAssertEqual(settings.apps.rows[14].appText, "No app opens it")
+        XCTAssertEqual(system.asked, 0)
+    }
+
+    // ---- Pictures to look at ----
+
+    /// Only with RUSTYRAR_PICTURES, the folder for them. Nothing gets on the screen.
+    func testPictures() async throws {
+        guard let target = ProcessInfo.processInfo.environment["RUSTYRAR_PICTURES"] else { throw XCTSkip("no folder for pictures") }
+        func save(_ name: String, dark: Bool = false) async throws {
+            let window = settings.window
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            try await settle()
+            let view = try XCTUnwrap(window.contentView?.superview)
+            let image = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.effectiveAppearance.performAsCurrentDrawingAppearance {
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: image)
+                NSColor.windowBackgroundColor.setFill()
+                view.bounds.fill()
+                NSGraphicsContext.restoreGraphicsState()
+            }
+            view.cacheDisplay(in: view.bounds, to: image)
+            try XCTUnwrap(image.representation(using: .png, properties: [:])).write(to: URL(exactPath: target).appending(exactName: name + ".png"))
+        }
+        func both(_ name: String) async throws {
+            try await save(name + "-light")
+            try await save(name + "-dark", dark: true)
+        }
+        try await both("general")
+        settings.model.general.format = .tar
+        settings.model.general.afterExtracting = .showInFinder
+        try await save("general-tar")
+        settings.select(.finder)
+        try await both("finder")
+        isExtensionOn = false
+        settings.refresh()
+        settings.model.menu = FinderMenuSettings(enabled: [], useSubmenu: false)
+        try await save("finder-off-and-empty")
+        settings.select(.fileTypes)
+        try await both("file-types")
+        let rows = settings.apps.rows
+        await settings.apps.use(rows[0])
+        settings.apps.explain(rows[0])
+        system.allows = false
+        await settings.apps.use(rows[1])
+        try await save("file-types-notes")
+    }
+}

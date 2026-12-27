@@ -55,6 +55,19 @@ public func menuModel(for urls: [URL], isDirectory: (URL) -> Bool, settings: Fin
     return menu
 }
 
+/// All items with their titles for an archive and a file of this name, in the order of the menu. For Settings.
+public func menuItems(named name: String) -> [(command: FinderCommand, title: String)] {
+    let nodes = menuModel(for: [URL(exactPath: "/" + name + ".zip")], isDirectory: { _ in false }, settings: FinderMenuSettings(useSubmenu: false))
+    return nodes.compactMap { node in
+        switch node {
+        case .item(let title, let command, _): return (command, title)
+        // The only one that is left.
+        case .submenu(let title, _): return (.checksum, title)
+        case .separator: return nil
+        }
+    }
+}
+
 private func filled(_ template: String, _ name: String) -> String {
     // Not `String(format:)`: a bad translation must not crash.
     template.replacingOccurrences(of: "%@", with: name)

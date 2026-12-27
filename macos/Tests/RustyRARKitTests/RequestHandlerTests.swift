@@ -66,6 +66,19 @@ final class RequestHandlerTests: XCTestCase {
         XCTAssertEqual(queue.jobs.count, 6)
     }
 
+    /// Finder shows them together when the last is ready.
+    func testArchivesOfOneRequestBelongTogether() async throws {
+        var shown: [[Job.Place]] = []
+        queue = JobQueue(engine: engine, extracted: { shown.append($0) })
+        let archives = try ["a.zip", "b.zip"].map { try folder.file($0) }
+        engine.onExtract = { request, _ in summary(request.archivePath.deletingPathExtension()) }
+        await send(.extractToFolder, archives)
+        await send(.extractHere, archives)
+        await queue.waitUntilFinished()
+        XCTAssertEqual(shown.count, 2)
+        XCTAssertEqual(shown.first?.count, 2)
+    }
+
     func testDeclinedRequestDoesNothing() async throws {
         answer = false
         let archive = try folder.file("a.zip")

@@ -182,13 +182,16 @@ private final class EscapeWindow: NSWindow {
             return [job.work.name + ": " + text] + job.skipped.map { singleLine($0.path) + ": " + $0.reason }
         }
     }
+}
 
-    func show(_ place: Job.Place) {
-        switch place {
-        case .item(let file): NSWorkspace.shared.activateFileViewerSelecting([file])
-        case .inside(let folder): NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: folder.exactPath)
-        }
+/// Brings Finder to the front. All in one folder, or a single `.inside`.
+@MainActor func showInFinder(_ places: [Job.Place]) {
+    if case .inside(let folder)? = places.first {
+        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: folder.exactPath)
+        return
     }
+    let files = places.compactMap { if case .item(let file) = $0 { return file } else { return nil } }
+    if !files.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(files) }
 }
 
 private struct ProgressContent: View {
@@ -294,7 +297,7 @@ private struct ProgressContent: View {
         HStack {
             if let place = job.place {
                 Button(L("Show in Finder")) {
-                    model.show(place)
+                    showInFinder([place])
                     close()
                 }
             }

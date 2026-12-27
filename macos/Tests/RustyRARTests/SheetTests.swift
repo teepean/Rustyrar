@@ -6,7 +6,7 @@ import XCTest
 @testable import RustyRARKit
 
 /// Settings that are never written to the disk.
-private final class MemoryDefaults: UserDefaults {
+final class MemoryDefaults: UserDefaults {
     private var values: [String: Any] = [:]
     override func object(forKey key: String) -> Any? { values[key] }
     override func data(forKey key: String) -> Data? { values[key] as? Data }

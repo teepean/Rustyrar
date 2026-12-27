@@ -204,4 +204,23 @@ final class MenuModelTests: XCTestCase {
         let name = "Päivän kuvat 🎉 👨‍👩‍👧 (2026) & co."
         XCTAssertTrue(titles(menu([file("/a/\(name).zip")])).contains("Extract to \"\(name)/\""))
     }
+
+    // ---- For Settings ----
+
+    func testItemsForSettings() {
+        let items = menuItems(named: "name")
+        XCTAssertEqual(items.map(\.command), FinderCommand.allCases)
+        XCTAssertEqual(items.map(\.title), [
+            "Open Archive", "Extract Files…", "Extract Here", "Extract to \"name/\"", "Test Archive",
+            "Add to Archive…", "Compress and Email…", "Add to \"name.7z\"", "Compress to \"name.7z\" and Email", "Add to \"name.zip\"",
+            "Compress to \"name.zip\" and Email", "CRC SHA",
+        ])
+    }
+
+    /// Then the extension gives Finder no menu.
+    func testNothingIsLeft() {
+        for useSubmenu in [true, false] {
+            XCTAssertEqual(menu([file("/a.zip")], settings: FinderMenuSettings(enabled: [], useSubmenu: useSubmenu)), [])
+        }
+    }
 }

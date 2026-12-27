@@ -99,6 +99,16 @@ extension Job {
     }
 }
 
+/// Those that one window of Finder can show, together with the first one. The archives can come from very many folders.
+func inOneWindow(_ places: [Job.Place]) -> [Job.Place] {
+    guard case .item(let first)? = places.first else { return Array(places.prefix(1)) }
+    var seen: Set<String> = []
+    return places.filter {
+        guard case .item(let file) = $0, file.folder == first.folder else { return false }
+        return seen.insert(file.exactPath).inserted
+    }
+}
+
 extension JobWork {
     /// The archive that the job is about.
     public var name: String {

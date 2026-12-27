@@ -1,0 +1,186 @@
+import UniformTypeIdentifiers
+import XCTest
+@testable import RustyRARKit
+
+/// Stands in for macOS. The real default apps are neither read nor changed.
+@MainActor final class FakeDefaultApps: DefaultAppService {
+    static let us = "dev.rustyrar.native"
+    var apps: [UTType: DefaultApp] = [:]
+    /// The question of macOS, for each type that is to be changed.
+    var onQuestion: (UTType) async throws -> Bool = { _ in true }
+    private(set) var asked: [UTType] = []
+
+    func type(for suffix: String) -> UTType? {
+        // Two names of one type, as on a real Mac.
+        UTType(importedAs: "dev.rustyrar.test." + (suffix == "tbz" ? "tbz2" : suffix))
+    }
+
+    func app(for type: UTType) -> DefaultApp? { apps[type] }
+
+    func makeDefault(for type: UTType) async throws {
+        asked.append(type)
+        if try await onQuestion(type) { apps[type] = DefaultApp(identifier: Self.us, name: "RustyRAR") }
+    }
+}
+
+@MainActor final class DefaultAppsTests: XCTestCase {
+    private var system: FakeDefaultApps!
+    private var apps: DefaultApps!
+
+    private func make(_ suffixes: [String] = ["zip", "tbz2", "tbz", "iso", "7z"]) {
+        system = FakeDefaultApps()
+        for suffix in suffixes { system.apps[system.type(for: suffix)!] = DefaultApp(identifier: "com.apple.archiveutility", name: "Archive Utility") }
+        apps = DefaultApps(suffixes: suffixes, identifier: FakeDefaultApps.us, system: system)
+        apps.refresh()
+    }
+
+    private func row(_ suffix: String) -> DefaultApps.Row { apps.rows.first { $0.suffixes.contains(suffix) }! }
+
+    func testRows() {
+        make()
+        XCTAssertEqual(apps.rows.map(\.suffixes), [["zip"], ["tbz2", "tbz"], ["iso"], ["7z"]])
+        XCTAssertEqual(row("zip").appName, "Archive Utility")
+        XCTAssertFalse(apps.rows.contains(where: \.isOurs))
+        XCTAssertEqual(apps.rows.filter(\.isDiskImage).map(\.suffixes), [["iso"]])
+        // Another copy of the app counts too, and nothing opens the last one.
+        system.apps = [row("zip").type: DefaultApp(identifier: "DEV.rustyrar.native", name: "RustyRAR 2")]
+        apps.refresh()
+        XCTAssertTrue(row("zip").isOurs)
+        XCTAssertNil(row("7z").appName)
+        XCTAssertEqual(system.asked, [])
+    }
+
+    func testEachDeclaredTypeHasARow() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("App/Info.plist")
+        let info = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: file), format: nil) as? [String: Any])
+        let suffixes = DefaultApps.declaredSuffixes(in: info)
+        XCTAssertEqual(suffixes.count, 20)
+        XCTAssertTrue(Set(["zip", "7z", "rar", "iso", "001", "r00"]).isSubset(of: suffixes))
+        make(suffixes)
+        XCTAssertEqual(apps.rows.flatMap(\.suffixes).sorted(), suffixes.sorted())
+        XCTAssertEqual(DefaultApps.declaredSuffixes(in: nil), [])
+    }
+
+    func testTicking() async {
+        make()
+        let answer = Signal(), asking = Signal()
+        system.onQuestion = { _ in asking.set(); await answer.wait(); return true }
+        let ticking = Task { await apps.use(row("zip")) }
+        await asking.wait()
+        // Ticked while macOS asks, and a second click changes nothing.
+        XCTAssertTrue(row("zip").isTicked)
+        XCTAssertFalse(row("zip").isOurs)
+        await apps.use(row("zip"))
+        answer.set()
+        await ticking.value
+        XCTAssertTrue(row("zip").isOurs)
+        XCTAssertEqual(row("zip").appName, "RustyRAR")
+        XCTAssertNil(row("zip").note)
+        XCTAssertEqual(system.asked.count, 1)
+        XCTAssertFalse(row("7z").isTicked)
+    }
+
+    /// macOS tells it with an error, or perhaps not at all.
+    func testADeclinedQuestion() async {
+        for error in [nil, CocoaError(.userCancelled)] {
+            make()
+            system.onQuestion = { _ in if let error { throw error } else { return false } }
+            await apps.use(row("zip"))
+            XCTAssertFalse(row("zip").isTicked)
+            XCTAssertEqual(row("zip").appName, "Archive Utility")
+            XCTAssertEqual(row("zip").note, .notChanged)
+            // The next try begins anew.
+            system.onQuestion = { _ in true }
+            await apps.use(row("zip"))
+            XCTAssertTrue(row("zip").isTicked)
+            XCTAssertNil(row("zip").note)
+        }
+    }
+
+    /// macOS can't take a default app back.
+    func testUntickingExplains() async {
+        make()
+        await apps.use(row("zip"))
+        apps.explain(row("zip"))
+        XCTAssertTrue(row("zip").isTicked)
+        XCTAssertEqual(row("zip").note, .chooseInFinder)
+        XCTAssertEqual(system.asked.count, 1)
+        // The user has done it in Finder.
+        system.apps[row("zip").type] = DefaultApp(identifier: "com.apple.archiveutility", name: "Archive Utility")
+        apps.refresh()
+        XCTAssertFalse(row("zip").isTicked)
+        XCTAssertNil(row("zip").note)
+    }
+
+    func testAllLeavesDiskImagesOut() async {
+        make()
+        await apps.use(row("7z"))
+        XCTAssertTrue(apps.canUseAll)
+        await apps.useAll()
+        XCTAssertEqual(system.asked, [row("7z"), row("zip"), row("tbz2")].map(\.type))
+        XCTAssertFalse(row("iso").isTicked)
+        XCTAssertFalse(apps.canUseAll)
+        // Only on its own.
+        await apps.use(row("iso"))
+        XCTAssertTrue(row("iso").isOurs)
+    }
+
+    /// Whoever says no once is not asked for all the others.
+    func testAllStopsAtNo() async {
+        make()
+        system.onQuestion = { [unowned self] type in type != row("tbz2").type }
+        await apps.useAll()
+        XCTAssertEqual(system.asked, [row("zip"), row("tbz2")].map(\.type))
+        XCTAssertTrue(row("zip").isOurs)
+        XCTAssertFalse(row("7z").isTicked)
+        XCTAssertFalse(apps.isAsking)
+    }
+
+    func testAllStopsWhenTheWindowCloses() async {
+        make()
+        let asking = Signal(), answer = Signal()
+        system.onQuestion = { _ in asking.set(); await answer.wait(); return true }
+        let all = Task { await apps.useAll() }
+        await asking.wait()
+        XCTAssertTrue(apps.isAsking)
+        XCTAssertFalse(apps.canUseAll)
+        all.cancel()
+        answer.set()
+        await all.value
+        XCTAssertEqual(system.asked.count, 1)
+        XCTAssertTrue(row("zip").isOurs)
+    }
+
+    func testATickDuringAll() async {
+        make()
+        let asking = Signal(), answer = Signal()
+        system.onQuestion = { _ in asking.set(); await answer.wait(); return true }
+        let all = Task { await apps.useAll() }
+        await asking.wait()
+        let tick = Task { await apps.use(row("tbz2")) }
+        while !row("tbz2").isAsking { await Task.yield() }
+        answer.set()
+        await all.value
+        await tick.value
+        XCTAssertEqual(apps.rows.filter(\.isOurs).map(\.suffixes), [["zip"], ["tbz2", "tbz"], ["7z"]])
+        XCTAssertEqual(system.asked.count, 3)
+    }
+
+    /// One question of macOS at a time.
+    func testTwoTicks() async {
+        make()
+        let open = Shared(0), most = Shared(0)
+        system.onQuestion = { _ in
+            let now = open.change { $0 += 1; return $0 }
+            most.change { $0 = max($0, now) }
+            try await Task.sleep(for: .milliseconds(20))
+            open.change { $0 -= 1 }
+            return true
+        }
+        async let first: Void = apps.use(row("zip"))
+        async let second: Void = apps.use(row("7z"))
+        _ = await (first, second)
+        XCTAssertEqual(most.value, 1)
+        XCTAssertTrue(row("zip").isOurs && row("7z").isOurs)
+    }
+}

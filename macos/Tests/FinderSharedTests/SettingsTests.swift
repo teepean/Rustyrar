@@ -35,7 +35,7 @@ final class SettingsTests: XCTestCase {
         XCTAssertTrue(stored.isEmpty, "\(stored)")
     }
 
-    func testRoundTrip() {
+    func testFinderSettingsRoundTrip() {
         let settings = FinderMenuSettings(enabled: [.open, .checksum], useSubmenu: false, showIcons: false)
         settings.save(to: defaults)
         XCTAssertEqual(FinderMenuSettings(defaults: UserDefaults(suiteName: suite)!), settings)
@@ -48,6 +48,14 @@ final class SettingsTests: XCTestCase {
         settings.enabled.remove(.test)
         settings.save(to: defaults)
         XCTAssertEqual(stored["finderDisabledCommands"] as? [String], ["test"])
+    }
+
+    /// Only the turned-off ones are saved, so a command that comes with a later version is on.
+    func testNewCommandsDefaultToOn() {
+        // Saved by a version that did not know the emails yet, with all that it knew turned off.
+        let known = FinderCommand.allCases.filter { ![.email, .email7z, .emailZip].contains($0) }
+        defaults.set(known.map(\.rawValue), forKey: "finderDisabledCommands")
+        XCTAssertEqual(FinderMenuSettings(defaults: defaults).enabled, [.email, .email7z, .emailZip])
     }
 
     func testUnknownSavedCommandIsIgnored() {

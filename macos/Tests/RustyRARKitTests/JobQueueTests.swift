@@ -867,4 +867,110 @@ final class JobQueueTests: XCTestCase {
         XCTAssertEqual(freeSpace(plain: 5, important: 7), 7)
         XCTAssertNil(freeSpace(plain: nil, important: nil))
     }
+
+    // ---- What Finder shows afterwards ----
+
+    private func watchedQueue(_ shown: Shared<[[Job.Place]]>) -> JobQueue {
+        let queue = JobQueue(engine: engine, extracted: { places in shown.change { $0.append(places) } })
+        queue.prompter = prompter
+        return queue
+    }
+
+    func testSeveralArchivesAreShownOnceAtTheEnd() async throws {
+        let shown = Shared<[[Job.Place]]>([]), archives = try ["a.zip", "b.zip", "c.zip"].map { try folder.file($0) }
+        queue = watchedQueue(shown)
+        let done = Shared(0)
+        engine.onExtract = { request, _ in
+            XCTAssertEqual(shown.value.count, 0)
+            done.change { $0 += 1 }
+            return summary(request.archivePath.deletingPathExtension())
+        }
+        queue.add(archives.map { extraction($0) })
+        await queue.waitUntilFinished()
+        XCTAssertEqual(done.value, 3)
+        XCTAssertEqual(shown.value, [["a", "b", "c"].map { .item(folder.url.appending(exactName: $0)) }])
+    }
+
+    /// Something was extracted, but the message about the failure must not disappear behind Finder.
+    func testNothingIsShownAfterAFailure() async throws {
+        let shown = Shared<[[Job.Place]]>([]), archives = try ["a.zip", "b.zip", "c.zip"].map { try folder.file($0) }
+        queue = watchedQueue(shown)
+        engine.onExtract = { request, _ in
+            if request.archivePath.lastPathComponent == "b.zip" { throw EngineError(code: "damaged", message: "") }
+            return summary(request.archivePath)
+        }
+        queue.add(archives.map { extraction($0) })
+        await queue.waitUntilFinished()
+        queue.add(extraction(archives[1]))
+        await queue.waitUntilFinished()
+        XCTAssertEqual(shown.value, [])
+        // The next request has nothing to do with it.
+        queue.add(extraction(archives[0]))
+        await queue.waitUntilFinished()
+        XCTAssertEqual(shown.value.count, 1)
+    }
+
+    func testCancelledExtractionsAreNotShown() async throws {
+        let shown = Shared<[[Job.Place]]>([]), archives = try ["a.zip", "b.zip", "c.zip"].map { try folder.file($0) }
+        queue = watchedQueue(shown)
+        engine.onExtract = { request, _ in summary(request.archivePath.deletingPathExtension()) }
+        // One that waits: the others count.
+        queue.add(archives.map { extraction($0) })
+        queue.cancel(queue.jobs[2].id)
+        await queue.waitUntilFinished()
+        XCTAssertEqual(shown.value, [["a", "b"].map { .item(folder.url.appending(exactName: $0)) }])
+        // Also the last one that was still open.
+        shown.change { $0 = [] }
+        let second = Signal()
+        engine.onExtract = { request, call in
+            guard request.archivePath.lastPathComponent == "b.zip" else { return summary(request.archivePath.deletingPathExtension()) }
+            second.set()
+            call.cancelled.wait()
+            throw cancelled
+        }
+        queue.add([extraction(archives[0]), extraction(archives[1])])
+        await second.wait()
+        queue.cancel(queue.jobs[4].id)
+        await queue.waitUntilFinished()
+        XCTAssertEqual(shown.value, [[.item(folder.url.appending(exactName: "a"))]])
+        // Everything, for example to quit.
+        shown.change { $0 = [] }
+        let started = Signal()
+        engine.onExtract = { request, call in
+            guard request.archivePath.lastPathComponent == "b.zip" else { return summary(request.archivePath) }
+            started.set()
+            call.cancelled.wait()
+            throw cancelled
+        }
+        queue.add([extraction(archives[0]), extraction(archives[1])])
+        await started.wait()
+        await queue.cancelAll()
+        XCTAssertEqual(shown.value, [])
+    }
+
+    func testOnlyExtractionsIntoAFolderAreShown() async throws {
+        let shown = Shared<[[Job.Place]]>([]), archive = try folder.file("a.zip")
+        queue = watchedQueue(shown)
+        engine.onExtract = { request, _ in
+            // What the drag wants is there.
+            if case .custom(let staging) = request.target { try Data().write(to: staging.appending(exactName: "x")) }
+            return summary(archive)
+        }
+        queue.add(.deliver(DeliverRequest(archivePath: archive, entry: "x", destination: folder.url.appending(exactName: "x"), kind: .file)))
+        queue.add(.test(archive))
+        queue.add(try creation())
+        await queue.waitUntilFinished()
+        XCTAssertEqual(folder.names.contains("x"), true)
+        XCTAssertEqual(shown.value, [])
+    }
+
+    /// More archives than finished jobs that the queue keeps.
+    func testManyArchivesAreAllShown() async throws {
+        let shown = Shared<[[Job.Place]]>([]), archives = try (0..<250).map { try folder.file("\($0).zip") }
+        queue = watchedQueue(shown)
+        engine.onExtract = { request, _ in summary(request.archivePath.deletingPathExtension()) }
+        queue.add(archives.map { extraction($0) })
+        await queue.waitUntilFinished()
+        XCTAssertEqual(shown.value.map(\.count), [250])
+    }
 }

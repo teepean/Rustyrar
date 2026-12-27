@@ -106,9 +106,9 @@ import Security
         switch request.command {
         // In the queue, each job tells on its own if its file is missing.
         case .extractHere:
-            files.forEach { queue.add(.extract(ExtractRequest(archivePath: $0, target: .here))) }
+            queue.add(files.map { .extract(ExtractRequest(archivePath: $0, target: .here)) })
         case .extractToFolder:
-            files.forEach { queue.add(.extract(ExtractRequest(archivePath: $0, target: .toFolder))) }
+            queue.add(files.map { .extract(ExtractRequest(archivePath: $0, target: .toFolder)) })
         case .test:
             files.forEach { queue.add(.test($0)) }
         case .checksum:

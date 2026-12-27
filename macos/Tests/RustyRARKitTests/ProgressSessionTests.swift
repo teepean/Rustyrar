@@ -86,4 +86,15 @@ final class ProgressSessionTests: XCTestCase {
         XCTAssertEqual(session.problems.count, 0)
         XCTAssertEqual(session.ending, .closeSoon)
     }
+
+    /// Archives can come from many folders, for example from a search in Finder.
+    func testOneFinderWindowForAll() {
+        func item(_ path: String) -> Job.Place { .item(URL(exactPath: path)) }
+        func inside(_ path: String) -> Job.Place { .inside(URL(exactPath: path)) }
+        XCTAssertEqual(inOneWindow([]), [])
+        XCTAssertEqual(inOneWindow([item("/x/a"), item("/x/b"), item("/x/a")]), [item("/x/a"), item("/x/b")])
+        XCTAssertEqual(inOneWindow([item("/x/a"), item("/y/b"), item("/x/c")]), [item("/x/a"), item("/x/c")])
+        XCTAssertEqual(inOneWindow([inside("/x"), inside("/x"), inside("/y")]), [inside("/x")])
+        XCTAssertEqual(inOneWindow([item("/x/a"), inside("/y")]), [item("/x/a")])
+    }
 }

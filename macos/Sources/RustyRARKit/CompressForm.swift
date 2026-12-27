@@ -57,21 +57,18 @@ func splitSize(_ text: String) -> UInt64? {
     return bytes < pow(2, 62) ? UInt64(bytes) : nil
 }
 
-/// The choices of the last archive. A password is not one of them.
+/// What the sheet remembers of the last archive. A password is not a part of it. Format and level are those of
+/// `GeneralSettings` each time.
 struct CompressSettings: Codable, Equatable {
     private static let key = "compress"
-    var format = ArchiveFormat.sevenZ
-    var level = CompressionLevel.normal
     var encryptNames = true
 
-    init() {}
+    init(encryptNames: Bool) { self.encryptNames = encryptNames }
 
     /// The usual ones if nothing usable is saved.
     init(from defaults: UserDefaults) {
         guard let data = defaults.data(forKey: Self.key), let saved = try? JSONDecoder().decode(Self.self, from: data) else { return }
         self = saved
-        if !(ArchiveFormat.general + ArchiveFormat.forOneFile).contains(format) { format = .sevenZ }
-        if level == .ultra, format != .sevenZ { level = .maximum }
     }
 
     func save(to defaults: UserDefaults) {
@@ -176,14 +173,13 @@ struct CompressSettings: Codable, Equatable {
         self.baseName = withoutSuffix(baseName) ?? baseName
         fileName = isOneFile ? files.first.map { String($0.lastPathComponent.drop { $0 == "." }).replacingOccurrences(of: ":", with: "-") } : nil
         folder = emailFolder?.appending(exactName: UUID().uuidString) ?? files.first?.folder ?? URL(exactPath: NSHomeDirectory())
-        let settings = CompressSettings(from: defaults)
-        let format = formats.contains(settings.format) ? settings.format : .sevenZ
-        self.format = format
-        level = settings.level
+        let general = GeneralSettings(defaults: defaults)
+        format = general.format
+        level = general.level
         advanced = filled
         name = ""
-        name = defaultName(format)
-        advanced.encryptNames = settings.encryptNames
+        name = defaultName(general.format)
+        advanced.encryptNames = CompressSettings(from: defaults).encryptNames
         fillAdvanced()
     }
 
@@ -416,15 +412,8 @@ struct CompressSettings: Codable, Equatable {
 
     public var work: JobWork { .create(request(), thenEmail: isForEmail) }
 
-    /// The choices for the next archive.
-    public func save() {
-        var settings = CompressSettings(from: defaults)
-        settings.format = format
-        // A TAR has none.
-        if !levels.isEmpty { settings.level = level }
-        settings.encryptNames = advanced.encryptNames
-        settings.save(to: defaults)
-    }
+    /// For the next archive.
+    public func save() { CompressSettings(encryptNames: advanced.encryptNames).save(to: defaults) }
 }
 
 /// Nil if the name has none of the extensions that new archives, or a RAR, can have.

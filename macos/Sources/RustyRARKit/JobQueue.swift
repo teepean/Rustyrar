@@ -30,14 +30,23 @@ import Foundation
     private let engine: ArchiveEngine
     private let email: @MainActor (OperationSummary) -> Void
     private let checksums: @MainActor (ChecksumReport) -> Void
+    private let extracted: @MainActor ([Job.Place]) -> Void
     private let freeSpace: @Sendable (URL) -> UInt64?
     /// What no extraction replaces. Windows add theirs.
     public let needed = NeededArchives()
     private var running: Running?
     /// For the jobs of archive windows that have not ended.
     private var known: [Job.ID: KnownPasswords] = [:]
+    /// The extractions that have not all ended, by their request.
+    private var extractions: [UUID: Extractions] = [:]
     /// Those who wait for the end of a job.
     private var watchers: [Job.ID: [CheckedContinuation<State, Never>]] = [:]
+
+    private struct Extractions {
+        var open: Int
+        var places: [Job.Place] = []
+        var hasFailed = false
+    }
 
     /// The job that has started and not ended.
     @MainActor private final class Running {
@@ -60,18 +69,25 @@ import Foundation
         }
     }
 
-    /// `email` gets each new archive that is to be emailed, and `checksums` those that are ready.
+    /// - Parameters:
+    ///   - email: gets each new archive that is to be emailed.
+    ///   - checksums: gets those that are ready.
+    ///   - extracted: gets what one request has extracted into folders, when all of it has ended and nothing has failed: as
+    ///     much as one window of Finder can show.
     public convenience init(engine: ArchiveEngine, email: @escaping @MainActor (OperationSummary) -> Void = { _ in },
-                            checksums: @escaping @MainActor (ChecksumReport) -> Void = { _ in }) {
-        self.init(engine: engine, email: email, checksums: checksums, freeSpace: { RustyRARKit.freeSpace(at: $0) })
+                            checksums: @escaping @MainActor (ChecksumReport) -> Void = { _ in },
+                            extracted: @escaping @MainActor ([Job.Place]) -> Void = { _ in }) {
+        self.init(engine: engine, email: email, checksums: checksums, extracted: extracted, freeSpace: { RustyRARKit.freeSpace(at: $0) })
     }
 
     init(engine: ArchiveEngine, email: @escaping @MainActor (OperationSummary) -> Void,
          checksums: @escaping @MainActor (ChecksumReport) -> Void = { _ in },
+         extracted: @escaping @MainActor ([Job.Place]) -> Void = { _ in },
          freeSpace: @escaping @Sendable (URL) -> UInt64?) {
         self.engine = engine
         self.email = email
         self.checksums = checksums
+        self.extracted = extracted
         self.freeSpace = freeSpace
     }
 
@@ -82,7 +98,19 @@ import Foundation
     ///   - existing: what to do with all files that exist already. Without it, the user is asked.
     @discardableResult
     public func add(_ work: JobWork, known passwords: KnownPasswords? = nil, existing: ConflictChoice? = nil) -> Job.ID {
-        let job = Job(work: work, existing: existing)
+        add(work, passwords, existing, request: UUID(), of: 1)
+    }
+
+    /// Several archives that the user extracts together.
+    public func add(_ works: [JobWork], existing: ConflictChoice? = nil) {
+        let request = UUID()
+        works.forEach { add($0, nil, existing, request: request, of: works.count) }
+    }
+
+    @discardableResult
+    private func add(_ work: JobWork, _ passwords: KnownPasswords?, _ existing: ConflictChoice?, request: UUID, of count: Int) -> Job.ID {
+        let job = Job(work: work, existing: existing, request: request)
+        if case .extract = work, extractions[request] == nil { extractions[request] = Extractions(open: count) }
         known[job.id] = passwords
         needed.hold(job.id, work.archives)
         jobs.append(job)
@@ -131,6 +159,8 @@ import Foundation
     public func cancelAll() async {
         // Again if a job was added in the meantime.
         while true {
+            // The user, who perhaps quits, wants to see none of it.
+            extractions = [:]
             cancelWaiting()
             guard let running else { return }
             cancel(running)
@@ -190,7 +220,20 @@ import Foundation
             job.state = state
         }
         tellWatchers(of: id, state)
+        noteExtraction(id)
         forgetOld()
+    }
+
+    private func noteExtraction(_ id: Job.ID) {
+        guard let job = jobs.last(where: { $0.id == id }), var all = extractions.removeValue(forKey: job.request) else { return }
+        all.open -= 1
+        if case .failed = job.state { all.hasFailed = true }
+        if let place = job.place { all.places.append(place) }
+        if all.open > 0 {
+            extractions[job.request] = all
+        } else if !all.hasFailed, !all.places.isEmpty {
+            extracted(inOneWindow(all.places))
+        }
     }
 
     private func forgetOld() {

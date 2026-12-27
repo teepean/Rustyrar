@@ -28,14 +28,6 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
     func sevenZDefaults(level: CompressionLevel, totalBytes: UInt64) throws -> SevenZAdvanced { throw no }
 }
 
-/// Settings that are never written to the disk.
-private final class MemoryDefaults: UserDefaults {
-    private var values: [String: Any] = [:]
-    override func object(forKey key: String) -> Any? { values[key] }
-    override func data(forKey key: String) -> Data? { values[key] as? Data }
-    override func set(_ value: Any?, forKey key: String) { values[key] = value }
-}
-
 /// The window itself, which never gets on the screen here.
 @MainActor final class ArchiveWindowTests: XCTestCase {
     private var folder: URL!

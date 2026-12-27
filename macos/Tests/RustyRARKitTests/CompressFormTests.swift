@@ -381,19 +381,22 @@ private let mib: UInt32 = 1 << 20
 
     // ---- What is remembered ----
 
-    func testRememberedChoices() async throws {
+    /// Format and level come from Settings each time. The sheet remembers only whether names are encrypted.
+    func testWhatTheSheetStartsWith() async throws {
         let file = try folder.file("a.txt"), other = try folder.file("b.txt")
         await make([file])
         XCTAssertEqual(form.format, .sevenZ)
         XCTAssertEqual(form.level, .normal)
         XCTAssertTrue(form.advanced.encryptNames)
-        form.level = .ultra
-        form.advanced.encryptNames = false
-        form.password = "secret"
-        form.split = "10 MB"
-        // Only when an archive is made.
-        await make([file])
-        XCTAssertEqual(form.level, .normal)
+
+        var general = GeneralSettings()
+        general.format = .zip
+        general.level = .maximum
+        general.save(to: defaults)
+        await make([file, other])
+        XCTAssertEqual(form.format, .zip)
+        XCTAssertEqual(form.level, .maximum)
+        form.format = .sevenZ
         form.level = .ultra
         form.advanced.encryptNames = false
         form.password = "secret"
@@ -401,20 +404,33 @@ private let mib: UInt32 = 1 << 20
         form.split = "10 MB"
         form.save()
         XCTAssertFalse(String(decoding: defaults.data(forKey: "compress") ?? Data(), as: UTF8.self).contains("secret"))
+        XCTAssertEqual(GeneralSettings(defaults: defaults), general)
+        await make([file])
+        XCTAssertEqual(form.format, .zip)
+        XCTAssertEqual(form.level, .maximum)
+        XCTAssertFalse(form.advanced.encryptNames)
+        XCTAssertEqual(form.password + form.passwordAgain + form.split, "")
+
+        general.format = .sevenZ
+        general.level = .ultra
+        general.save(to: defaults)
         await make([file])
         XCTAssertEqual(form.level, .ultra)
-        XCTAssertFalse(form.advanced.encryptNames)
         XCTAssertEqual(form.advanced.wordSize, 273)
-        XCTAssertEqual(form.password + form.passwordAgain + form.split, "")
-        // One that several files can't have.
-        form.format = .gz
-        form.save()
-        await make([file, other])
+        XCTAssertEqual(form.request().level, .ultra)
+    }
+
+    /// Earlier versions saved the last format and level with it. They count no more.
+    func testChoicesSavedByEarlierVersions() async throws {
+        let file = try folder.file("a.txt")
+        defaults.set(Data(#"{"format":"zip","level":"store","encryptNames":false}"#.utf8), forKey: "compress")
+        await make([file])
         XCTAssertEqual(form.format, .sevenZ)
-        XCTAssertEqual(form.level, .maximum)
+        XCTAssertEqual(form.level, .normal)
+        XCTAssertFalse(form.advanced.encryptNames)
         defaults.set(Data("no".utf8), forKey: "compress")
         await make([file])
-        XCTAssertEqual(form.level, .normal)
+        XCTAssertTrue(form.advanced.encryptNames)
     }
 
     // ---- The files ----

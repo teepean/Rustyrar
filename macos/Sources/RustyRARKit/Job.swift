@@ -103,6 +103,8 @@ public struct Job: Identifiable, Sendable {
     public internal(set) var work: JobWork
     /// What the user has chosen for all files that exist already. Nil asks.
     public let existing: ConflictChoice?
+    /// The same for all archives that were extracted together.
+    let request: UUID
     public internal(set) var state = JobQueue.State.waiting
     public internal(set) var progress: ProgressEvent?
     /// What was left out or altered.
@@ -110,8 +112,9 @@ public struct Job: Identifiable, Sendable {
     /// Only when done.
     public internal(set) var result: JobResult?
 
-    init(work: JobWork, existing: ConflictChoice? = nil) {
+    init(work: JobWork, existing: ConflictChoice? = nil, request: UUID = UUID()) {
         self.work = work
+        self.request = request
         self.existing = existing
     }
 }

@@ -1,5 +1,6 @@
 import AppKit
 import FinderShared
+import FinderSync
 import RustyRARKit
 
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -7,7 +8,8 @@ import RustyRARKit
     private lazy var queue: JobQueue = JobQueue(
         engine: engine,
         email: { [unowned self] archive in handle { [self] in await mailer.compose(archive.outputPath) } },
-        checksums: { ChecksumWindow.show($0) })
+        checksums: { ChecksumWindow.show($0) },
+        extracted: { if GeneralSettings(defaults: .standard).afterExtracting == .showInFinder { showInFinder($0) } })
     private lazy var mailer: Mailer = Mailer(
         reveal: { NSWorkspace.shared.activateFileViewerSelecting([$0]) },
         tell: { _ = await ask(Question(title: L("RustyRAR can't open a message with the archive."), text: $0, buttons: [L("OK")])) },
@@ -27,6 +29,8 @@ import RustyRARKit
     private lazy var welcome = WelcomeWindow(open: { [unowned self] in chooseArchives(nil) }, drop: { [unowned self] in take($0) })
     private lazy var archives = ArchiveWindows(queue: queue, drop: { [unowned self] in take($0, over: $1) },
                                                add: { [unowned self] in showCompress([], thenEmail: false, over: $0) })
+    /// Nil until it is opened.
+    private var settings: SettingsWindow?
     private let notice = Notice()
 
     private var hasLaunched = false
@@ -70,6 +74,7 @@ import RustyRARKit
     func applicationDidBecomeActive(_ notification: Notification) {
         // The user may come from System Settings.
         welcome.refresh()
+        if let settings, settings.isOpen { settings.refresh() }
     }
 
     func applicationWillTerminate(_ notification: Notification) { archives.removeCopies() }
@@ -113,7 +118,7 @@ import RustyRARKit
     }
 
     private var hasWindow: Bool {
-        progress.isOpen || welcome.isOpen || archives.isOpen || NSApp.windows.contains { $0.isVisible || $0.isMiniaturized }
+        progress.isOpen || welcome.isOpen || archives.isOpen || settings?.isOpen ?? false || NSApp.windows.contains { $0.isVisible || $0.isMiniaturized }
     }
 
     private var life: AppLife {
@@ -203,7 +208,7 @@ import RustyRARKit
             let title = files.count == 1 ? fill(L("Extract \"%@\""), displayName(files[0].lastPathComponent)) : fill(L("Extract %@ Archives"), files.count.formatted())
             guard await runExtractSheet(form, title: title, over: nil) else { return }
             form.save()
-            form.jobs().forEach { queue.add($0.work, existing: $0.existing) }
+            queue.add(form.jobs().map(\.work), existing: form.existing.choice)
         }
     }
 
@@ -239,12 +244,13 @@ import RustyRARKit
         handle { [self] in await notice.show(text, isTrusted: isTrusted) }
     }
 
-    /// For what the user chose in this app.
-    private func tell(_ title: String, _ text: String = "") {
-        handle { _ = await ask(Question(title: title, text: text, buttons: [L("OK")])) }
-    }
-
     @objc func showSettings(_ sender: Any?) {
-        tell(L("Settings are not available yet."), L("They come in a later version of RustyRAR."))
+        let settings = settings ?? SettingsWindow(
+            model: SettingsModel(defaults: .standard, isExtensionOn: { FIFinderSyncController.isExtensionEnabled }),
+            apps: DefaultApps(suffixes: DefaultApps.declaredSuffixes(in: Bundle.main.infoDictionary),
+                              identifier: Bundle.main.bundleIdentifier ?? "dev.rustyrar.native", system: SystemDefaultApps()),
+            defaults: .standard, openExtensionSettings: { FIFinderSyncController.showExtensionManagementInterface() })
+        self.settings = settings
+        settings.show()
     }
 }
