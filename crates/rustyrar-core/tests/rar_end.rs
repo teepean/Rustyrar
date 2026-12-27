@@ -278,6 +278,26 @@ fn volumes_with_other_names_are_followed() {
     }
 }
 
+#[test]
+fn archives_with_any_name_are_read() {
+    let whole = whole();
+    let first = [SIGNATURE, &block(&[1, 0, 1]), &file("a"), &block(&[5, 0, 1])].concat();
+    let second = [SIGNATURE, &block(&[1, 0, 3, 1]), &file("b"), &block(&END)].concat();
+    for name in ["ä", "a\u{308}", "家", "é.rar", "🎉", ".rar\u{200D}.rar", ".001İPartiso.rar"] {
+        let fx = Fixture::new();
+        fs::create_dir(fx.0.path().join(name)).unwrap();
+        fx.assert_whole(&fx.write(&format!("{name}/{name}"), &whole), &["a", "b"]);
+        fx.assert_whole(&fx.write(&format!("{name}/{name}.RAR"), &whole), &["a", "b"]);
+        // Both ways to name the volumes, opened from any of them.
+        for (one, two) in [("x.part1.rar", "x.part2.rar"), ("y.rar", "y.r00")] {
+            let one = fx.write(&format!("{name}/{name}{one}"), &first);
+            let two = fx.write(&format!("{name}/{name}{two}"), &second);
+            fx.assert_whole(&one, &["a", "b"]);
+            fx.assert_whole(&two, &["a", "b"]);
+        }
+    }
+}
+
 /// There the record at the end is optional.
 #[test]
 fn the_older_format_is_not_checked() {

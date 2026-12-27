@@ -93,6 +93,7 @@ impl Fixture {
             threads: 2,
             volume_size: None,
             advanced,
+            overwrite: true,
         };
         let tracker = ProgressTracker::noop("create");
         create_archive(&opts, &tracker, &CancelToken::new()).unwrap().output_path

@@ -32,7 +32,8 @@
  * - A cancelled job stays cancelled, and every later call with it gives `cancelled`. Make a new
  *   job for each task. A job that is only paused can be used again, and is still paused.
  * - A cancelled or failed extraction removes what it has made. A cancelled or failed creation
- *   leaves an older archive as it was, except for one that is split into volumes.
+ *   leaves an older archive as it was, except for one that is split into volumes and that
+ *   `overwrite` allows to replace.
  * - After a cancelled creation of a ZST, the memory of the encoder is released only when its threads
  *   have finished their current part, so several quick cancels in a row can use more memory for a
  *   while.
@@ -55,16 +56,19 @@
  * The message is in English, for the user or a log, and never has a password in it. The codes:
  *
  *   password_required  The archive is encrypted, and no password was given.
- *   invalid_password   The password is wrong. A damaged encrypted archive can look the same.
+ *   invalid_password   The password is wrong. A damaged encrypted archive can look the same: a RAR of
+ *                      the older format, a ZIP with the old encryption and a 7Z do not store whether a
+ *                      password is right. In the first two, it is `damaged` if other content has shown
+ *                      that the password is right. `extract` and `test` follow the same rule.
  *   cancelled          The job was cancelled.
- *   already_exists     A file is in the way, `overwrite` is false and nobody could be asked.
+ *   already_exists     A file is in the way, `overwrite` is false and nobody could be asked. For
+ *                      `create` it can also be a volume of an older archive.
  *   unsupported        The format, or something that the archive uses, is not supported, or it
  *                      needs too much memory. The archive itself can be fine.
  *   unsafe_path        An entry would be written outside of the destination.
- *   damaged            The content of the archive is broken. In an encrypted RAR of the older format,
- *                      the password can also be wrong. If the last volume of an archive that is split
- *                      into .001, .002 and so on is missing, the archive just ends too early. Then the
- *                      message names that volume, unless the sizes of the others do not show it.
+ *   damaged            The content of the archive is broken. If the last volume of an archive that is
+ *                      split into .001, .002 and so on is missing, the archive just ends too early. Then
+ *                      the message names that volume, unless the sizes of the others do not show it.
  *                      `test` also gives this for a RAR 5 whose last record is missing, such as after
  *                      an interrupted download. Other operations: see `extract`. This cannot be
  *                      noticed in older RAR formats, where that record is optional, and if the names
@@ -110,15 +114,22 @@
  *   extract reply: {"ok": {"outputPath": "/tmp/out", "format": "zip", "filesProcessed": 1, "bytesProcessed": 5, "elapsedMs": 12, "averageSpeedMbS": 0.4, "volumeCount": 1, "skipped": [{"path": "d/link", "reason": "link to '/etc' leads outside the destination"}]}}
  *
  * create: a new archive.
- *   {inputs, outputPath, format, level, password?, threads, volumeSize?, advanced?}
+ *   {inputs, outputPath, format, level, password?, threads, volumeSize?, advanced?, overwrite?}
  *   `level` is "store", "fast", "normal", "maximum" or "ultra". `threads` 0 chooses the number.
  *   `password` is for "zip" and "seven_z". `volumeSize` splits the archive into files of that size,
  *   at least 4096. `advanced` is for "seven_z", see `sevenz_defaults`, and without it the level
  *   decides.
- *   In the reply, `outputPath` is the first volume, and `skipped` has everything that was left out or
+ *   `overwrite` is true if it is left out, and then an older archive is replaced. With false, a name
+ *   that is taken gives `already_exists`, and what is there stays as it is. For an archive that is
+ *   split, every .001, .002 and so on with this name counts, also those beyond the new archive, as
+ *   they would look like a part of it. The names are looked at when the work
+ *   starts, and again when the archive is put in place, so one that is taken meanwhile is safe too.
+ *   With `volumeSize`, "a.7z" and "a.7z.001" as `outputPath` mean the same: a .001 at the end is taken
+ *   off, and the volumes are a.7z.001, a.7z.002 and so on. A file a.7z does not matter then.
+ *   In the reply, `outputPath` is the archive, or its first volume, such as a.7z.001, and `skipped` has everything that was left out or
  *   altered.
  *
- *   create request: {"inputs": ["/tmp/d"], "outputPath": "/tmp/a.7z", "format": "seven_z", "level": "normal", "password": "secret", "threads": 0, "volumeSize": null, "advanced": {"dictionarySize": 16777216, "wordSize": 32, "solidBlockSize": 268435456, "encryptNames": true}}
+ *   create request: {"inputs": ["/tmp/d"], "outputPath": "/tmp/a.7z", "format": "seven_z", "level": "normal", "password": "secret", "threads": 0, "volumeSize": null, "advanced": {"dictionarySize": 16777216, "wordSize": 32, "solidBlockSize": 268435456, "encryptNames": true}, "overwrite": false}
  *   create reply: {"ok": {"outputPath": "/tmp/a.7z", "format": "seven_z", "filesProcessed": 1, "bytesProcessed": 5, "elapsedMs": 12, "averageSpeedMbS": 0.4, "volumeCount": 1, "skipped": []}}
  *
  * test: read everything in an archive and compare the checksums, without writing anything.

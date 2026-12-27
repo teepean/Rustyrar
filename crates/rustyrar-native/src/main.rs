@@ -1602,6 +1602,7 @@ impl RustyRarApp {
                     threads: 0,
                     volume_size,
                     advanced: None,
+                    overwrite: true,
                 };
                 create_archive(&opts, &tracker, &cancel).map_err(|e| e.to_string())
             };

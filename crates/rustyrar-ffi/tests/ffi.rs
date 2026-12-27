@@ -484,6 +484,26 @@ fn a_rar_without_its_last_record_ends_too_early() {
 }
 
 #[test]
+fn create_overwrites_unless_it_is_told_not_to() {
+    let fx = Fixture::new();
+    let input = fx.write("a.txt", b"some data");
+    for (volume_size, name) in [(Value::Null, "家.zip"), (json!(4096), "家.zip.001")] {
+        let old = fx.write(name, b"old");
+        let mut request = create(&[input.clone()], &fx.path("家.zip"), "zip");
+        request["volumeSize"] = volume_size;
+        request["overwrite"] = json!(false);
+        assert_code(&call("create", request.clone()), "already_exists");
+        assert_eq!(std::fs::read(&old).unwrap(), b"old");
+        // `null` is the same as nothing.
+        request["overwrite"] = Value::Null;
+        ok(call("create", request.clone()));
+        assert_eq!(ok(call("list", json!({"path": old})))["entryCount"], 1);
+        request.as_object_mut().unwrap().remove("overwrite");
+        ok(call("create", request));
+    }
+}
+
+#[test]
 fn a_missing_volume_is_named() {
     let fx = Fixture::new();
     let input = fx.write("a", &noise());

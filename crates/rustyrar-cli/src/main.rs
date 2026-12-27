@@ -289,6 +289,7 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
                 threads,
                 volume_size,
                 advanced: settings,
+                overwrite: true,
             };
             let summary = create_archive(&opts, &tracker, cancel)?;
             eprintln!();

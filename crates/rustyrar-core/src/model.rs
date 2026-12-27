@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::path::PathBuf;
 
 /// Supported archive and single-stream compression formats.
@@ -208,6 +208,34 @@ pub struct CreateOptions {
     /// Only for 7Z, other formats ignore it. `None` uses the settings of the level.
     #[serde(default)]
     pub advanced: Option<SevenZAdvanced>,
+    /// Whether to replace an archive that is there. Without it, a taken name is the error
+    /// `AlreadyExists`, whether it was taken before or is by the time the archive is ready.
+    #[serde(default = "yes", deserialize_with = "yes_if_null")]
+    pub overwrite: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn yes_if_null<'de, D: Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+    Ok(Option::deserialize(value)?.unwrap_or(true))
+}
+
+impl Default for CreateOptions {
+    fn default() -> Self {
+        Self {
+            inputs: Vec::new(),
+            output_path: PathBuf::new(),
+            format: ArchiveFormat::Zip,
+            level: CompressionLevel::default(),
+            password: None,
+            threads: 0,
+            volume_size: None,
+            advanced: None,
+            overwrite: true,
+        }
+    }
 }
 
 /// Settings for a 7Z archive. `sevenz_defaults` gives those of a level.

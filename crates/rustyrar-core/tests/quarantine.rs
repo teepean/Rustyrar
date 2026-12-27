@@ -1,6 +1,9 @@
 //! Extracted files carry the "downloaded from the internet" mark of their archive.
 #![cfg(target_os = "macos")]
 
+mod disk;
+
+use disk::disks;
 use rustyrar_core::{
     ArchiveFormat, CancelToken, CompressionLevel, ConflictChoice, CreateOptions, EntryMeta,
     ExtractOptions, ExtractTarget, Extractor, OperationSummary, ProgressTracker, create_archive,
@@ -62,6 +65,7 @@ fn archive(tmp: &Path, format: ArchiveFormat, volume_size: Option<u64>) -> PathB
             threads: 1,
             volume_size,
             advanced: None,
+            overwrite: true,
         },
         &ProgressTracker::noop("create"),
         &CancelToken::new(),
@@ -246,58 +250,6 @@ fn a_mark_that_cannot_be_read_is_reported_once() {
     let summary = extract(&archive, &dest);
     assert_eq!(reasons(&summary), [LOST]);
     assert_eq!(fs::read_to_string(dest.join(FILES[2])).unwrap(), FILES[2]);
-}
-
-/// A disk image without extended attributes, detached when dropped. There macOS keeps those of
-/// `x` in a file `._x`, which an archive can name.
-struct Disk {
-    mount: PathBuf,
-    _tmp: TempDir,
-}
-
-/// The file systems to try, with an image size that each accepts.
-const DISKS: [(&str, &str); 2] = [("ExFAT", "20m"), ("MS-DOS FAT32", "40m")];
-
-impl Disk {
-    /// `None`, with a message, if this system cannot make or attach such an image.
-    fn new((file_system, size): (&str, &str)) -> Option<Self> {
-        let tmp = TempDir::new().unwrap();
-        let image = tmp.path().join("disk.dmg");
-        let mount = tmp.path().join("mnt");
-        fs::create_dir(&mount).unwrap();
-        let run = |command: &mut Command| command.status().is_ok_and(|status| status.success());
-        let made = run(Command::new("hdiutil")
-            .args(["create", "-quiet", "-size", size, "-fs", file_system, "-volname", "RRTEST"])
-            .arg(&image))
-            && run(Command::new("hdiutil")
-                .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
-                .arg(&mount)
-                .arg(&image));
-        if !made {
-            // Written directly, so that the test runner does not hide it.
-            let message = "hdiutil cannot make or attach an image";
-            let _ = writeln!(std::io::stderr(), "NOT TESTED on {file_system}: {message}");
-            return None;
-        }
-        Some(Self { mount, _tmp: tmp })
-    }
-}
-
-impl Drop for Disk {
-    fn drop(&mut self) {
-        let status =
-            Command::new("hdiutil").args(["detach", "-quiet", "-force"]).arg(&self.mount).status();
-        if !status.is_ok_and(|status| status.success()) {
-            let message = format!("a test image is still mounted at {}", self.mount.display());
-            // A second panic would abort without the first one's message.
-            assert!(std::thread::panicking(), "{message}");
-            eprintln!("{message}");
-        }
-    }
-}
-
-fn disks() -> impl Iterator<Item = Disk> {
-    DISKS.into_iter().filter_map(Disk::new)
 }
 
 #[derive(Clone, Copy)]

@@ -239,6 +239,7 @@ pub fn create_tar_or_gz(
     format: ArchiveFormat,
     level: CompressionLevel,
     volume_size: Option<u64>,
+    overwrite: bool,
     tracker: &ProgressTracker,
     cancel: &CancelToken,
 ) -> Result<OperationSummary, RustyRarError> {
@@ -265,7 +266,7 @@ pub fn create_tar_or_gz(
             tracker.set_totals(1, total);
             tracker.set_current_file(&name);
 
-            let sink = ArchiveSink::create(output_path, volume_size)?;
+            let sink = ArchiveSink::create(output_path, volume_size, overwrite)?;
             let mut encoder = GzEncoder::new(sink, Compression::new(level.gzip_level()));
             let mut reader = TrackedReader::new(BufReader::new(&mut input), tracker, cancel);
             io::copy(&mut reader, &mut encoder)?;
@@ -293,7 +294,7 @@ pub fn create_tar_or_gz(
             let file_count = items.iter().filter(|i| !i.is_dir()).count() as u64;
             tracker.set_totals(file_count, total_bytes);
 
-            let sink = ArchiveSink::create(output_path, volume_size)?;
+            let sink = ArchiveSink::create(output_path, volume_size, overwrite)?;
             let (final_path, volume_count) = if format == ArchiveFormat::TarGz {
                 let encoder = GzEncoder::new(sink, Compression::new(level.gzip_level()));
                 let mut builder = Builder::new(encoder);

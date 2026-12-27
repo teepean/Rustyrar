@@ -230,7 +230,8 @@ fn read_exact_prefix<R: Read>(reader: &mut R, buf: &mut [u8]) -> bool {
 pub fn archive_folder_stem(path: &Path) -> String {
     let stem = stem_of_name(path);
     // `...zip` would otherwise give `..`, and extracting there would write into the folder above.
-    if matches!(stem.as_str(), "" | "." | "..") || stem.contains(std::path::is_separator) {
+    // Other names of only dots and spaces are hard to see.
+    if stem.trim_matches(['.', ' ']).is_empty() || stem.contains(std::path::is_separator) {
         return "archive".to_owned();
     }
     stem

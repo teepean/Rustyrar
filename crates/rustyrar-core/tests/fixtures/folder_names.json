@@ -25,5 +25,19 @@
   ["...001", "archive"],
   ["...tar.gz", "archive"],
   ["...part1.rar", "archive"],
-  ["....001", "archive"]
+  ["....001", "archive"],
+  ["....zip", "archive"],
+  [".. .zip", "archive"],
+  [" .zip", "archive"],
+  ["  . .. .7z.001", "archive"],
+  [". .part1.rar", "archive"],
+  [" a .zip", " a "],
+
+  ["\u00e4.7z", "\u00e4"],
+  ["a\u0308.7z", "a\u0308"],
+  ["\u5bb6.7z.001", "\u5bb6"],
+  ["\u00e9.rar", "\u00e9"],
+  ["\ud83c\udf89.part1.rar", "\ud83c\udf89"],
+  [".rar\u200d.rar", ".rar\u200d"],
+  [".001\u0130Partiso.rar", ".001\u0130Partiso"]
 ]

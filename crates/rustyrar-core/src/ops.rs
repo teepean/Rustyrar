@@ -11,7 +11,7 @@ use crate::model::{
 };
 use crate::progress::{CancelToken, ProgressTracker};
 use crate::security::normalize_archive_entry_path;
-use crate::volume::{VolumeKind, VolumeSet, resolve_volume_set};
+use crate::volume::{VolumeKind, VolumeSet, check_free, resolve_volume_set};
 use crate::RustyRarError;
 
 /// Inspect an archive's contents without extracting it to disk.
@@ -240,6 +240,11 @@ pub fn create_archive(
         )));
     }
 
+    if !opts.overwrite {
+        // Before minutes of work. When the archive is ready, the names must still be free.
+        check_free(&opts.output_path, opts.volume_size.is_some())?;
+    }
+
     let result = match opts.format {
         ArchiveFormat::Zip => zip_fmt::create_zip(
             &opts.inputs,
@@ -248,6 +253,7 @@ pub fn create_archive(
             pw,
             opts.threads,
             opts.volume_size,
+            opts.overwrite,
             tracker,
             cancel,
         ),
@@ -259,6 +265,7 @@ pub fn create_archive(
             pw,
             opts.threads,
             opts.volume_size,
+            opts.overwrite,
             tracker,
             cancel,
         ),
@@ -268,6 +275,7 @@ pub fn create_archive(
             opts.format,
             opts.level,
             opts.volume_size,
+            opts.overwrite,
             tracker,
             cancel,
         ),
@@ -278,6 +286,7 @@ pub fn create_archive(
             opts.level,
             opts.threads,
             opts.volume_size,
+            opts.overwrite,
             tracker,
             cancel,
         ),

@@ -58,6 +58,7 @@ impl Fixture {
             threads: 0,
             volume_size: None,
             advanced: None,
+            overwrite: true,
         }
     }
 

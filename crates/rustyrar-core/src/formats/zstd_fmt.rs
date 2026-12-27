@@ -143,6 +143,7 @@ pub fn create_zst(
     level: CompressionLevel,
     threads: usize,
     volume_size: Option<u64>,
+    overwrite: bool,
     tracker: &ProgressTracker,
     cancel: &CancelToken,
 ) -> Result<OperationSummary, RustyRarError> {
@@ -167,7 +168,7 @@ pub fn create_zst(
         tracker.set_totals(1, total);
         tracker.set_current_file(&name);
 
-        let sink = ArchiveSink::create(output_path, volume_size)?;
+        let sink = ArchiveSink::create(output_path, volume_size, overwrite)?;
         let mut encoder = Compressor::new(sink, level, worker_count, total, tracker, cancel)?;
 
         let mut reader = TrackedReader::new(BufReader::new(&mut input), tracker, cancel);
@@ -195,7 +196,7 @@ pub fn create_zst(
     let file_count = items.iter().filter(|i| !i.is_dir()).count() as u64;
     tracker.set_totals(file_count, total_bytes);
 
-    let sink = ArchiveSink::create(output_path, volume_size)?;
+    let sink = ArchiveSink::create(output_path, volume_size, overwrite)?;
     let encoder = Compressor::new(sink, level, worker_count, total_bytes, tracker, cancel)?;
 
     let mut builder = Builder::new(encoder);

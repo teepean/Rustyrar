@@ -32,6 +32,7 @@ fn options(input: &Path, output: &Path, format: ArchiveFormat) -> CreateOptions 
         threads: 0,
         volume_size: None,
         advanced: None,
+        overwrite: true,
     }
 }
 

@@ -565,6 +565,7 @@ pub fn create_7z(
     password: Option<&str>,
     threads: usize,
     volume_size: Option<u64>,
+    overwrite: bool,
     tracker: &ProgressTracker,
     cancel: &CancelToken,
 ) -> Result<OperationSummary, RustyRarError> {
@@ -600,7 +601,7 @@ pub fn create_7z(
         methods
     };
 
-    let sink = CancelSink { inner: ArchiveSink::create(output_path, volume_size)?, cancel };
+    let sink = CancelSink { inner: ArchiveSink::create(output_path, volume_size, overwrite)?, cancel };
     let mut writer = ArchiveWriter::new(sink).map_err(writing_error)?;
     // Also for the header, if there is no block.
     writer.set_content_methods(methods(false));

@@ -384,6 +384,11 @@ fn process_entry(
     }
 }
 
+/// Whether an entry is encrypted, and the format does not store whether the password is right.
+fn is_old_locked(meta: &RarEntryMeta) -> bool {
+    meta.encrypted && meta.version < 50
+}
+
 /// The older format never got a version after 29, which the library knows, and 36. Other numbers come
 /// from a header that is damaged or cut off, and then the archive needs no newer program.
 fn unpack_error(code: c_int, meta: &RarEntryMeta) -> RustyRarError {
@@ -886,6 +891,18 @@ fn check_password(
     Ok(())
 }
 
+/// What damage in an encrypted entry of the older format means, which cannot tell it from a wrong
+/// password: the same as for an extraction of everything.
+fn password_or(
+    damage: RustyRarError,
+    source: &Source,
+    password: Option<&str>,
+    tracker: &ProgressTracker,
+    cancel: &CancelToken,
+) -> RustyRarError {
+    check_password(source, password, &[], tracker, cancel).err().unwrap_or(damage)
+}
+
 /// Whether the library tests an entry with this name. It removes dots and slashes from the start,
 /// and if nothing is left, it unpacks the entry at most without a check.
 fn is_tested(raw_name: &str) -> bool {
@@ -941,7 +958,7 @@ fn test_entries(
             match unpack_entry(handle, &mut sink)? {
                 sys::ERAR_SUCCESS => {}
                 // The older format cannot tell a wrong password from damage. RAR 5 can.
-                sys::ERAR_BAD_DATA if meta.encrypted && meta.version < 50 => {
+                sys::ERAR_BAD_DATA if is_old_locked(meta) => {
                     return Err(RustyRarError::InvalidPassword);
                 }
                 code => return Err(unpack_error(code, meta)),
@@ -988,6 +1005,8 @@ pub fn test_rar(
 
     let mut tested = 0u64;
     let mut bytes = 0u64;
+    // How much content has shown that the password is right.
+    let mut verified = 0u64;
 
     let volumes = walk_rar_archive(&source, password, sys::RAR_OM_EXTRACT, cancel, |handle, meta| {
         cancel.check()?;
@@ -997,7 +1016,17 @@ pub fn test_rar(
             return skip_entry(handle).map(|()| true);
         }
         let mut sink = StreamSink::new(tracker, cancel, None);
-        process_entry(handle, meta, &mut sink)?;
+        match process_entry(handle, meta, &mut sink) {
+            Err(e @ RustyRarError::Damaged(_))
+                if is_old_locked(meta) && verified < PASSWORD_CHECK_LEN =>
+            {
+                return Err(password_or(e, &source, password, tracker, cancel));
+            }
+            result => result?,
+        }
+        if meta.encrypted && meta.has_checksum && meta.redirect.is_none() {
+            verified = verified.saturating_add(sink.written);
+        }
         bytes = bytes.saturating_add(sink.written);
         tested += 1;
         tracker.inc_files(1);
@@ -1029,6 +1058,7 @@ pub fn preview_rar(
     // Like when extracting, the last entry of a name wins.
     let mut left = 0usize;
     let (mut is_too_large, mut needs_too_much) = (false, false);
+    let mut is_locked = false;
     walk_rar_archive(&source, password, sys::RAR_OM_LIST, &cancel, |handle, meta| {
         let is_named =
             normalize_archive_entry_path(&meta.raw_name).is_ok_and(|norm| norm == target_norm);
@@ -1038,6 +1068,7 @@ pub fn preview_rar(
         if is_named && !meta.is_dir {
             left += 1;
             needs_too_much = is_too_large;
+            is_locked = is_old_locked(meta);
         }
         skip_entry(handle).map(|()| true)
     })?;
@@ -1049,6 +1080,12 @@ pub fn preview_rar(
     if matches!(result, Err(RustyRarError::Damaged(_))) {
         source.check_disk(0, 0, None, &cancel)?;
     }
+    let result = result.map_err(|e| match e {
+        RustyRarError::Damaged(_) if is_locked => {
+            password_or(e, &source, password, &ProgressTracker::noop("preview"), &cancel)
+        }
+        e => e,
+    });
     match result? {
         Some((data, total)) => Ok(build_preview(&target_norm, &data, total)),
         None => Err(RustyRarError::EntryNotFound(entry_path.to_owned())),

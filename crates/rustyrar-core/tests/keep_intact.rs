@@ -93,6 +93,7 @@ impl Fixture {
                 threads: 1,
                 volume_size: None,
                 advanced: None,
+                overwrite: true,
             },
             &ProgressTracker::noop("create"),
             &CancelToken::new(),
@@ -199,6 +200,7 @@ fn create_opts(
         threads: 2,
         volume_size: None,
         advanced: None,
+        overwrite: true,
     }
 }
 
@@ -1043,6 +1045,99 @@ fn a_wrong_password_that_the_old_zip_encryption_accepts_changes_nothing() {
         assert!(tool.unwrap().success());
     }
     assert_password_comes_first(&fx.path("t.zip"), 2000);
+}
+
+/// A test and a preview of `entry` have to tell the same.
+#[track_caller]
+fn assert_error(archive: &Path, entry: &str, password: &str, expected: fn(&RustyRarError) -> bool) {
+    let tracker = ProgressTracker::noop("test");
+    let tested = test_archive(archive, Some(password), &tracker, &CancelToken::new());
+    assert!(tested.as_ref().is_err_and(expected), "{password}: {tested:?}");
+    let shown = preview_entry(archive, entry, Some(password));
+    assert!(shown.as_ref().is_err_and(expected), "{password}: {shown:?}");
+}
+
+fn is_wrong_password(error: &RustyRarError) -> bool {
+    matches!(error, RustyRarError::InvalidPassword)
+}
+
+fn is_damage(error: &RustyRarError) -> bool {
+    matches!(error, RustyRarError::Damaged(_))
+}
+
+#[test]
+fn a_wrong_password_for_an_older_rar_is_no_damage() {
+    const SOLID: u16 = 8;
+    let fx = Fixture::new();
+    let broken = |file| Rar4File { crc: 1, ..file };
+    for flags in [0, SOLID] {
+        let files = [Rar4File::open("a", b"open"), Rar4File::locked("b"), Rar4File::locked("c")];
+        let archive = fx.write("t.rar", &rar4(flags, &files, 0));
+        assert_error(&archive, "b", "wrong", is_wrong_password);
+        assert_error(&archive, "c", "wrong", is_wrong_password);
+        let tracker = ProgressTracker::noop("test");
+        assert!(test_archive(&archive, Some("right"), &tracker, &CancelToken::new()).unwrap().ok);
+
+        // An entry that needs no password says nothing about it.
+        let files = [broken(Rar4File::open("a", b"open")), Rar4File::locked("b")];
+        let archive = fx.write("open.rar", &rar4(flags, &files, 0));
+        assert_error(&archive, "a", "right", is_damage);
+        assert_error(&archive, "a", "wrong", is_damage);
+
+        // `b` shows that the password is right.
+        let files = [Rar4File::locked("b"), broken(Rar4File::locked("c"))];
+        let archive = fx.write("damaged.rar", &rar4(flags, &files, 0));
+        assert_error(&archive, "c", "right", is_damage);
+        assert_error(&archive, "c", "wrong", is_wrong_password);
+    }
+
+    // With encrypted headers, the first of them does.
+    let mut bytes = LOCKED_HEADERS.to_vec();
+    let at = bytes.windows(16).position(|w| w == LOCKED_RAR4).unwrap();
+    bytes[at] ^= 1;
+    let archive = fx.write("headers.rar", &bytes);
+    assert_error(&archive, "a", "right", is_damage);
+    assert_error(&archive, "a", "wrong", is_wrong_password);
+}
+
+#[test]
+fn a_wrong_password_for_the_old_zip_encryption_is_no_damage() {
+    let fx = Fixture::new();
+    fx.write("a", b"some data");
+    fx.write("b", b"other data");
+    // Stored, so that the content can be changed below.
+    let args = ["-q", "-0", "-P", "right", "t.zip", "a", "b"];
+    let tool = Command::new("/usr/bin/zip").args(args).current_dir(fx.tmp.path()).status();
+    assert!(tool.unwrap().success());
+    let archive = fx.path("t.zip");
+    for i in 0..2000 {
+        assert_error(&archive, "a", &format!("wrong {i}"), is_wrong_password);
+    }
+    // The last byte of the content of `b`, before its data descriptor and the index.
+    let mut bytes = fs::read(&archive).unwrap();
+    let at = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    let descriptor = bytes[..at].windows(4).rposition(|w| w == b"PK\x07\x08").unwrap();
+    bytes[descriptor - 1] ^= 1;
+    let archive = fx.write("damaged.zip", &bytes);
+    assert_error(&archive, "b", "right", is_damage);
+}
+
+#[test]
+fn a_wrong_password_for_a_7z_with_readable_names_is_no_damage() {
+    let fx = Fixture::new();
+    let inputs = [fx.write("a", b"some data")];
+    for level in [CompressionLevel::Store, CompressionLevel::Normal] {
+        let archive = fx.path("own.7z");
+        let mut opts = create_opts(&archive, ArchiveFormat::SevenZ, &inputs, Some("right"));
+        opts.level = level;
+        let mut advanced = rustyrar_core::sevenz_defaults(level, u64::MAX);
+        advanced.encrypt_names = false;
+        opts.advanced = Some(advanced);
+        create_archive(&opts, &ProgressTracker::noop("create"), &CancelToken::new()).unwrap();
+        for i in 0..20 {
+            assert_error(&archive, "a", &format!("wrong {i}"), is_wrong_password);
+        }
+    }
 }
 
 #[test]

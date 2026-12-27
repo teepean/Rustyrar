@@ -1,0 +1,115 @@
+//! Archive names that are not ASCII. Positions in them are counted in bytes, and a wrong one is
+//! inside of a character.
+
+use rustyrar_core::{
+    ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, ExtractOptions, ExtractTarget,
+    ProgressTracker, archive_folder_stem, create_archive, detect_by_extension, extract_archive,
+    format_volume_size, list_archive, parse_size, resolve_extract_destination,
+    strip_split_output_suffix, strip_volume_suffix, test_archive, volume,
+};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use tempfile::TempDir;
+
+const NAMES: [&str; 7] =
+    ["ä", "a\u{308}", "家", "é.rar", "🎉", ".rar\u{200D}.rar", ".001İPartiso.rar"];
+
+const FORMATS: [ArchiveFormat; 7] = [
+    ArchiveFormat::Zip,
+    ArchiveFormat::SevenZ,
+    ArchiveFormat::Tar,
+    ArchiveFormat::TarGz,
+    ArchiveFormat::TarZst,
+    ArchiveFormat::Gz,
+    ArchiveFormat::Zst,
+];
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, end: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % end as u64) as usize
+    }
+}
+
+#[test]
+fn every_format_works_with_every_name() {
+    let tmp = TempDir::new().unwrap();
+    let mut random = Random(1);
+    let data: Vec<u8> = (0..10_000).map(|_| random.below(256) as u8).collect();
+    let input = tmp.path().join("input.bin");
+    fs::write(&input, &data).unwrap();
+    let (tracker, cancel) = (ProgressTracker::noop("x"), CancelToken::new());
+    for (i, name) in NAMES.iter().enumerate() {
+        for format in FORMATS {
+            for volume_size in [None, Some(4096)] {
+                let what = format!("{name} {format:?} {volume_size:?}");
+                let dir = tmp.path().join(format!("{i}-{format:?}-{volume_size:?}")).join(name);
+                fs::create_dir_all(&dir).unwrap();
+                let opts = CreateOptions {
+                    inputs: vec![input.clone()],
+                    output_path: dir.join(format!("{name}.{}", format.extension())),
+                    format,
+                    level: CompressionLevel::Fast,
+                    volume_size,
+                    threads: 1,
+                    ..CreateOptions::default()
+                };
+                let made = create_archive(&opts, &tracker, &cancel).unwrap();
+                assert_eq!(made.volume_count, if volume_size.is_some() { 3 } else { 1 }, "{what}");
+                let archive = made.output_path;
+                let listing = list_archive(&archive, None).unwrap();
+                assert_eq!((listing.format, listing.entry_count), (format, 1), "{what}");
+                test_archive(&archive, None, &tracker, &cancel).unwrap();
+                let opts = ExtractOptions {
+                    archive_path: archive,
+                    target: ExtractTarget::ToFolder,
+                    password: None,
+                    selected_entries: Vec::new(),
+                    overwrite: false,
+                };
+                extract_archive(&opts, 1, &tracker, &cancel).unwrap();
+                let out: Vec<PathBuf> =
+                    fs::read_dir(dir.join(name)).unwrap().map(|e| e.unwrap().path()).collect();
+                assert_eq!(out.len(), 1, "{what}");
+                assert_eq!(fs::read(&out[0]).unwrap(), data, "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn no_name_is_too_strange() {
+    const PARTS: &[&str] = &[
+        ".", "..", " ", ".rar", ".RAR", ".part", ".Part", "part1", "1", "01", ".001", ".000",
+        ".r00", ".R", "r", ".zip", ".7z", ".tar", ".gz", ".zst", ".zstd", "a", "ä", "a\u{308}",
+        "\u{308}", "家", "é", "🎉", "\u{200D}", "İ", "ı", "ß", "K", "\u{202E}", "٣", "\n", "\\", ":",
+        "\u{0}", "\u{FFFD}",
+    ];
+    let mut random = Random(20261227);
+    let parent = Path::new("/a/parent");
+    for _ in 0..200_000 {
+        let name: String =
+            (0..=random.below(6)).map(|_| PARTS[random.below(PARTS.len())]).collect();
+        // These two are folders.
+        if matches!(name.as_str(), "." | "..") {
+            continue;
+        }
+        volume::split_numbered_suffix(&name);
+        volume::split_rar_part_suffix(&name);
+        volume::split_legacy_rar_r_suffix(&name);
+        strip_volume_suffix(&name);
+        strip_split_output_suffix(Path::new(&name));
+        let _ = detect_by_extension(Path::new(&name));
+        let _ = parse_size(&name).map(format_volume_size);
+
+        let folder = archive_folder_stem(Path::new(&name));
+        assert!(!folder.trim_matches(['.', ' ']).is_empty(), "{name:?}: {folder:?}");
+        let to = resolve_extract_destination(&parent.join(&name), &ExtractTarget::ToFolder);
+        let below: Vec<_> = to.strip_prefix(parent).unwrap().components().collect();
+        assert!(matches!(below[..], [Component::Normal(_)]), "{name:?}: {to:?}");
+    }
+}

@@ -1,7 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 
 use crate::RustyRarError;
 use crate::progress::CancelToken;
@@ -129,28 +129,28 @@ pub fn split_numbered_suffix(file_name: &str) -> Option<(&str, usize, u32)> {
     Some((base, digits.len(), num))
 }
 
+/// Split off `.rar` (case-insensitive).
+fn split_rar_extension(file_name: &str) -> Option<(&str, &str)> {
+    // This can be inside of a character.
+    let start = file_name.len().checked_sub(".rar".len())?;
+    let (stem, ext) = file_name.split_at_checked(start)?;
+    ext.eq_ignore_ascii_case(".rar").then_some((stem, ext))
+}
+
 /// Parse `<stem>.part<digits>.rar` (case-insensitive), returning
 /// `(stem, part_literal, digit_width, part_number, rar_ext_literal)`.
 pub fn split_rar_part_suffix(file_name: &str) -> Option<(&str, &str, usize, u32, &str)> {
     if file_name.len() < 11 {
         return None;
     }
-    let rar_start = file_name.len() - 4;
-    let rar_ext = file_name.get(rar_start..)?;
-    if !rar_ext.eq_ignore_ascii_case(".rar") {
-        return None;
-    }
-    let before_rar = &file_name[..rar_start];
+    let (before_rar, rar_ext) = split_rar_extension(file_name)?;
     let dot_idx = before_rar.rfind('.')?;
     let after_dot = &before_rar[dot_idx..];
-    if after_dot.len() < 6 {
-        return None;
-    }
-    let part_tag = &after_dot[..5];
+    // The fifth byte can be inside of a character.
+    let (part_tag, digits) = after_dot.split_at_checked(".part".len())?;
     if !part_tag.eq_ignore_ascii_case(".part") {
         return None;
     }
-    let digits = &after_dot[5..];
     if digits.is_empty() || digits.len() > 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -397,8 +397,7 @@ pub fn resolve_volume_set(path: &Path) -> Result<VolumeSet, RustyRarError> {
         return collect_legacy_rar_set(parent, stem, r_ch, width, first_volume);
     }
 
-    if file_name.len() > 4 && file_name[file_name.len() - 4..].eq_ignore_ascii_case(".rar") {
-        let stem = &file_name[..file_name.len() - 4];
+    if let Some((stem, _)) = split_rar_extension(file_name).filter(|(stem, _)| !stem.is_empty()) {
         let r00 = find_sibling_case_insensitive(parent, &format!("{stem}.r00"));
         if path.is_file() && r00.is_file() {
             return collect_legacy_rar_set(parent, stem, 'r', 2, path.to_path_buf());
@@ -595,6 +594,10 @@ pub struct MultiVolumeWriter {
     base_path: PathBuf,
     volume_size: u64,
     parts: Vec<PathBuf>,
+    /// Where the volumes are written if nothing may be overwritten. `commit()` gives them the names
+    /// in `parts`.
+    temps: Vec<TempPath>,
+    overwrite: bool,
     pos: u64,
     total_len: u64,
     open_idx: Option<usize>,
@@ -604,7 +607,16 @@ pub struct MultiVolumeWriter {
 }
 
 impl MultiVolumeWriter {
+    /// Replaces an older archive.
     pub fn new(output_path: &Path, volume_size: u64) -> Result<Self, RustyRarError> {
+        Self::create(output_path, volume_size, true)
+    }
+
+    fn create(
+        output_path: &Path,
+        volume_size: u64,
+        overwrite: bool,
+    ) -> Result<Self, RustyRarError> {
         if volume_size < MIN_VOLUME_SIZE {
             return Err(RustyRarError::InvalidInput(format!(
                 "volume size must be at least {MIN_VOLUME_SIZE} bytes (4 KB), got {volume_size} B"
@@ -618,7 +630,7 @@ impl MultiVolumeWriter {
         // Remove any pre-existing `.001`, `.002`, ... parts for this archive base name so
         // overwriting an older split archive with fewer parts leaves no stale trailing volumes.
         let mut old_idx = 1u32;
-        loop {
+        while overwrite {
             let old_part = Self::format_part_path(&base_path, old_idx);
             if old_part.is_file() {
                 let _ = fs::remove_file(&old_part);
@@ -632,6 +644,8 @@ impl MultiVolumeWriter {
             base_path,
             volume_size,
             parts: Vec::new(),
+            temps: Vec::new(),
+            overwrite,
             pos: 0,
             total_len: 0,
             open_idx: None,
@@ -653,12 +667,16 @@ impl MultiVolumeWriter {
         while self.parts.len() <= vol_idx {
             let part_num = (self.parts.len() + 1) as u32;
             let part_path = Self::format_part_path(&self.base_path, part_num);
-            let _ = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&part_path)?;
+            if self.overwrite {
+                let _ = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&part_path)?;
+            } else {
+                self.temps.push(new_temp(folder_of(&part_path))?.into_temp_path());
+            }
             self.parts.push(part_path);
         }
         Ok(())
@@ -670,12 +688,13 @@ impl MultiVolumeWriter {
             if let Some(mut prev) = self.open_file.take() {
                 prev.flush()?;
             }
+            let path = self.temps.get(vol_idx).map_or(self.parts[vol_idx].as_path(), |temp| temp);
             let mut f = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .open(&self.parts[vol_idx])?;
+                .open(path)?;
             if offset_in_vol > 0 {
                 f.seek(SeekFrom::Start(offset_in_vol))?;
             }
@@ -713,8 +732,29 @@ impl MultiVolumeWriter {
             f.flush()?;
         }
         self.open_idx = None;
+        if !self.overwrite {
+            self.put_in_place()?;
+        }
         self.committed = true;
         Ok(std::mem::take(&mut self.parts))
+    }
+
+    /// Give all volumes their names, or none. The first volume comes last, so that nobody finds an
+    /// archive there that is not complete.
+    fn put_in_place(&mut self) -> Result<(), RustyRarError> {
+        check_free(&self.base_path, true)?;
+        let temps = std::mem::take(&mut self.temps);
+        let mut placed: Vec<&PathBuf> = Vec::new();
+        for (temp, path) in temps.into_iter().zip(&self.parts).rev() {
+            if let Err(e) = persist_new(temp, path) {
+                for path in placed {
+                    let _ = fs::remove_file(path);
+                }
+                return Err(e);
+            }
+            placed.push(path);
+        }
+        Ok(())
     }
 }
 
@@ -774,7 +814,8 @@ impl Seek for MultiVolumeWriter {
 impl Drop for MultiVolumeWriter {
     fn drop(&mut self) {
         let _ = self.open_file.take();
-        if !self.committed {
+        // The names of the others are not ours, and temporary files remove themselves.
+        if !self.committed && self.overwrite {
             for part in &self.parts {
                 let _ = fs::remove_file(part);
             }
@@ -788,6 +829,7 @@ pub enum ArchiveSink {
     Single {
         path: PathBuf,
         target: PathBuf,
+        overwrite: bool,
         writer: BufWriter<NamedTempFile>,
     },
     Split {
@@ -796,10 +838,16 @@ pub enum ArchiveSink {
 }
 
 impl ArchiveSink {
-    pub fn create(output_path: &Path, volume_size: Option<u64>) -> Result<Self, RustyRarError> {
+    /// Without `overwrite`, a name that is taken stays as it is, also if that happens only before
+    /// `commit`, which then gives `AlreadyExists`.
+    pub fn create(
+        output_path: &Path,
+        volume_size: Option<u64>,
+        overwrite: bool,
+    ) -> Result<Self, RustyRarError> {
         match volume_size {
             Some(vol_bytes) => {
-                let mv = MultiVolumeWriter::new(output_path, vol_bytes)?;
+                let mv = MultiVolumeWriter::create(output_path, vol_bytes, overwrite)?;
                 Ok(Self::Split {
                     writer: BufWriter::with_capacity(1024 * 1024, mv),
                 })
@@ -808,10 +856,15 @@ impl ArchiveSink {
                 if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
                     fs::create_dir_all(parent)?;
                 }
-                let (target, file) = create_temp_beside(output_path)?;
+                let (target, file) = if overwrite {
+                    create_temp_beside(output_path)?
+                } else {
+                    (output_path.to_path_buf(), new_temp(folder_of(output_path))?)
+                };
                 Ok(Self::Single {
                     path: output_path.to_path_buf(),
                     target,
+                    overwrite,
                     writer: BufWriter::with_capacity(1024 * 1024, file),
                 })
             }
@@ -826,6 +879,7 @@ impl ArchiveSink {
             Self::Single {
                 path,
                 target,
+                overwrite,
                 writer,
             } => {
                 let file = writer
@@ -833,7 +887,11 @@ impl ArchiveSink {
                     .map_err(|e| RustyRarError::Io(e.into_error()))?;
                 file.as_file().sync_all()?;
                 cancel.check()?;
-                file.persist(target).map_err(|e| e.error)?;
+                if overwrite {
+                    file.persist(target).map_err(|e| e.error)?;
+                } else {
+                    persist_new(file.into_temp_path(), &target)?;
+                }
                 Ok((path, 1))
             }
             Self::Split { writer } => {
@@ -851,6 +909,80 @@ impl ArchiveSink {
         }
     }
 }
+
+fn folder_of(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
+}
+
+fn already_exists(path: &Path) -> RustyRarError {
+    RustyRarError::AlreadyExists(path.display().to_string())
+}
+
+/// `AlreadyExists` if something has the name of the new archive. If it will be split, also if there
+/// is any volume of an older one: a later volume would look like a part of the new archive.
+pub(crate) fn check_free(output_path: &Path, split: bool) -> Result<(), RustyRarError> {
+    let base = if split { strip_split_output_suffix(output_path) } else { output_path.to_owned() };
+    if split {
+        let name = base.file_name().unwrap_or_default().to_string_lossy();
+        // A folder that cannot be listed, or is not there yet, is no reason to stop.
+        for entry in fs::read_dir(folder_of(&base)).into_iter().flatten().flatten() {
+            let other = entry.file_name();
+            if split_numbered_suffix(&other.to_string_lossy())
+                .is_some_and(|(stem, _, _)| stem.eq_ignore_ascii_case(&name))
+            {
+                return Err(already_exists(&base.with_file_name(other)));
+            }
+        }
+    }
+    // The disk knows best which names are the same.
+    let first = if split { MultiVolumeWriter::format_part_path(&base, 1) } else { base };
+    match fs::symlink_metadata(&first) {
+        Ok(_) => Err(already_exists(&first)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Rename a file to a name that must be free, or remove it and give `AlreadyExists`.
+fn persist_new(temp: TempPath, path: &Path) -> Result<(), RustyRarError> {
+    let temp = match temp.persist_noclobber(path) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(already_exists(path));
+        }
+        Err(e) => e.path,
+    };
+    reserve_and_persist(temp, path)
+}
+
+/// For disks that cannot rename without replacing, such as exFAT, FAT32 and many on a network. An
+/// empty file takes the name first, which only works on a free one, and then only that is replaced.
+fn reserve_and_persist(temp: TempPath, path: &Path) -> Result<(), RustyRarError> {
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(already_exists(path)),
+        Err(e) => return Err(e.into()),
+    }
+    temp.persist(path).map_err(|e| {
+        // Unless someone has written to it.
+        if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == 0) {
+            let _ = fs::remove_file(path);
+        }
+        e.error.into()
+    })
+}
+
+/// A temporary file in `dir`, with the normal mode of a new file. They are private by default.
+fn new_temp(dir: &Path) -> io::Result<NamedTempFile> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(TEMP_PREFIX).suffix(TEMP_SUFFIX);
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    builder.tempfile_in(dir)
+}
+
+const TEMP_PREFIX: &str = ".rustyrar-";
+const TEMP_SUFFIX: &str = ".tmp";
 
 /// Create a temporary file in the folder of `output_path`. It is deleted on drop, so a failed or
 /// cancelled operation leaves an existing archive as it was. Returns the path to rename it to.
@@ -881,26 +1013,18 @@ fn create_temp_beside(output_path: &Path) -> Result<(PathBuf, NamedTempFile), Ru
         }
         path
     };
-    let dir = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".rustyrar-").suffix(".tmp");
-    // Temporary files are private by default. Use the normal mode for a new archive, but keep a
-    // replacement private until it gets the mode of the old archive.
+    let dir = folder_of(&target);
+    let Some(meta) = existing else {
+        let file = new_temp(dir)?;
+        return Ok((target, file));
+    };
+    // A replacement stays private until it gets the mode of the old archive.
+    let file =
+        tempfile::Builder::new().prefix(TEMP_PREFIX).suffix(TEMP_SUFFIX).tempfile_in(dir)?;
     #[cfg(unix)]
-    if existing.is_none() {
-        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
-    }
-    let file = builder.tempfile_in(dir)?;
-    #[cfg(unix)]
-    if let Some(meta) = existing {
-        file.as_file().set_permissions(meta.permissions())?;
-    }
+    file.as_file().set_permissions(meta.permissions())?;
     #[cfg(not(unix))]
-    let _ = existing;
+    let _ = meta;
     Ok((target, file))
 }
 
@@ -992,6 +1116,45 @@ mod tests {
         let mut tail = [0u8; 100];
         reader.read_exact(&mut tail).unwrap();
         assert_eq!(&tail[..], &payload[payload.len() - 100..]);
+    }
+
+    /// As on disks that cannot rename without replacing.
+    #[test]
+    fn a_reserved_name_is_replaced_only_by_the_new_file() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("a.zip");
+        let temp = || {
+            let mut file = new_temp(dir.path()).unwrap();
+            file.write_all(b"new").unwrap();
+            file.into_temp_path()
+        };
+        reserve_and_persist(temp(), &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+
+        fs::write(&target, "old").unwrap();
+        let result = reserve_and_persist(temp(), &target);
+        assert!(matches!(result, Err(RustyRarError::AlreadyExists(_))), "{result:?}");
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+
+        // The name is free again if the rename fails.
+        fs::remove_file(&target).unwrap();
+        let lost = temp();
+        fs::remove_file(&lost).unwrap();
+        let result = reserve_and_persist(lost, &target);
+        assert!(matches!(result, Err(RustyRarError::Io(_))), "{result:?}");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_volume_that_cannot_be_placed_takes_the_others_back() {
+        let dir = TempDir::new().unwrap();
+        let mut writer = MultiVolumeWriter::create(&dir.path().join("a"), 4096, false).unwrap();
+        writer.write_all(&[1; 3 * 4096]).unwrap();
+        // As if the first name was taken after the last look at the folder: two volumes are placed.
+        let blocked = dir.path().join("no-folder/a.001");
+        writer.parts[0] = blocked;
+        writer.commit().unwrap_err();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
