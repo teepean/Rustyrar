@@ -96,24 +96,42 @@ private final class PromptWindow: NSWindow {
     }
 }
 
-/// The one window for messages about URLs that were opened. A new message replaces the text of the
-/// old one, because any app or web page can cause them, as many as it likes.
+/// The one window for messages about URLs that were opened. `NoticeList` decides what it shows.
 @MainActor final class Notice {
+    private var list = NoticeList()
     private var open: (question: LiveQuestion, window: QuestionWindow)?
 
     /// Returns when the window has closed, or at once if it was open already.
-    func show(_ title: String, _ text: String = "") async {
-        let question = Question(title: title, text: text, buttons: [L("OK")], isUninvited: true)
+    func show(_ text: String, isTrusted: Bool) async {
+        guard list.add(text, isTrusted: isTrusted) else { return }
+        var question = Question(title: list.texts[0], buttons: [L("OK")], isUninvited: true)
+        if list.texts.count > 1 {
+            question.title = L("RustyRAR has several messages")
+            question.details = list.texts
+        }
         if let open {
             open.question.value = question
+            // Others may change the text, but not push the window forward again and again.
+            if isTrusted { open.window.showAgain() }
             return
         }
         let live = LiveQuestion(question)
         let window = QuestionWindow(live)
+        // At once, so that the next message does not go into a window that has closed.
+        window.onClose = { [weak self] in
+            self?.open = nil
+            self?.list = NoticeList()
+        }
         open = (live, window)
         _ = await withCheckedContinuation { window.show(over: nil, $0) }
-        open = nil
     }
+}
+
+/// Reads the text aloud with VoiceOver, for a window that does not get the keyboard.
+@MainActor func announce(_ text: String, in window: NSWindow) {
+    NSAccessibility.post(element: window, notification: .announcementRequested, userInfo: [
+        .announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue,
+    ])
 }
 
 /// A question that can change while it is open.
@@ -126,6 +144,7 @@ private final class PromptWindow: NSWindow {
     private let window: PromptWindow
     private let question: LiveQuestion
     private var continuation: CheckedContinuation<Answer?, Never>?
+    var onClose: () -> Void = {}
 
     init(_ question: LiveQuestion) {
         self.question = question
@@ -151,10 +170,23 @@ private final class PromptWindow: NSWindow {
             Front.showQuietly(window)
             // It can't become the main window, so it is not there by itself.
             NSApp.addWindowsItem(window, title: question.value.title, filename: false)
+            announceQuestion()
         } else {
             window.center()
             Front.show(window, needsAnswer: true)
         }
+    }
+
+    /// For a new text.
+    func showAgain() {
+        Front.showQuietly(window)
+        announceQuestion()
+    }
+
+    private func announceQuestion() {
+        let question = question.value
+        let texts = [question.title, question.text] + (question.details.count > 5 ? [] : question.details)
+        announce(texts.filter { !$0.isEmpty }.joined(separator: "\n"), in: window)
     }
 
     func finish(_ answer: Answer?) {
@@ -165,7 +197,11 @@ private final class PromptWindow: NSWindow {
         } else {
             NSApp.removeWindowsItem(window)
             window.close()
+            // It may have made the app active. The next question, such as one for a password, can do so
+            // again, also if the progress window is still open.
+            if !question.value.isUninvited { Front.reset() }
         }
+        onClose()
         continuation.resume(returning: answer)
     }
 }

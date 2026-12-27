@@ -10,6 +10,8 @@ final class RequestHandlerTests: XCTestCase {
     private var log: [String] = []
     private var confirmed: [FinderRequest] = []
     private var answer = true
+    /// Whether each error in `log` was one of our own.
+    private var trustedErrors: [Bool] = []
 
     override func setUp() async throws {
         folder = try TestFolder()
@@ -18,6 +20,7 @@ final class RequestHandlerTests: XCTestCase {
         log = []
         confirmed = []
         answer = true
+        trustedErrors = []
     }
 
     override func tearDown() async throws {
@@ -38,7 +41,7 @@ final class RequestHandlerTests: XCTestCase {
             showCompress: { [unowned self] files, thenEmail in
                 log.append("compress \(files.map(\.lastPathComponent).joined(separator: ",")) \(thenEmail)")
             },
-            showError: { [unowned self] in log.append($0) }
+            showError: { [unowned self] in log.append($0); trustedErrors.append($1) }
         )
     }
 
@@ -182,7 +185,7 @@ final class RequestHandlerTests: XCTestCase {
             asked.set()
             await go.wait()
             return true
-        }, openWindow: { _, _ in }, showCompress: { _, _ in }, showError: { _ in })
+        }, openWindow: { _, _ in }, showCompress: { _, _ in }, showError: { _, _ in })
         let url = FinderRequest(command: .test, paths: [archive.exactPath], token: "wrong").url
         let first = Task { await handler.handle(url) }
         await asked.wait()
@@ -235,10 +238,11 @@ final class RequestHandlerTests: XCTestCase {
         let told = Signal()
         let handler = RequestHandler(token: "secret", queue: queue, partTimeout: .milliseconds(1),
                                      confirm: { _, _ in true }, openWindow: { _, _ in }, showCompress: { _, _ in },
-                                     showError: { [unowned self] in log.append($0); told.set() })
+                                     showError: { [unowned self] in log.append($0); trustedErrors.append($1); told.set() })
         await handler.handle(parts(files)[0])
         await told.wait()
         XCTAssertEqual(log, ["Not all of the selected items arrived, so nothing was done. Please try again."])
+        XCTAssertEqual(trustedErrors, [true])
         XCTAssertFalse(handler.isWaitingForParts)
         XCTAssertTrue(queue.jobs.isEmpty)
     }
@@ -270,7 +274,7 @@ final class RequestHandlerTests: XCTestCase {
         let told = Signal()
         let handler = RequestHandler(token: "secret", queue: queue, partTimeout: .milliseconds(1),
                                      confirm: { _, _ in true }, openWindow: { _, _ in }, showCompress: { _, _ in },
-                                     showError: { [unowned self] in log.append($0); told.set() })
+                                     showError: { [unowned self] in log.append($0); trustedErrors.append($1); told.set() })
         let urls = parts(files)
         await handler.handle(urls[0])
         await told.wait()
@@ -287,7 +291,7 @@ final class RequestHandlerTests: XCTestCase {
         let handler = RequestHandler(token: token, queue: queue, confirm: { [unowned self] command, paths in
             confirmed.append(FinderRequest(command: command, paths: paths))
             return false
-        }, openWindow: { _, _ in }, showCompress: { _, _ in }, showError: { _ in })
+        }, openWindow: { _, _ in }, showCompress: { _, _ in }, showError: { _, _ in })
         token = "two"
         await send(.test, [archive], token: "one", to: handler)
         XCTAssertEqual(confirmed.count, 1)
@@ -304,7 +308,7 @@ final class RequestHandlerTests: XCTestCase {
             for url in parts(files, token: token) { await handler.handle(url) }
         }
         XCTAssertFalse(handler.isWaitingForParts)
-        XCTAssertEqual(log.count, 2)
+        XCTAssertEqual(trustedErrors, [false, false])
         XCTAssertEqual(confirmed, [])
         XCTAssertTrue(queue.jobs.isEmpty)
     }
@@ -335,7 +339,7 @@ final class RequestHandlerTests: XCTestCase {
             asked.set()
             await go.wait()
             return true
-        }, openWindow: { _, _ in }, showCompress: { _, _ in }, showError: { _ in })
+        }, openWindow: { _, _ in }, showCompress: { _, _ in }, showError: { _, _ in })
         let url = FinderRequest(command: .test, paths: [archive.exactPath]).url
         let asking = Task { await handler.handle(url) }
         await asked.wait()

@@ -11,7 +11,7 @@ import RustyRARKit
         confirm: { [unowned self] in await confirm($0, $1) },
         openWindow: { [unowned self] in openWindow(for: $0, $1) },
         showCompress: { [unowned self] in showCompress($0, thenEmail: $1) },
-        showError: { [unowned self] in notify($0) }
+        showError: { [unowned self] in notify($0, isTrusted: $1) }
     )
     private static var token: String {
         finderToken(in: .standard, domain: Bundle.main.bundleIdentifier ?? "dev.rustyrar.native")
@@ -182,8 +182,8 @@ import RustyRARKit
     // ---- Messages ----
 
     /// For what a URL caused.
-    private func notify(_ title: String, _ text: String = "") {
-        handle { [self] in await notice.show(title, text) }
+    private func notify(_ text: String, isTrusted: Bool) {
+        handle { [self] in await notice.show(text, isTrusted: isTrusted) }
     }
 
     /// For what the user chose in this app.
@@ -192,7 +192,8 @@ import RustyRARKit
     }
 
     func tellNotReady() {
-        notify(L("This is not available yet."), L("It comes in a later version of RustyRAR."))
+        // Only trusted requests get here.
+        notify(L("This is not available yet. It comes in a later version of RustyRAR."), isTrusted: true)
     }
 
     @objc func showSettings(_ sender: Any?) {

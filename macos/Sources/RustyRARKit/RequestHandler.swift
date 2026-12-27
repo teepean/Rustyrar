@@ -11,7 +11,7 @@ import Security
     private let confirm: @MainActor (FinderCommand, [String]) async -> Bool
     private let openWindow: @MainActor (FinderCommand, [URL]) -> Void
     private let showCompress: @MainActor ([URL], _ thenEmail: Bool) -> Void
-    private let showError: @MainActor (String) -> Void
+    private let showError: @MainActor (String, _ isTrusted: Bool) -> Void
     private let partTimeout: Duration
 
     /// The large requests of which some parts have arrived, by their id.
@@ -55,12 +55,13 @@ import Security
     ///     strings, because not even their existence may be looked up.
     ///   - openWindow: for `.open`, and for `.extractFiles`, which asks for the destination.
     ///   - showCompress: for "Add to Archive…" and "Compress and Email…".
+    ///   - showError: not trusted if any app or web page can cause it as often as it likes.
     public init(token: @escaping @autoclosure () -> String, queue: JobQueue, emailFolder: URL = RequestHandler.emailFolder,
                 partTimeout: Duration = .seconds(30),
                 confirm: @escaping @MainActor (FinderCommand, [String]) async -> Bool,
                 openWindow: @escaping @MainActor (FinderCommand, [URL]) -> Void,
                 showCompress: @escaping @MainActor ([URL], _ thenEmail: Bool) -> Void,
-                showError: @escaping @MainActor (String) -> Void) {
+                showError: @escaping @MainActor (String, _ isTrusted: Bool) -> Void) {
         self.token = token
         self.queue = queue
         self.emailFolder = emailFolder
@@ -128,7 +129,7 @@ import Security
     private func collect(_ request: FinderRequest, _ part: FinderRequest.Part) -> FinderRequest? {
         guard isTrusted(request) else {
             if part.number == 1 {
-                showError(L("These are too many items for a request that has to be confirmed. Open RustyRAR once, then try again."))
+                showError(L("These are too many items for a request that has to be confirmed. Open RustyRAR once, then try again."), false)
             }
             return nil
         }
@@ -144,7 +145,7 @@ import Security
                 // Still the same number, so nothing came in the meantime.
                 guard let self, incomplete[part.id]?.paths.count == arrived else { return }
                 close(part.id)
-                showError(L("Not all of the selected items arrived, so nothing was done. Please try again."))
+                showError(L("Not all of the selected items arrived, so nothing was done. Please try again."), true)
             }
             return nil
         }
@@ -166,7 +167,7 @@ import Security
         let missing = try? await onDisk { firstMissing(of: files) }
         guard generation == current else { return false }
         guard let missing else { return true }
-        showError(missingText(missing))
+        showError(missingText(missing), true)
         return false
     }
 

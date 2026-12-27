@@ -59,19 +59,13 @@ import SwiftUI
         closing?.cancel()
         closing = nil
         guard let ending else { return }
-        if ending != .closeNow { tellVoiceOver() }
+        if ending != .closeNow { announce(model.message, in: window) }
         guard ending != .stay else { return }
         closing = Task { [weak self] in
             if ending == .closeSoon { try? await Task.sleep(for: .seconds(2)) }
             guard !Task.isCancelled else { return }
             self?.window.close()
         }
-    }
-
-    private func tellVoiceOver() {
-        NSAccessibility.post(element: window, notification: .announcementRequested, userInfo: [
-            .announcement: model.message, .priority: NSAccessibilityPriorityLevel.high.rawValue,
-        ])
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool { model.session.ending != nil }
