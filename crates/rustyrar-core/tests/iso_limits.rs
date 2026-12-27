@@ -819,6 +819,65 @@ fn libarchive_reads_random_images_like_the_check() {
     assert!(counts.iter().all(|count| *count > rounds / 50), "{counts:?}");
 }
 
+/// Moved folders with places anywhere: in other folders, in each other, in themselves, twice or not
+/// at all. Each has a folder `s` in it. Whatever the check says, libarchive never takes long.
+/// `ISO_ROUNDS` sets another number of images.
+#[test]
+fn libarchive_puts_random_moved_folders_back_quickly() {
+    let rounds = std::env::var("ISO_ROUNDS").map_or(1000, |rounds| rounds.parse().unwrap());
+    let work = move || {
+        let tmp = TempDir::new().unwrap();
+        // With Rock Ridge, without it, and refused by libarchive.
+        let mut counts = [0; 3];
+        for round in 0..rounds {
+            let mut random = Random(round ^ 0x5eed);
+            let moved = 1 + random.below(7);
+            // The root folder, the holder, two plain folders, and two for each moved one.
+            let block = |index: u32| ROOT + index;
+            let (plain, first) = ([2, 3], 4);
+            let mut all = vec![Vec::new(); (first + 2 * moved) as usize];
+            all[0] = vec![holder(block(1), BLOCK), dir("D", block(2), &[])];
+            all[2] = vec![dir("E", block(3), &[])];
+            let odd = random.pick(&[0, 100, 400]);
+            for i in 0..moved {
+                let own = first + 2 * i;
+                all[1].push(dir(&format!("M{i}"), block(own), MOVED));
+                all[own as usize].push(dir("s", block(own + 1), &[]));
+                // Where it belongs: mostly in a plain folder or in a moved one before it.
+                for _ in 0..random.pick(&[1, 1, 1, 1, 1, 1, 0, 2]) {
+                    let inside = match random.chance(odd) {
+                        true => random.below(first + 2 * moved),
+                        false if i > 0 && random.chance(600) => first + random.below(2 * i),
+                        false => random.pick(&plain),
+                    };
+                    let target = if random.chance(odd / 4) { random.below(first + 2 * moved) } else { own };
+                    let name = format!("P{}", all[inside as usize].len());
+                    all[inside as usize].push(placed(&name, block(target)));
+                }
+            }
+            let archive = write(&tmp, &folders(&all));
+            let start = Instant::now();
+            let result = list_archive(&archive, None);
+            assert!(start.elapsed() < Duration::from_secs(2), "round {round} takes too long");
+            let kind = match result {
+                Ok(listing) => usize::from(listing.format_label.contains(LABEL)),
+                Err(error) => {
+                    assert!(matches!(error, RustyRarError::Damaged(_)), "round {round}: {error:?}");
+                    assert!(!error.to_string().contains("more than one meaning"), "round {round}");
+                    2
+                }
+            };
+            counts[kind] += 1;
+        }
+        counts
+    };
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || sender.send(work()));
+    let counts = receiver.recv_timeout(Duration::from_secs(120)).expect("one round does not end");
+    println!("{counts:?}");
+    assert!(counts[..2].iter().all(|count| *count > rounds / 50), "{counts:?}");
+}
+
 /// Images of common programs, with long names, many links and deep folders.
 #[test]
 fn ordinary_iso_files_are_not_refused() {
