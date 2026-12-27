@@ -10,13 +10,11 @@ use crate::{ArchiveFormat, RustyRarError};
 /// falling back to extension when needed.
 /// Distinguishes `.tar.gz`/`.tgz` vs single `.gz`, and `.tar.zst`/`.tzst` vs single `.zst`.
 pub fn detect_format(path: &Path) -> Result<ArchiveFormat, RustyRarError> {
-    if let Ok(vol_set) = resolve_volume_set(path) {
-        if let Ok(Some(fmt)) = detect_by_magic_set(&vol_set) {
-            return Ok(fmt);
-        }
-        return detect_by_extension(&vol_set.logical_archive_path);
+    let vol_set = resolve_volume_set(path)?;
+    match detect_by_magic_set(&vol_set)? {
+        Some(fmt) => Ok(fmt),
+        None => detect_by_extension(&vol_set.logical_archive_path),
     }
-    detect_by_extension(path)
 }
 
 pub fn detect_by_extension(path: &Path) -> Result<ArchiveFormat, RustyRarError> {

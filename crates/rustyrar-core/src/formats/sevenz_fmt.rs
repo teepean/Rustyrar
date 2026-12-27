@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::RustyRarError;
+use crate::{RustyRarError, THREAD_NAME};
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::sevenz_plan::{
     Block, Order, blocks_at_once, check_advanced, physical_memory, plan_blocks, settings,
@@ -662,7 +662,7 @@ pub fn create_7z(
     }
 
     let sink = writer.finish()?;
-    let (final_path, volume_count) = sink.inner.commit()?;
+    let (final_path, volume_count) = sink.inner.commit(cancel)?;
     tracker.finish();
     let snap = tracker.snapshot();
     Ok(OperationSummary {
@@ -752,7 +752,8 @@ impl Job<'_> {
             let threads: Vec<_> = blocks
                 .iter()
                 .map(|block| {
-                    scope.spawn(|| {
+                    let thread = std::thread::Builder::new().name(THREAD_NAME.to_owned());
+                    thread.spawn_scoped(scope, || {
                         let (entries, sources) = self.open(block);
                         let methods = Arc::new(methods(block.x86_filter));
                         let done = prepare_block(methods, entries, sources);
@@ -761,6 +762,7 @@ impl Job<'_> {
                         }
                         done
                     })
+                    .expect("the system starts a thread")
                 })
                 .collect();
             threads

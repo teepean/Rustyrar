@@ -270,9 +270,9 @@ pub fn create_tar_or_gz(
             let mut reader = TrackedReader::new(BufReader::new(&mut input), tracker, cancel);
             io::copy(&mut reader, &mut encoder)?;
             input.report_changes(&name, &mut skipped)?;
-            let sink = encoder.finish()?;
-            let (final_path, volume_count) = sink.commit()?;
             tracker.inc_files(1);
+            let sink = encoder.finish()?;
+            let (final_path, volume_count) = sink.commit(cancel)?;
             tracker.finish();
 
             let snap = tracker.snapshot();
@@ -300,12 +300,12 @@ pub fn create_tar_or_gz(
                 write_tar_items(&mut builder, &items, &mut skipped, tracker, cancel)?;
                 let encoder = builder.into_inner()?;
                 let sink = encoder.finish()?;
-                sink.commit()?
+                sink.commit(cancel)?
             } else {
                 let mut builder = Builder::new(sink);
                 write_tar_items(&mut builder, &items, &mut skipped, tracker, cancel)?;
                 let sink = builder.into_inner()?;
-                sink.commit()?
+                sink.commit(cancel)?
             };
 
             tracker.finish();
@@ -452,7 +452,9 @@ fn extract_tar_stream<R: Read>(
     selected: &[String],
     ex: &Extractor<'_>,
 ) -> Result<bool, RustyRarError> {
-    let mut archive = Archive::new(reader);
+    // Entries that are not wanted are read too, if the archive is compressed. They do not count.
+    let not_counted = ProgressTracker::noop("read");
+    let mut archive = Archive::new(TrackedReader::new(reader, &not_counted, ex.cancel));
     for entry_res in archive.entries()? {
         ex.cancel.check()?;
         let mut entry = entry_res.map_err(reading_error)?;
@@ -723,6 +725,35 @@ mod tests {
             let error = read_tar_entry_preview(&tar[..len], "a", 5000).unwrap_err();
             assert!(matches!(error, RustyRarError::Damaged(_)), "{len}: {error:?}");
         }
+    }
+
+    /// The entries that are not wanted are read too, as the data is compressed.
+    #[test]
+    fn a_cancel_interrupts_the_skipping_of_an_entry() {
+        struct Counter<'a>(&'a CancelToken, u64);
+        impl Read for Counter<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.1 += buf.len() as u64;
+                if self.1 > 1 << 20 {
+                    self.0.cancel();
+                }
+                buf.fill(0);
+                Ok(buf.len())
+            }
+        }
+        const SIZE: u64 = 64 << 20;
+        let mut header = tar::Header::new_ustar();
+        header.set_path("unwanted").unwrap();
+        header.set_size(SIZE);
+        header.set_cksum();
+        let folder = tempfile::tempdir().unwrap();
+        let (tracker, cancel) = (ProgressTracker::noop("extract"), CancelToken::new());
+        let ex = Extractor::new(folder.path(), false, None, &tracker, &cancel).unwrap();
+        let mut counter = Counter(&cancel, 0);
+        let reader = header.as_bytes().chain(&mut counter);
+        let result = extract_tar_stream(reader, &["wanted".to_owned()], &ex);
+        assert!(result.is_err() && cancel.is_cancelled());
+        assert!(counter.1 < SIZE / 8, "{} bytes were read", counter.1);
     }
 
     /// Two members with zeros between and after them.

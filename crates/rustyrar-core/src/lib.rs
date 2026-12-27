@@ -32,6 +32,9 @@ pub use volume::{
     strip_split_output_suffix, strip_volume_suffix,
 };
 
+/// The name of every thread that this crate starts.
+pub const THREAD_NAME: &str = "rustyrar";
+
 #[derive(Debug, Error)]
 pub enum RustyRarError {
     #[error("I/O error: {0}")]

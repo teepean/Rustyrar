@@ -166,6 +166,10 @@ impl ProgressTracker {
         self.maybe_emit(false);
     }
 
+    pub(crate) fn bytes_done(&self) -> u64 {
+        self.bytes_done.load(Ordering::Relaxed)
+    }
+
     /// Show a phase until the result is dropped.
     pub(crate) fn enter_phase(&self, phase: ProgressPhase) -> PhaseGuard<'_> {
         self.set_phase(Some(phase));
@@ -357,7 +361,8 @@ impl<W: Write> Write for TrackedWriter<'_, W> {
         self.cancel
             .wait_if_paused()
             .map_err(|_| cancelled_io_error())?;
-        let n = self.inner.write(buf)?;
+        // Not too much at once, as the token is only looked at in between.
+        let n = self.inner.write(&buf[..buf.len().min(1024 * 1024)])?;
         if n > 0 {
             self.tracker.inc_bytes(n as u64);
         }

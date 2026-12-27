@@ -23,7 +23,7 @@ use crate::preview::{build_preview, max_preview_bytes_for_entry};
 use crate::progress::{CancelToken, ProgressPhase, ProgressTracker, TrackedWriter};
 use crate::security::normalize_archive_entry_path;
 use crate::volume::{ArchiveSink, MultiVolumeReader, resolve_volume_set};
-use crate::RustyRarError;
+use crate::{RustyRarError, THREAD_NAME};
 
 pub fn list_zip(path: &Path, password: Option<&str>) -> Result<ArchiveListing, RustyRarError> {
     let vol_set = resolve_volume_set(path)?;
@@ -243,7 +243,7 @@ pub fn create_zip(
     }
 
     let sink = writer.finish()?;
-    let (final_path, volume_count) = sink.commit()?;
+    let (final_path, volume_count) = sink.commit(cancel)?;
     tracker.finish();
     let snap = tracker.snapshot();
 
@@ -619,7 +619,8 @@ fn format_zip_time(dt: Option<zip::DateTime>) -> Option<String> {
 }
 
 pub fn build_rayon_pool(threads: usize) -> Result<rayon::ThreadPool, RustyRarError> {
-    let mut builder = rayon::ThreadPoolBuilder::new();
+    // The C interface knows the threads of this crate by their name.
+    let mut builder = rayon::ThreadPoolBuilder::new().thread_name(|_| THREAD_NAME.to_owned());
     if threads > 0 {
         builder = builder.num_threads(threads);
     }

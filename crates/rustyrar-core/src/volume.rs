@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 use crate::RustyRarError;
+use crate::progress::CancelToken;
 
 /// Minimum allowed split volume size (4 KB) to prevent accidental millions of tiny part files.
 pub const MIN_VOLUME_SIZE: u64 = 4 * 1024;
@@ -818,7 +819,9 @@ impl ArchiveSink {
     }
 
     /// Flush buffers, commit volume files, and return `(primary_output_path, volume_count)`.
-    pub fn commit(self) -> Result<(PathBuf, usize), RustyRarError> {
+    ///
+    /// This replaces an older archive, so it is the last chance to pause or cancel.
+    pub fn commit(self, cancel: &CancelToken) -> Result<(PathBuf, usize), RustyRarError> {
         match self {
             Self::Single {
                 path,
@@ -829,6 +832,7 @@ impl ArchiveSink {
                     .into_inner()
                     .map_err(|e| RustyRarError::Io(e.into_error()))?;
                 file.as_file().sync_all()?;
+                cancel.check()?;
                 file.persist(target).map_err(|e| e.error)?;
                 Ok((path, 1))
             }
@@ -836,6 +840,7 @@ impl ArchiveSink {
                 let mv = writer
                     .into_inner()
                     .map_err(|e| RustyRarError::Io(e.into_error()))?;
+                cancel.check()?;
                 let parts = mv.commit()?;
                 let first = parts
                     .first()

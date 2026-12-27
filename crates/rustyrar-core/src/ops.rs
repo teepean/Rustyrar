@@ -11,7 +11,7 @@ use crate::model::{
 };
 use crate::progress::{CancelToken, ProgressTracker};
 use crate::security::normalize_archive_entry_path;
-use crate::volume::{VolumeSet, resolve_volume_set};
+use crate::volume::{VolumeKind, VolumeSet, resolve_volume_set};
 use crate::RustyRarError;
 
 /// Inspect an archive's contents without extracting it to disk.
@@ -20,7 +20,8 @@ pub fn list_archive(
     password: Option<&str>,
 ) -> Result<ArchiveListing, RustyRarError> {
     let format = detect_format(archive_path)?;
-    match format {
+    let volumes = resolve_volume_set(archive_path)?;
+    let result = match format {
         ArchiveFormat::Zip => zip_fmt::list_zip(archive_path, password),
         ArchiveFormat::SevenZ => sevenz_fmt::list_7z(archive_path, password),
         ArchiveFormat::Rar => rar_fmt::list_rar(archive_path, password),
@@ -35,7 +36,8 @@ pub fn list_archive(
         | ArchiveFormat::Iso
         | ArchiveFormat::Cab
         | ArchiveFormat::Lha => libarchive_fmt::list(archive_path, format),
-    }
+    };
+    hint_at_lost_volume(result, &volumes)
 }
 
 /// Returns the compression ratio if the listing looks like a zip bomb.
@@ -72,6 +74,28 @@ fn cancelled_or<T>(
     match result {
         Err(_) if cancel.is_cancelled() => Err(RustyRarError::Cancelled),
         other => other,
+    }
+}
+
+/// Name the volume that seems to be missing from a damaged archive. Only the last one of a split
+/// archive is smaller than the others, so if they are all equal, there was probably another.
+fn hint_at_lost_volume<T>(
+    result: Result<T, RustyRarError>,
+    volumes: &VolumeSet,
+) -> Result<T, RustyRarError> {
+    let len = |path: &PathBuf| path.metadata().map(|meta| meta.len()).ok();
+    match (result, volumes.volumes.as_slice()) {
+        (Err(RustyRarError::Damaged(text)), [first, .., last] | [first @ last])
+            if volumes.kind == VolumeKind::NumberedSplit && len(first) == len(last) =>
+        {
+            let width = last.extension().map_or(3, |number| number.len());
+            let name = volumes.logical_archive_path.file_name().unwrap_or_default();
+            let (name, number) = (name.to_string_lossy(), volumes.volumes.len() + 1);
+            Err(RustyRarError::Damaged(format!(
+                "{text} (or the volume '{name}.{number:0width$}' is missing)"
+            )))
+        }
+        (result, _) => result,
     }
 }
 
@@ -160,7 +184,7 @@ fn extract_into<'a>(
         Ok(mark) => ex = ex.with_quarantine(mark),
         Err(_) => ex.quarantine_lost(),
     }
-    match format {
+    let result = match format {
         ArchiveFormat::Zip => zip_fmt::extract_zip(path, pw, selected, threads, &ex),
         ArchiveFormat::SevenZ => sevenz_fmt::extract_7z(path, pw, selected, &ex),
         ArchiveFormat::Rar => rar_fmt::extract_rar(path, pw, selected, &ex),
@@ -175,7 +199,8 @@ fn extract_into<'a>(
         | ArchiveFormat::Iso
         | ArchiveFormat::Cab
         | ArchiveFormat::Lha => libarchive_fmt::extract(path, format, selected, &ex),
-    }?;
+    };
+    hint_at_lost_volume(result, volumes)?;
     Ok(ex)
 }
 
@@ -280,6 +305,7 @@ pub fn test_archive(
     cancel: &CancelToken,
 ) -> Result<TestSummary, RustyRarError> {
     let format = detect_format(archive_path)?;
+    let volumes = resolve_volume_set(archive_path)?;
     let pw = password.filter(|s| !s.is_empty());
     let result = match format {
         ArchiveFormat::Zip => zip_fmt::test_zip(archive_path, pw, tracker, cancel),
@@ -299,7 +325,7 @@ pub fn test_archive(
             libarchive_fmt::test(archive_path, format, tracker, cancel)
         }
     };
-    cancelled_or(result, cancel)
+    cancelled_or(hint_at_lost_volume(result, &volumes), cancel)
 }
 
 /// Read an archive entry into memory (bounded to preview caps) for in-app text/code/image preview.
@@ -309,8 +335,9 @@ pub fn preview_entry(
     password: Option<&str>,
 ) -> Result<PreviewContent, RustyRarError> {
     let format = detect_format(archive_path)?;
+    let volumes = resolve_volume_set(archive_path)?;
     let pw = password.filter(|s| !s.is_empty());
-    match format {
+    let result = match format {
         ArchiveFormat::Zip => zip_fmt::preview_zip(archive_path, entry_path, pw),
         ArchiveFormat::SevenZ => sevenz_fmt::preview_7z(archive_path, entry_path, pw),
         ArchiveFormat::Rar => rar_fmt::preview_rar(archive_path, entry_path, pw),
@@ -327,7 +354,8 @@ pub fn preview_entry(
         | ArchiveFormat::Lha => {
             libarchive_fmt::preview(archive_path, format, entry_path)
         }
-    }
+    };
+    hint_at_lost_volume(result, &volumes)
 }
 
 #[cfg(test)]
