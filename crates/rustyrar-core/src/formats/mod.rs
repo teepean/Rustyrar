@@ -545,6 +545,79 @@ pub fn format_unix_timestamp(secs: u64) -> Option<String> {
         .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
 }
 
+/// What an I/O error from reading an archive means.
+pub(crate) enum ReadProblem {
+    /// The content of the archive is broken.
+    Damage,
+    /// The archive needs more than there is here. The text says what.
+    Unsupported(String),
+    /// A file or disk cannot be read.
+    Disk,
+}
+
+/// The decoders report damage as I/O errors too, but of a few kinds, and without a code of the
+/// system.
+pub(crate) fn read_problem(error: &io::Error) -> ReadProblem {
+    use io::ErrorKind::{InvalidData, InvalidInput, Other, OutOfMemory, UnexpectedEof, Unsupported};
+    use zstd::zstd_safe::zstd_sys::ZSTD_ErrorCode;
+
+    let mut error = error;
+    loop {
+        if error.raw_os_error().is_some() {
+            return ReadProblem::Disk;
+        }
+        let Some(inner) = error.get_ref() else { break };
+        if let Some(e) = inner.downcast_ref::<zstd::Error>()
+            && e.is(ZSTD_ErrorCode::ZSTD_error_frameParameter_windowTooLarge)
+        {
+            let text = "Zstandard that needs more than 128 MB of memory";
+            return ReadProblem::Unsupported(text.to_owned());
+        }
+        // The `tar` crate puts its own error around that of the reader below.
+        match inner.source().and_then(|e| e.downcast_ref()) {
+            Some(cause) => error = cause,
+            None => break,
+        }
+    }
+    match error.kind() {
+        OutOfMemory => ReadProblem::Unsupported("it needs more memory than is available".to_owned()),
+        Unsupported => ReadProblem::Unsupported(error.to_string()),
+        InvalidData | InvalidInput | Other | UnexpectedEof => ReadProblem::Damage,
+        _ => ReadProblem::Disk,
+    }
+}
+
+/// Turn an I/O error from reading an archive into ours. Not for errors from writing the output,
+/// which can look the same.
+pub(crate) fn reading_error(error: io::Error) -> RustyRarError {
+    match from_io(error) {
+        RustyRarError::Io(e) => match read_problem(&e) {
+            ReadProblem::Damage => RustyRarError::Damaged(RustyRarError::Io(e).to_string()),
+            ReadProblem::Unsupported(what) => RustyRarError::UnsupportedFormat(what),
+            ReadProblem::Disk => RustyRarError::Io(e),
+        },
+        other => other,
+    }
+}
+
+/// Take back the error that a reader below passed on as an I/O error.
+pub(crate) fn from_io(error: io::Error) -> RustyRarError {
+    error.downcast::<RustyRarError>().unwrap_or_else(RustyRarError::from)
+}
+
+/// Data from an archive, to be copied to an output. Its errors are those of `reading_error`, and
+/// `from_io` takes them back.
+pub(crate) struct ArchiveData<R>(pub R);
+
+impl<R: Read> Read for ArchiveData<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf).map_err(|e| match e.kind() {
+            io::ErrorKind::Interrupted => e,
+            _ => io::Error::other(reading_error(e)),
+        })
+    }
+}
+
 /// Reads the data of an entry and fails if it ends before `left` bytes. Some libraries take an
 /// archive that is cut off for the end of the entry.
 pub(crate) struct WholeEntry<R> {

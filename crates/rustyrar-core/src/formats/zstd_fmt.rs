@@ -4,8 +4,8 @@ use tar::Builder;
 
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::{
-    InputFile, Inputs, build_listing_from_volumes, collect_input_items, make_entry,
-    tar_fmt::write_tar_items,
+    ArchiveData, InputFile, Inputs, build_listing_from_volumes, collect_input_items, from_io,
+    make_entry, reading_error, tar_fmt::write_tar_items,
 };
 use crate::model::{
     ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent, TestSummary,
@@ -132,9 +132,9 @@ pub fn extract_zst(archive_path: &Path, ex: &Extractor<'_>) -> Result<(), RustyR
     let Some(mut out) = ex.file(&name, EntryMeta::default())? else {
         return Ok(());
     };
-    let mut decoder =
+    let decoder =
         zstd::stream::read::Decoder::new(BufReader::new(MultiVolumeReader::open(&vol_set)?))?;
-    io::copy(&mut decoder, &mut out)?;
+    io::copy(&mut ArchiveData(decoder), &mut out).map_err(from_io)?;
     out.commit()
 }
 
@@ -148,7 +148,7 @@ pub fn test_zst(
     let mut dec =
         zstd::stream::read::Decoder::new(BufReader::new(MultiVolumeReader::open(&vol_set)?))?;
     let mut sink = TrackedWriter::new(io::sink(), tracker, cancel);
-    let bytes = io::copy(&mut dec, &mut sink)?;
+    let bytes = io::copy(&mut dec, &mut sink).map_err(reading_error)?;
     tracker.inc_files(1);
     tracker.finish();
     Ok(TestSummary {
@@ -167,7 +167,7 @@ pub fn preview_zst(archive_path: &Path, entry_path: &str) -> Result<PreviewConte
     let dec =
         zstd::stream::read::Decoder::new(BufReader::new(MultiVolumeReader::open(&vol_set)?))?;
     let mut buf = Vec::new();
-    dec.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
+    dec.take((max_bytes + 1) as u64).read_to_end(&mut buf).map_err(reading_error)?;
     let total = buf.len() as u64;
     Ok(build_preview(entry_path, &buf, total))
 }

@@ -5,7 +5,6 @@
 #![allow(non_camel_case_types)]
 
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -249,44 +248,33 @@ fn without_empty(password: &Option<String>) -> Option<&str> {
 
 // ---- Errors ----
 
-fn failure(error: &RustyRarError, reads_archive: bool) -> Failure {
-    Failure { code: code_of(error, reads_archive), message: error.to_string() }
+fn failure(error: &RustyRarError) -> Failure {
+    Failure { code: code_of(error), message: error.to_string() }
 }
 
-/// `reads_archive` tells whether the operation reads an archive and not other files.
-fn code_of(error: &RustyRarError, reads_archive: bool) -> &'static str {
+fn code_of(error: &RustyRarError) -> &'static str {
     match error {
-        RustyRarError::Io(e) => io_code(e, reads_archive),
+        RustyRarError::Damaged(_) => "damaged",
+        RustyRarError::UnsupportedFormat(_) => "unsupported",
+        // What is left of RAR are problems with its files.
+        RustyRarError::Io(_) | RustyRarError::Rar(_) => "io",
         RustyRarError::Zip(e) => match e {
-            ZipError::Io(e) => io_code(e, reads_archive),
+            ZipError::Io(_) => "io",
             ZipError::UnsupportedArchive(_) | ZipError::CompressionMethodNotSupported(_) => {
                 "unsupported"
             }
-            ZipError::InvalidPassword => "invalid_password",
-            ZipError::InvalidArchive(_) | ZipError::FileNotFound => "damaged",
-            // The library may add more.
+            // The others are damage when reading, which has its own error. The library may add more.
             _ => "internal",
         },
-        // These also stand for a few other problems, which only their texts tell apart.
-        RustyRarError::SevenZ(_) | RustyRarError::Rar(_) => "damaged",
-        RustyRarError::UnsupportedFormat(_) => "unsupported",
         RustyRarError::UnsafePath { .. } => "unsafe_path",
         RustyRarError::PasswordRequired => "password_required",
         RustyRarError::InvalidPassword => "invalid_password",
         RustyRarError::EntryNotFound(_) | RustyRarError::InvalidInput(_) => "invalid_request",
         RustyRarError::AlreadyExists(_) => "already_exists",
         RustyRarError::Cancelled => "cancelled",
-        RustyRarError::Other(_) => "internal",
+        // 7Z: only from creating an archive.
+        RustyRarError::SevenZ(_) | RustyRarError::Other(_) => "internal",
     }
-}
-
-/// The decoders report damage as I/O errors too, but of these kinds and without a code of the
-/// system. Problems with the disk have such a code, or at least another kind.
-fn io_code(error: &io::Error, reads_archive: bool) -> &'static str {
-    use io::ErrorKind::{InvalidData, InvalidInput, Other, UnexpectedEof};
-    let is_of_decoder = error.raw_os_error().is_none()
-        && matches!(error.kind(), InvalidData | InvalidInput | Other | UnexpectedEof);
-    if reads_archive && is_of_decoder { "damaged" } else { "io" }
 }
 
 // ---- Calls ----
@@ -347,7 +335,7 @@ fn call(
     let _in_use = job.map(InUse::new).transpose()?;
     let cancel = job.map_or_else(CancelToken::new, |job| job.cancel.clone());
     if cancel.is_cancelled() {
-        return Err(failure(&RustyRarError::Cancelled, false));
+        return Err(failure(&RustyRarError::Cancelled));
     }
     let call = Call { op, cancel: &cancel, callbacks };
     thread::scope(|scope| {
@@ -373,7 +361,7 @@ impl Call<'_> {
             "list" => {
                 let ArchiveRequest { path, password } = parse(request)?;
                 let listing = list_archive(&path, without_empty(&password))
-                    .map_err(|e| failure(&e, true))?;
+                    .map_err(|e| failure(&e))?;
                 let zip_bomb_ratio = zip_bomb_ratio(&listing);
                 let archive_path = utf8(listing.archive_path);
                 reply(ListReply { listing: ArchiveListing { archive_path, ..listing }, zip_bomb_ratio })
@@ -390,7 +378,7 @@ impl Call<'_> {
                     }
                 });
                 let on_conflict = ask.as_ref().map(|ask| ask as _);
-                let summary = self.with_progress(true, |tracker| {
+                let summary = self.with_progress(|tracker| {
                     extract_archive_with(&opts, 0, tracker, cancel, on_conflict)
                 })?;
                 reply(OperationSummary { output_path: utf8(summary.output_path), ..summary })
@@ -398,12 +386,12 @@ impl Call<'_> {
             "create" => {
                 let opts: CreateOptions = parse(request)?;
                 let summary =
-                    self.with_progress(false, |tracker| create_archive(&opts, tracker, cancel))?;
+                    self.with_progress(|tracker| create_archive(&opts, tracker, cancel))?;
                 reply(OperationSummary { output_path: utf8(summary.output_path), ..summary })
             }
             "test" => {
                 let ArchiveRequest { path, password } = parse(request)?;
-                let summary = self.with_progress(true, |tracker| {
+                let summary = self.with_progress(|tracker| {
                     test_archive(&path, without_empty(&password), tracker, cancel)
                 })?;
                 reply(TestSummary { archive_path: utf8(summary.archive_path), ..summary })
@@ -411,14 +399,14 @@ impl Call<'_> {
             "extract_entry" => {
                 let EntryRequest { path, entry, password, dir } = parse(request)?;
                 let password = without_empty(&password);
-                let ExtractedEntry { path, skipped } = self.with_progress(true, |tracker| {
+                let ExtractedEntry { path, skipped } = self.with_progress(|tracker| {
                     extract_entry_to(&path, &entry, password, &dir, tracker, cancel)
                 })?;
                 reply(ExtractedEntry { path: utf8(path), skipped })
             }
             "checksum" => {
                 let ChecksumRequest { paths, kinds } = parse(request)?;
-                let files = self.with_progress(false, |tracker| {
+                let files = self.with_progress(|tracker| {
                     checksum_files(&paths, &kinds, tracker, cancel)
                 })?;
                 let files = files.into_iter();
@@ -441,7 +429,6 @@ impl Call<'_> {
     /// Do `work` while another thread tells the app how far it is.
     fn with_progress<T>(
         &self,
-        reads_archive: bool,
         work: impl FnOnce(&ProgressTracker) -> Result<T, RustyRarError>,
     ) -> Result<T, Failure> {
         // The tracker calls back from the threads that do the work, so it is only looked at here.
@@ -462,7 +449,7 @@ impl Call<'_> {
             }
             work(&tracker)
         });
-        result.map_err(|e| failure(&e, reads_archive))
+        result.map_err(|e| failure(&e))
     }
 
     fn send_event(
@@ -485,7 +472,7 @@ impl Call<'_> {
     fn panic(&self, request: &str) -> Result<String, Failure> {
         let ask = |_: &Path| -> ConflictChoice { panic!("asked for by a test") };
         if let Ok(opts) = parse(request) {
-            self.with_progress(true, |tracker| {
+            self.with_progress(|tracker| {
                 extract_archive_with(&opts, 0, tracker, self.cancel, Some(&ask))
             })?;
         }

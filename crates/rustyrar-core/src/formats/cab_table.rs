@@ -21,7 +21,7 @@ struct Folder {
 }
 
 fn damaged(reason: &str) -> RustyRarError {
-    RustyRarError::Other(format!("CAB archive error: {reason}"))
+    RustyRarError::Damaged(format!("CAB archive error: {reason}"))
 }
 
 fn from_io(error: io::Error) -> RustyRarError {

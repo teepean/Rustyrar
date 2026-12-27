@@ -15,9 +15,9 @@ use crate::formats::sevenz_plan::{
     Block, Order, blocks_at_once, check_advanced, physical_memory, plan_blocks, settings,
 };
 use crate::formats::{
-    InputFile, InputItem, Inputs, ItemKind, PASSWORD_CHECK_LEN, add_symlink,
+    InputFile, InputItem, Inputs, ItemKind, PASSWORD_CHECK_LEN, ReadProblem, add_symlink,
     build_listing_from_volumes, collect_input_items, format_unix_timestamp, from_windows_time,
-    is_symlink_mode, make_entry, matches_selection, read_link_target, unix_seconds,
+    is_symlink_mode, make_entry, matches_selection, read_link_target, read_problem, unix_seconds,
 };
 use crate::model::{
     ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent,
@@ -482,6 +482,8 @@ pub fn preview_7z(
     found.ok_or_else(|| RustyRarError::EntryNotFound(entry_path.to_owned()))
 }
 
+const UNREADABLE_LIST: &str = "the archive is damaged: its list of files cannot be read";
+
 /// Whether the content of the archive is wrong, and not only impossible to read here.
 fn is_damage(err: &LibError) -> bool {
     match err {
@@ -499,37 +501,44 @@ fn is_damage(err: &LibError) -> bool {
 /// Describe an error from reading the entry `name`, or the list of files.
 fn reading_error(err: &LibError, name: Option<&str>) -> RustyRarError {
     let place = name.map_or("the archive".to_owned(), |name| format!("'{name}'"));
+    let unsupported = |what: String| RustyRarError::UnsupportedFormat(format!("7z {what}"));
     let text = match err {
         LibError::PasswordRequired => return RustyRarError::PasswordRequired,
-        LibError::MaxMemLimited { max_kb, actaul_kb } => format!(
-            "the archive needs {} MiB of memory to open, more than the {} MiB it may use on this \
-             computer",
-            actaul_kb.div_ceil(1024),
-            max_kb / 1024
-        ),
+        LibError::MaxMemLimited { max_kb, actaul_kb } => {
+            return unsupported(format!(
+                "that needs {} MiB of memory to open, more than the {} MiB it may use on this \
+                 computer",
+                actaul_kb.div_ceil(1024),
+                max_kb / 1024
+            ));
+        }
         LibError::UnsupportedCompressionMethod(method) => {
-            format!("the compression method {method} is not supported")
+            return unsupported(format!("with the compression method {method}"));
         }
         LibError::UnsupportedVersion { major, minor } => {
-            format!("version {major}.{minor} of the format is not supported")
+            return unsupported(format!("of version {major}.{minor}"));
         }
-        LibError::Unsupported(feature) => format!("{place} cannot be read: {feature}"),
+        LibError::Unsupported(feature) => {
+            return unsupported(format!("where {place} cannot be read: {feature}"));
+        }
         LibError::ExternalUnsupported => {
-            format!("{place} cannot be read: its header is stored in an unsupported way")
+            return unsupported("with a header that is stored in an unusual way".to_owned());
         }
+        LibError::Io(e, _) | LibError::MaybeBadPassword(e) => match read_problem(e) {
+            ReadProblem::Disk => {
+                return io::Error::new(e.kind(), format!("cannot read {place}: {e}")).into();
+            }
+            ReadProblem::Unsupported(what) => {
+                return unsupported(format!("where {place} cannot be read: {what}"));
+            }
+            ReadProblem::Damage if name.is_some() => format!("{place} is damaged: {}", damage(e)),
+            ReadProblem::Damage => UNREADABLE_LIST.to_owned(),
+        },
         LibError::BadSignature(_) => "this is not a 7z archive".to_owned(),
-        LibError::Io(e, _) | LibError::MaybeBadPassword(e) if e.raw_os_error().is_some() => {
-            format!("cannot read {place}: {e}")
-        }
-        _ if name.is_none() => {
-            "the archive is damaged: its list of files cannot be read".to_owned()
-        }
-        LibError::Io(e, _) | LibError::MaybeBadPassword(e) => {
-            format!("{place} is damaged: {}", damage(e))
-        }
+        _ if name.is_none() => UNREADABLE_LIST.to_owned(),
         _ => format!("{place} is damaged: its data cannot be decoded"),
     };
-    RustyRarError::SevenZ(text)
+    RustyRarError::Damaged(format!("7z archive error: {text}"))
 }
 
 /// What is wrong with the data of an entry.
@@ -914,8 +923,9 @@ mod tests {
     #[test]
     fn a_huge_dictionary_is_a_clear_error() {
         let (result, left) = extract(hostile_archive(1 << 40), 1 << 30);
-        let message = result.unwrap_err().to_string();
-        assert!(message.contains("needs 4097 MiB of memory"), "{message}");
+        let error = result.unwrap_err();
+        assert!(matches!(error, RustyRarError::UnsupportedFormat(_)), "{error:?}");
+        assert!(error.to_string().contains("needs 4097 MiB of memory"), "{error}");
         assert!(!left);
     }
 
@@ -982,8 +992,10 @@ mod tests {
             (4, "it has more data than the archive says"),
         ] {
             let (result, left) = extract(hostile_archive(size), 1 << 30);
-            let message = result.unwrap_err().to_string();
-            assert_eq!(message, format!("7z archive error: 'a' is damaged: {reason}"), "{size}");
+            let error = result.unwrap_err();
+            assert!(matches!(error, RustyRarError::Damaged(_)), "{error:?}");
+            let message = format!("7z archive error: 'a' is damaged: {reason}");
+            assert_eq!(error.to_string(), message, "{size}");
             assert!(!left, "{size}");
         }
         extract(hostile_archive(5), 1 << 30).0.unwrap();

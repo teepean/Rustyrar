@@ -1346,6 +1346,8 @@ struct RarEntry<'a> {
     silent: bool,
     /// The flags 8 and 16: a part of the entry is in the volume before or after.
     split: u8,
+    /// The field for the version, the method and the dictionary of the compression. 0 means none.
+    method: u64,
 }
 
 impl<'a> RarEntry<'a> {
@@ -1360,6 +1362,7 @@ impl<'a> RarEntry<'a> {
             checks: true,
             silent: false,
             split: 0,
+            method: 0,
         }
     }
 
@@ -1433,7 +1436,7 @@ fn rar5_volume(main: &[u8], entries: &[RarEntry<'_>], end_flags: u8) -> Vec<u8> 
             vint(e.attr),
             (DATE as u32).to_le_bytes().to_vec(),
             if e.checks { crc.to_vec() } else { Vec::new() },
-            vec![0],
+            vint(e.method),
             vint(e.host),
             vint(e.name.len() as u64),
             e.name.as_bytes().to_vec(),
@@ -1778,7 +1781,7 @@ fn a_wrong_password_for_encrypted_rar_headers_is_named() {
         fx.extract_with(&damaged, Some("right"), None).unwrap_err(),
         preview_entry(&damaged, "missing", Some("right")).unwrap_err(),
     ] {
-        assert!(matches!(error, RustyRarError::Rar(_)), "{error:?}");
+        assert!(matches!(error, RustyRarError::Damaged(_)), "{error:?}");
         assert!(!error.to_string().contains("password"), "{error}");
     }
     let res = list_archive(&damaged, Some("wrong"));
@@ -1790,9 +1793,9 @@ fn a_wrong_password_for_encrypted_rar_headers_is_named() {
     bytes[last] ^= 1;
     let damaged = fx.write("damaged.rar", &bytes);
     let res = fx.extract_with(&damaged, Some("right"), None);
-    assert!(matches!(res, Err(RustyRarError::Rar(_))), "{res:?}");
+    assert!(matches!(res, Err(RustyRarError::Damaged(_))), "{res:?}");
     let res = list_archive(&damaged, Some("right"));
-    assert!(matches!(res, Err(RustyRarError::Rar(_))), "{res:?}");
+    assert!(matches!(res, Err(RustyRarError::Damaged(_))), "{res:?}");
 }
 
 #[test]
@@ -1845,7 +1848,7 @@ fn a_damaged_rar_removes_the_finished_files() {
     let mut opts = fx.opts(&fx.write("t.rar", &bytes), None);
     let tracker = ProgressTracker::noop("extract");
     let res = extract_archive_with(&opts, 1, &tracker, &CancelToken::new(), None);
-    assert!(matches!(res, Err(RustyRarError::Rar(_))), "{res:?}");
+    assert!(matches!(res, Err(RustyRarError::Damaged(_))), "{res:?}");
     assert_eq!(tracker.snapshot().files_done, 1);
     assert!(!fx.out().exists());
 
@@ -1853,6 +1856,27 @@ fn a_damaged_rar_removes_the_finished_files() {
     opts.selected_entries = vec!["d".to_owned()];
     extract_archive_with(&opts, 1, &tracker, &CancelToken::new(), None).unwrap();
     assert_eq!(fx.names(), ["d"]);
+}
+
+/// The library refuses to unpack more than 4 GB of dictionary, and versions that it does not know.
+#[test]
+fn a_rar_that_needs_a_newer_program_or_more_memory_is_unsupported() {
+    let fx = Fixture::new();
+    // The version of the method, the method and the dictionary, here of 16 GB.
+    for method in [5 | 1 << 7, 1 | 1 << 7 | 17 << 10] {
+        let entry = RarEntry { method, ..RarEntry::file("a", b"some data") };
+        let archive = fx.write("t.rar", &rar5(&[entry]));
+        assert_eq!(list_archive(&archive, None).unwrap().entries.len(), 1);
+        let tracker = ProgressTracker::noop("test");
+        for error in [
+            test_archive(&archive, None, &tracker, &CancelToken::new()).unwrap_err(),
+            fx.extract(&archive).unwrap_err(),
+            preview_entry(&archive, "a", None).unwrap_err(),
+        ] {
+            assert!(matches!(error, RustyRarError::UnsupportedFormat(_)), "{method}: {error:?}");
+        }
+        assert!(!fx.out().exists());
+    }
 }
 
 /// The library shows the target of such a link only by creating it itself, unchecked.

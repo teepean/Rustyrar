@@ -5,14 +5,15 @@ use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 use zip::read::ZipFile;
+use zip::result::ZipError;
 use zip::write::{FileOptions, FullFileOptions, SimpleFileOptions};
 use zip::{AesMode, CompressionMethod, System, ZipArchive, ZipWriter};
 
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::{
-    InputFile, InputItem, Inputs, ItemKind, PASSWORD_CHECK_LEN, add_symlink,
+    InputFile, InputItem, Inputs, ItemKind, PASSWORD_CHECK_LEN, ReadProblem, add_symlink,
     build_listing_from_volumes, collect_input_items, is_symlink_mode, make_entry,
-    matches_selection, read_link_target, unix_seconds,
+    matches_selection, read_link_target, read_problem, reading_error, unix_seconds,
 };
 use crate::model::{
     ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent, SkippedEntry,
@@ -26,15 +27,14 @@ use crate::RustyRarError;
 
 pub fn list_zip(path: &Path, password: Option<&str>) -> Result<ArchiveListing, RustyRarError> {
     let vol_set = resolve_volume_set(path)?;
-    let reader = BufReader::new(MultiVolumeReader::open(&vol_set)?);
-    let mut archive = ZipArchive::new(reader)?;
+    let mut archive = open_archive(MultiVolumeReader::open(&vol_set)?)?;
     let mut entries = Vec::with_capacity(archive.len());
 
     for i in 0..archive.len() {
         let mut need_decrypt = false;
         let mut meta = match archive.by_index(i) {
             Ok(entry) => Some((
-                entry.name()?.into_owned(),
+                entry.name().map_err(zip_error)?.into_owned(),
                 entry.is_dir(),
                 entry.size(),
                 Some(entry.compressed_size()),
@@ -43,20 +43,20 @@ pub fn list_zip(path: &Path, password: Option<&str>) -> Result<ArchiveListing, R
                 Some(format!("{:?}", entry.compression())),
                 Some(entry.crc32()),
             )),
-            Err(zip::result::ZipError::UnsupportedArchive(_)) => {
+            Err(ZipError::UnsupportedArchive(_)) => {
                 need_decrypt = true;
                 None
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(zip_error(e)),
         };
 
         if need_decrypt {
             if let Some(pw) = password {
                 let entry = archive
                     .by_index_decrypt(i, pw.as_bytes())
-                    .map_err(map_zip_decrypt_error)?;
+                    .map_err(zip_error)?;
                 meta = Some((
-                    entry.name()?.into_owned(),
+                    entry.name().map_err(zip_error)?.into_owned(),
                     entry.is_dir(),
                     entry.size(),
                     Some(entry.compressed_size()),
@@ -310,7 +310,7 @@ pub fn extract_zip(
     ex: &Extractor<'_>,
 ) -> Result<(), RustyRarError> {
     let vol_set = resolve_volume_set(archive_path)?;
-    let mut index_archive = ZipArchive::new(BufReader::new(MultiVolumeReader::open(&vol_set)?))?;
+    let mut index_archive = open_archive(MultiVolumeReader::open(&vol_set)?)?;
     let mut dirs: Vec<(String, EntryMeta)> = Vec::new();
     // Entries with the same name stay together, so that they are opened in archive order and the
     // last one wins.
@@ -324,7 +324,8 @@ pub fn extract_zip(
     // Opening an entry finds a missing password, and most of the wrong ones.
     for i in 0..index_archive.len() {
         ex.cancel.check()?;
-        let raw_name = index_archive.by_index_data(i)?.name()?.into_owned();
+        let entry = index_archive.by_index_data(i).map_err(zip_error)?;
+        let raw_name = entry.name().map_err(zip_error)?.into_owned();
         let norm = normalize_archive_entry_path(&raw_name)?;
         if norm.is_empty() || !matches_selection(&norm, selected) {
             continue;
@@ -369,7 +370,8 @@ pub fn extract_zip(
                         let archive = ZipArchive::new(BufReader::with_capacity(
                             1024 * 1024,
                             MultiVolumeReader::from_paths(&vol_set.volumes)?,
-                        ))?;
+                        ))
+                        .map_err(zip_error)?;
                         *worker = Some((archive, vec![0u8; 1024 * 1024]));
                     }
                     let (archive, copy_buf) = worker.as_mut().expect("worker state");
@@ -404,7 +406,7 @@ fn check_password<R: Read + Seek>(
         if checked >= PASSWORD_CHECK_LEN {
             break;
         }
-        let is_aes = archive.get_aes_verification_key_and_salt(index)?.is_some();
+        let is_aes = archive.get_aes_verification_key_and_salt(index).map_err(zip_error)?.is_some();
         let mut entry = open_entry(archive, index, password)?;
         loop {
             ex.cancel.check()?;
@@ -413,7 +415,7 @@ fn check_password<R: Read + Seek>(
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 // With AES, damage is far more likely than a wrong password that got this far.
-                Err(e) if is_aes || e.raw_os_error().is_some() => return Err(e.into()),
+                Err(e) if is_aes || e.raw_os_error().is_some() => return Err(reading_error(e)),
                 Err(_) => return Err(RustyRarError::InvalidPassword),
             }
         }
@@ -431,7 +433,7 @@ fn open_entry<'a, R: Read + Seek>(
         Some(pw) => archive.by_index_decrypt(index, pw.as_bytes()),
         None => archive.by_index(index),
     }
-    .map_err(map_zip_decrypt_error)
+    .map_err(zip_error)
 }
 
 fn extract_entry<R: Read>(
@@ -439,10 +441,10 @@ fn extract_entry<R: Read>(
     copy_buf: &mut [u8],
     ex: &Extractor<'_>,
 ) -> Result<(), RustyRarError> {
-    let raw_name = entry.name()?.into_owned();
+    let raw_name = entry.name().map_err(zip_error)?.into_owned();
     let meta = entry_meta(&entry);
     if is_symlink_mode(meta.mode) {
-        let target = read_link_target(&mut entry)?;
+        let target = read_link_target(&mut entry).map_err(reading_error)?;
         return add_symlink(ex, &raw_name, target);
     }
     let Some(mut out) = ex.file(&raw_name, meta)? else {
@@ -450,7 +452,7 @@ fn extract_entry<R: Read>(
     };
     // The checksum is checked by the read that finds the end.
     loop {
-        let n = entry.read(copy_buf)?;
+        let n = entry.read(copy_buf).map_err(reading_error)?;
         if n == 0 {
             break;
         }
@@ -509,7 +511,7 @@ pub fn test_zip(
 ) -> Result<TestSummary, RustyRarError> {
     cancel.check()?;
     let vol_set = resolve_volume_set(archive_path)?;
-    let mut archive = ZipArchive::new(BufReader::new(MultiVolumeReader::open(&vol_set)?))?;
+    let mut archive = open_archive(MultiVolumeReader::open(&vol_set)?)?;
     let total_files = archive.len() as u64;
     tracker.set_totals(total_files, 0);
     let mut tested = 0u64;
@@ -517,25 +519,13 @@ pub fn test_zip(
 
     for i in 0..archive.len() {
         cancel.check()?;
-        let mut entry = if let Some(pw) = password {
-            archive
-                .by_index_decrypt(i, pw.as_bytes())
-                .map_err(map_zip_decrypt_error)?
-        } else {
-            match archive.by_index(i) {
-                Ok(e) => e,
-                Err(zip::result::ZipError::UnsupportedArchive(_)) => {
-                    return Err(RustyRarError::PasswordRequired);
-                }
-                Err(e) => return Err(e.into()),
-            }
-        };
-        let raw_name = entry.name()?.into_owned();
+        let mut entry = open_entry(&mut archive, i, password)?;
+        let raw_name = entry.name().map_err(zip_error)?.into_owned();
         let _ = normalize_archive_entry_path(&raw_name)?;
         tracker.set_current_file(&raw_name);
         if !entry.is_dir() {
             let mut sink = TrackedWriter::new(io::sink(), tracker, cancel);
-            bytes = bytes.saturating_add(io::copy(&mut entry, &mut sink)?);
+            bytes = bytes.saturating_add(io::copy(&mut entry, &mut sink).map_err(reading_error)?);
             tested += 1;
             tracker.inc_files(1);
         }
@@ -560,7 +550,7 @@ pub fn preview_zip(
     let target_norm = normalize_archive_entry_path(entry_path)?;
     let max_bytes = max_preview_bytes_for_entry(&target_norm);
     let vol_set = resolve_volume_set(archive_path)?;
-    let mut archive = ZipArchive::new(BufReader::new(MultiVolumeReader::open(&vol_set)?))?;
+    let mut archive = open_archive(MultiVolumeReader::open(&vol_set)?)?;
 
     // Like when extracting, the last entry of a name wins, and the place in the index of the archive
     // tells the order. A file goes before a folder.
@@ -571,7 +561,7 @@ pub fn preview_zip(
             Some(Ok(n)) if normalize_archive_entry_path(n.as_ref()).is_ok_and(|norm| norm == target_norm)
         );
         if name_matches {
-            let entry = archive.by_index_data(i)?;
+            let entry = archive.by_index_data(i).map_err(zip_error)?;
             last = last.max(Some(((!entry.is_dir(), entry.central_header_start()), i)));
         }
     }
@@ -584,33 +574,33 @@ pub fn preview_zip(
         ));
     }
 
-    let entry = if let Some(pw) = password {
-        archive
-            .by_index_decrypt(i, pw.as_bytes())
-            .map_err(map_zip_decrypt_error)?
-    } else {
-        match archive.by_index(i) {
-            Ok(e) => e,
-            Err(zip::result::ZipError::UnsupportedArchive(_)) => {
-                return Err(RustyRarError::PasswordRequired);
-            }
-            Err(e) => return Err(e.into()),
-        }
-    };
+    let entry = open_entry(&mut archive, i, password)?;
     let total = entry.size();
     let mut buf = Vec::new();
-    entry.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
+    entry.take((max_bytes + 1) as u64).read_to_end(&mut buf).map_err(reading_error)?;
     Ok(build_preview(&target_norm, &buf, total))
 }
 
-fn map_zip_decrypt_error(err: zip::result::ZipError) -> RustyRarError {
+fn open_archive(
+    reader: MultiVolumeReader,
+) -> Result<ZipArchive<BufReader<MultiVolumeReader>>, RustyRarError> {
+    ZipArchive::new(BufReader::new(reader)).map_err(zip_error)
+}
+
+/// Turn an error from reading an archive into ours. Not for errors from creating one.
+fn zip_error(err: ZipError) -> RustyRarError {
+    let damaged = |err: ZipError| RustyRarError::Damaged(RustyRarError::Zip(err).to_string());
     match err {
-        zip::result::ZipError::InvalidPassword => RustyRarError::InvalidPassword,
-        zip::result::ZipError::UnsupportedArchive(msg)
-            if msg.to_ascii_lowercase().contains("password") =>
-        {
+        ZipError::InvalidPassword => RustyRarError::InvalidPassword,
+        ZipError::UnsupportedArchive(msg) if msg.to_ascii_lowercase().contains("password") => {
             RustyRarError::PasswordRequired
         }
+        ZipError::InvalidArchive(_) | ZipError::FileNotFound => damaged(err),
+        ZipError::Io(e) => match read_problem(&e) {
+            ReadProblem::Damage => damaged(ZipError::Io(e)),
+            ReadProblem::Unsupported(what) => RustyRarError::UnsupportedFormat(what),
+            ReadProblem::Disk => ZipError::Io(e).into(),
+        },
         other => other.into(),
     }
 }

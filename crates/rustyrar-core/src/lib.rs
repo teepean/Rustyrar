@@ -46,6 +46,10 @@ pub enum RustyRarError {
     #[error("RAR archive error: {0}")]
     Rar(String),
 
+    /// The content of the archive is broken. The text names the format.
+    #[error("{0}")]
+    Damaged(String),
+
     #[error("unsupported archive format: {0}")]
     UnsupportedFormat(String),
 

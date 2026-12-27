@@ -31,7 +31,8 @@ use crate::RustyRarError;
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::sevenz_plan::physical_memory;
 use crate::formats::{
-    EXTRA_DATA, build_listing_from_volumes, cab_table, format_unix_timestamp, make_entry, matches_selection,
+    EXTRA_DATA, build_listing_from_volumes, cab_table, format_unix_timestamp, from_io, make_entry,
+    matches_selection, reading_error,
 };
 use crate::model::{ArchiveFormat, ArchiveListing, PreviewContent, TestSummary};
 use crate::preview::{build_preview, max_preview_bytes_for_entry};
@@ -77,6 +78,7 @@ mod sys {
     unsafe extern "C" {
         #[cfg(test)]
         pub fn archive_version_string() -> *const c_char;
+        pub fn archive_errno(a: *mut Archive) -> c_int;
         pub fn archive_error_string(a: *mut Archive) -> *const c_char;
         pub fn archive_format(a: *mut Archive) -> c_int;
         pub fn archive_format_name(a: *mut Archive) -> *const c_char;
@@ -140,13 +142,13 @@ fn is_tar(format: ArchiveFormat) -> bool {
     matches!(format, ArchiveFormat::TarBz2 | ArchiveFormat::TarXz)
 }
 
-fn archive_error(format: ArchiveFormat, message: &str) -> RustyRarError {
-    RustyRarError::Other(format!("{} archive error: {message}", format.label()))
+fn damaged(format: ArchiveFormat, message: &str) -> RustyRarError {
+    RustyRarError::Damaged(format!("{} archive error: {message}", format.label()))
 }
 
-/// Take back the error that a reader below passed on as an I/O error.
-fn from_io(error: io::Error) -> RustyRarError {
-    error.downcast::<RustyRarError>().unwrap_or_else(RustyRarError::from)
+/// A problem that has nothing to do with the archive.
+fn internal_error(format: ArchiveFormat, message: &str) -> RustyRarError {
+    RustyRarError::Other(format!("{} archive error: {message}", format.label()))
 }
 
 // ---- The locale ----
@@ -440,7 +442,7 @@ impl Source<'_> {
         }
         match catch_unwind(AssertUnwindSafe(|| work(self))) {
             Ok(Ok(value)) => return value,
-            Ok(Err(error)) => self.error = Some(from_io(error)),
+            Ok(Err(error)) => self.error = Some(reading_error(error)),
             Err(panic) => self.panic = Some(panic),
         }
         self.failed = true;
@@ -560,7 +562,7 @@ impl<'a> Archive<'a> {
     ) -> Result<Self, RustyRarError> {
         let raw = unsafe { sys::archive_read_new() };
         if raw.is_null() {
-            return Err(archive_error(format, "out of memory"));
+            return Err(internal_error(format, "out of memory"));
         }
         let source = Box::into_raw(Box::new(Source {
             input,
@@ -626,7 +628,7 @@ impl<'a> Archive<'a> {
     fn call(&mut self, f: impl FnOnce(*mut sys::Archive) -> c_int) -> Result<c_int, RustyRarError> {
         let code = {
             let _locale = Utf8Thread::enter()
-                .ok_or_else(|| archive_error(self.format, "the system has no UTF-8 locale"))?;
+                .ok_or_else(|| internal_error(self.format, "the system has no UTF-8 locale"))?;
             f(self.raw)
         };
         let source = self.source();
@@ -654,8 +656,21 @@ impl<'a> Archive<'a> {
         })
     }
 
+    /// The library gives a code only for a lack of memory. It has the same ones for damage and for
+    /// what it does not support, so there the text has to tell.
     fn error(&self) -> RustyRarError {
-        archive_error(self.format, &self.message())
+        let (label, message) = (self.format.label(), self.message());
+        // Safe: the archive is valid, and this only reads a number.
+        if unsafe { sys::archive_errno(self.raw) } == libc::ENOMEM {
+            let text = format!("{label} that needs more memory than is available");
+            return RustyRarError::UnsupportedFormat(text);
+        }
+        // The last one is for a filter or option of XZ. Its header has a checksum, which was right.
+        let starts = ["Unsupported ", "Unrecognized GNU sparse", "Lzma library error: Invalid options"];
+        if starts.iter().any(|start| message.starts_with(start)) {
+            return RustyRarError::UnsupportedFormat(format!("{label}: {message}"));
+        }
+        damaged(self.format, &message)
     }
 
     /// Go to the next entry. Returns it with the code, which is `OK` or `WARN`.
@@ -711,11 +726,11 @@ impl<'a> Archive<'a> {
                     let start = u64::try_from(offset).ok().filter(|start| *start >= position);
                     let end = start.and_then(|start| start.checked_add(len as u64));
                     let (Some(start), Some(end)) = (start, end) else {
-                        return Err(archive_error(self.format, "the parts of a file overlap"));
+                        return Err(damaged(self.format, "the parts of a file overlap"));
                     };
                     if size.is_some_and(|size| end > size) {
                         let message = "a file is longer than its header says";
-                        return Err(archive_error(self.format, message));
+                        return Err(damaged(self.format, message));
                     }
                     self.block.gap = start - position;
                     self.block.data = ptr::NonNull::new(data.cast_mut().cast());
@@ -725,7 +740,7 @@ impl<'a> Archive<'a> {
                     self.block.ended = true;
                     let missing = size.unwrap_or(position).saturating_sub(position);
                     if missing > 0 && !is_tar(self.format) {
-                        return Err(archive_error(self.format, "the data of a file ends too early"));
+                        return Err(damaged(self.format, "the data of a file ends too early"));
                     }
                     // A sparse file can end with a hole.
                     self.block.gap = missing;
@@ -818,7 +833,7 @@ impl<'a> Stream<'a> {
             _ => start.starts_with(b"\xfd7zXZ\0"),
         };
         if !is_valid {
-            return Err(archive_error(job.format, "the start of the file is damaged"));
+            return Err(damaged(job.format, "the start of the file is damaged"));
         }
         if file.dictionaries.is_some() {
             XzDictionaries::new().check(&start)?;
@@ -894,7 +909,7 @@ fn has_extra_data(job: &Job<'_>, end: u64) -> Result<bool, RustyRarError> {
         buf.truncate(kept);
         buf.extend(&part);
         if cut_off || hides_data(&buf) {
-            return Err(archive_error(job.format, "a part of the archive is damaged"));
+            return Err(damaged(job.format, "a part of the archive is damaged"));
         }
         kept = buf.len().min(OVERLAP);
         buf.drain(..buf.len() - kept);
@@ -949,7 +964,7 @@ impl<'a> Reader<'a> {
             file_size = file.size;
             // Even an LHA file without entries has a mark for its end.
             if file_size == 0 {
-                return Err(archive_error(job.format, "the file is empty"));
+                return Err(damaged(job.format, "the file is empty"));
             }
             Box::new(file)
         };
@@ -988,7 +1003,7 @@ impl<'a> Reader<'a> {
                 && self.repetition.found(&item.name, self.archive.input_used())
             {
                 let message = "the file is damaged, its list of files repeats itself";
-                return Err(archive_error(self.job.format, message));
+                return Err(damaged(self.job.format, message));
             }
             if !matches!(item.name.as_str(), "" | "." | "./") {
                 return Ok(Some(item));
@@ -1007,12 +1022,13 @@ impl<'a> Reader<'a> {
             _ => return Ok(()),
         };
         if self.count > most {
-            let message = format!("it has more than {most} entries");
-            return Err(archive_error(self.job.format, &message));
+            let label = self.job.format.label();
+            let text = format!("{label} with more than {most} entries");
+            return Err(RustyRarError::UnsupportedFormat(text));
         }
         if self.count > self.file_size / header {
             let message = "the file is damaged, it is too small for its number of entries";
-            return Err(archive_error(self.job.format, message));
+            return Err(damaged(self.job.format, message));
         }
         Ok(())
     }
@@ -1035,7 +1051,7 @@ impl<'a> Reader<'a> {
                 note = Some(UNREADABLE_OWNER);
             } else {
                 // Everything else means that a part of the entry is missing or wrong.
-                return Err(archive_error(format, &message));
+                return Err(self.archive.error());
             }
         }
 

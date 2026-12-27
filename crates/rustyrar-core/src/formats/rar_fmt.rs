@@ -178,6 +178,8 @@ struct RarEntryMeta {
     goes_on: bool,
     /// The version of RAR that can unpack it, such as 29 for the older format and 50 for RAR 5.
     version: c_uint,
+    /// The size of the dictionary in KB.
+    dictionary: c_uint,
     /// `ROADF_*`, about the whole archive.
     archive_flags: c_uint,
 }
@@ -193,6 +195,11 @@ const UNIX_SYMLINK: c_uint = 1;
 const WINDOWS_SYMLINK: c_uint = 2;
 const WINDOWS_JUNCTION: c_uint = 3;
 const HARD_LINK: c_uint = 4;
+
+/// The largest dictionary that the library accepts, in KB.
+const MAX_DICTIONARY: c_uint = 4 << 20;
+/// The result code for a larger one, which the bindings do not have.
+const ERAR_LARGE_DICT: c_int = 25;
 
 /// State that the UnRAR data callback fills while one entry is unpacked.
 struct StreamSink<'a> {
@@ -441,6 +448,7 @@ fn walk_rar_archive(
             is_rest: header.flags & sys::RHDF_SPLITBEFORE != 0,
             goes_on: header.flags & sys::RHDF_SPLITAFTER != 0,
             version: header.unp_ver,
+            dictionary: header.dict_size,
             archive_flags: open.flags,
         };
         if !on_entry(handle.0, &meta)? {
@@ -662,8 +670,9 @@ fn check_password(
     // Without any content the password makes no difference. But here a wrong one could replace files
     // with noise, and nothing would show it.
     if verified == 0 && encrypted.iter().any(|entry| entry.is_written && !entry.is_checked) {
-        return Err(RustyRarError::Rar(
-            "the password cannot be checked, as the encrypted files have no checksums".to_owned(),
+        return Err(RustyRarError::UnsupportedFormat(
+            "RAR whose password cannot be checked, as the encrypted files have no checksums"
+                .to_owned(),
         ));
     }
     Ok(())
@@ -808,13 +817,24 @@ pub fn preview_rar(
     let (_vol_set, effective_path, tmp) = prepare_rar_source(archive_path)?;
     let _cleanup = TempCleanup(tmp);
     // Like when extracting, the last entry of a name wins.
-    let mut left = 0;
+    let mut left = 0usize;
+    let (mut is_too_large, mut needs_too_much) = (false, false);
     walk_rar_archive(&effective_path, password, sys::RAR_OM_LIST, |handle, meta| {
         let is_named =
             normalize_archive_entry_path(&meta.raw_name).is_ok_and(|norm| norm == target_norm);
-        left += usize::from(is_named && !meta.is_dir);
+        // In a solid archive, the entries before it are unpacked too.
+        let is_solid = meta.archive_flags & sys::ROADF_SOLID != 0;
+        is_too_large = meta.dictionary > MAX_DICTIONARY || is_solid && is_too_large;
+        if is_named && !meta.is_dir {
+            left += 1;
+            needs_too_much = is_too_large;
+        }
         skip_entry(handle).map(|()| true)
     })?;
+    // The library refuses it too, but with a code that makes the `unrar` crate panic.
+    if needs_too_much {
+        return Err(map_code(ERAR_LARGE_DICT));
+    }
     let mut cursor = match password {
         Some(pw) => Archive::with_password(&effective_path, pw).open_for_processing(),
         None => Archive::new(&effective_path).open_for_processing(),
@@ -864,19 +884,26 @@ fn format_dos_time(dos: u32) -> Option<String> {
     Some(time.format("%Y-%m-%d %H:%M:%S").to_string())
 }
 
+fn damaged(reason: &str) -> RustyRarError {
+    RustyRarError::Damaged(format!("RAR archive error: {reason}"))
+}
+
 /// Turns an UnRAR result code into our error type.
 fn map_code(code: c_int) -> RustyRarError {
+    let unsupported = |what: &str| RustyRarError::UnsupportedFormat(what.to_owned());
     match code {
         sys::ERAR_MISSING_PASSWORD => RustyRarError::PasswordRequired,
         sys::ERAR_BAD_PASSWORD => RustyRarError::InvalidPassword,
-        sys::ERAR_BAD_DATA => {
-            RustyRarError::Rar("RAR data is damaged, or the password is wrong".to_owned())
-        }
-        sys::ERAR_BAD_ARCHIVE => RustyRarError::Rar("not a valid RAR archive".to_owned()),
+        sys::ERAR_BAD_DATA => damaged("RAR data is damaged, or the password is wrong"),
+        sys::ERAR_BAD_ARCHIVE => damaged("not a valid RAR archive"),
+        sys::ERAR_NO_MEMORY => unsupported("RAR that needs more memory than is available"),
+        sys::ERAR_UNKNOWN_FORMAT => unsupported("RAR with an unknown compression or encryption"),
+        ERAR_LARGE_DICT => unsupported("RAR that needs more than 4 GB of memory"),
         sys::ERAR_EOPEN => RustyRarError::Rar("cannot open the archive file".to_owned()),
         sys::ERAR_ECREATE => RustyRarError::Rar("cannot create the output file".to_owned()),
         sys::ERAR_EWRITE => RustyRarError::Rar("cannot write the output file".to_owned()),
-        other => RustyRarError::Rar(format!("UnRAR error code {other}")),
+        sys::ERAR_EREAD => RustyRarError::Rar("cannot read the archive file".to_owned()),
+        other => RustyRarError::Other(format!("RAR archive error: UnRAR error code {other}")),
     }
 }
 
@@ -899,7 +926,7 @@ fn bad_locked_header(is_first: bool) -> RustyRarError {
     if is_first {
         RustyRarError::InvalidPassword
     } else {
-        RustyRarError::Rar("RAR data is damaged".to_owned())
+        damaged("RAR data is damaged")
     }
 }
 
@@ -908,7 +935,11 @@ fn map_rar_error(err: unrar::error::UnrarError) -> RustyRarError {
     match err.code {
         Code::MissingPassword => RustyRarError::PasswordRequired,
         Code::BadPassword => RustyRarError::InvalidPassword,
-        _ => RustyRarError::Rar(err.to_string()),
+        Code::BadData | Code::BadArchive => damaged(&err.to_string()),
+        Code::EOpen | Code::ECreate | Code::EClose | Code::ERead | Code::EWrite => {
+            RustyRarError::Rar(err.to_string())
+        }
+        code => map_code(code as c_int),
     }
 }
 
@@ -972,7 +1003,7 @@ mod tests {
         let path = tmp.path().join("t.rar");
         fs::write(&path, "This is not an archive, only text.").unwrap();
         let result = walk_rar_archive(&path, None, sys::RAR_OM_LIST, |_, _| Ok(true));
-        assert!(matches!(result, Err(RustyRarError::Rar(_))), "{result:?}");
+        assert!(matches!(result, Err(RustyRarError::Damaged(_))), "{result:?}");
         let is_open = || {
             let ino = fs::metadata(&path).unwrap().ino();
             fs::read_dir("/dev/fd").unwrap().flatten().any(|fd| {

@@ -977,8 +977,9 @@ fn a_huge_header_is_refused() {
     data.extend(1_000_000_000u32.to_le_bytes());
     let archive = fx.write("t.lzh", &data);
     File::options().write(true).open(&archive).unwrap().set_len(1_600_000_000).unwrap();
-    let error = list_archive(&archive, None).unwrap_err().to_string();
-    assert!(error.contains("too large"), "{error}");
+    let error = list_archive(&archive, None).unwrap_err();
+    assert!(matches!(error, RustyRarError::Damaged(_)), "{error:?}");
+    assert!(error.to_string().contains("too large"), "{error}");
 }
 
 // ---- Damage ----
@@ -1006,9 +1007,9 @@ fn truncated_archive_is_an_error() {
                 assert!((1..6).contains(&list(&archive).entries.len()), "{len}");
                 continue;
             }
-            let res = fx.extract(&archive);
-            assert!(!matches!(res, Ok(_) | Err(RustyRarError::Cancelled)), "{format:?} {len}: {res:?}");
-            assert!(fx.test(&archive).is_err(), "{format:?} {len}");
+            for error in [fx.extract(&archive).unwrap_err(), fx.test(&archive).unwrap_err()] {
+                assert!(matches!(error, RustyRarError::Damaged(_)), "{format:?} {len}: {error:?}");
+            }
             assert!(!fx.path("dest").exists(), "{format:?} {len}");
         }
     }
@@ -1033,9 +1034,14 @@ fn damage_is_never_a_success() {
             let mut damaged = whole.clone();
             damaged[at] ^= 0x55;
             let archive = fx.write(name, &damaged);
-            if fx.extract(&archive).is_ok() {
-                assert!(fx.dest() == good, "{name}: byte {at}");
-                fs::remove_dir_all(fx.path("dest")).unwrap();
+            match fx.extract(&archive) {
+                Ok(_) => {
+                    assert!(fx.dest() == good, "{name}: byte {at}");
+                    fs::remove_dir_all(fx.path("dest")).unwrap();
+                }
+                Err(error) => {
+                    assert!(matches!(error, RustyRarError::Damaged(_)), "{name}: byte {at}: {error:?}");
+                }
             }
             assert!(!fx.path("dest").exists(), "{name}: byte {at}");
         }
@@ -1191,6 +1197,7 @@ fn an_iso_that_repeats_its_entries_is_refused() {
         fx.extract(&archive).unwrap_err(),
         preview_entry(&archive, "missing", None).unwrap_err(),
     ] {
+        assert!(matches!(error, RustyRarError::Damaged(_)), "{error:?}");
         assert!(error.to_string().contains("repeat"), "{error}");
     }
     assert!(!fx.path("dest").exists());
@@ -1219,8 +1226,12 @@ fn a_cab_whose_table_does_not_fit_its_data_is_refused() {
         let archive = fx.write("t.cab", &data);
         let asked = |_: &Path| -> ConflictChoice { panic!("asked before the check") };
         fx.write("dest/dir1/file1", b"mine");
-        assert!(fx.extract_with(&archive, &[], Some(&asked)).is_err(), "{case}");
-        assert!(fx.test(&archive).is_err(), "{case}");
+        for error in [
+            fx.extract_with(&archive, &[], Some(&asked)).unwrap_err(),
+            fx.test(&archive).unwrap_err(),
+        ] {
+            assert!(matches!(error, RustyRarError::Damaged(_)), "{case}: {error:?}");
+        }
         assert_eq!(fx.dest().len(), 2, "{case}");
     }
     for (case, data) in [

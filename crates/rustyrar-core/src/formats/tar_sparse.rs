@@ -8,7 +8,7 @@ use std::io::{self, Read};
 use std::vec;
 
 use crate::RustyRarError;
-use crate::formats::WholeEntry;
+use crate::formats::{WholeEntry, reading_error};
 
 /// The most parts that are accepted. They take 16 MB of memory.
 const MAX_PARTS: u64 = 1 << 20;
@@ -23,8 +23,14 @@ pub(crate) struct Sparse {
     pub name: Option<String>,
     /// The size with the holes, if it is known.
     pub size: Option<u64>,
-    /// Or why it cannot be read.
-    map: Result<Map, &'static str>,
+    map: Result<Map, Refused>,
+}
+
+/// Why a file cannot be read.
+enum Refused {
+    Damaged,
+    Unknown,
+    NoDescription,
 }
 
 enum Map {
@@ -55,8 +61,6 @@ impl Sparse {
             return Ok(None);
         };
 
-        const DAMAGED: &str = "its description is damaged";
-        const UNKNOWN: &str = "its form is not known";
         let mut name = None;
         let mut size = None;
         let (mut major, mut minor, mut count) = (None, None, None);
@@ -86,9 +90,9 @@ impl Sparse {
             let Some(key) = extension.key_bytes().strip_prefix(b"GNU.sparse.") else {
                 match extension.key_bytes() {
                     // The forms of Solaris and of star.
-                    b"SUN.holesdata" => (is_sparse, problem) = (true, Some(UNKNOWN)),
+                    b"SUN.holesdata" => (is_sparse, problem) = (true, Some(Refused::Unknown)),
                     b"SCHILY.realsize" if number(value) != Some(stored) => {
-                        (is_sparse, problem) = (true, Some(UNKNOWN));
+                        (is_sparse, problem) = (true, Some(Refused::Unknown));
                     }
                     _ => {}
                 }
@@ -104,20 +108,20 @@ impl Sparse {
                 // They come in pairs, and in this order.
                 b"offset" if numbers.len() % 2 == 0 => numbers.push(number(value)),
                 b"numbytes" if numbers.len() % 2 == 1 => numbers.push(number(value)),
-                b"offset" | b"numbytes" => problem = Some(DAMAGED),
+                b"offset" | b"numbytes" => problem = Some(Refused::Damaged),
                 b"map" => {
                     // One more than allowed is enough to notice it.
                     let parts = value.split(|b| *b == b',').take(2 * MAX_PARTS as usize + 1);
                     numbers = parts.map(number).collect();
                 }
-                _ => problem = Some(UNKNOWN),
+                _ => problem = Some(Refused::Unknown),
             }
         }
         if !is_sparse {
             if !made_up_name {
                 return Ok(None);
             }
-            problem = Some("its description cannot be found");
+            problem = Some(Refused::NoDescription);
         }
 
         let map = if let Some(problem) = problem {
@@ -134,13 +138,13 @@ impl Sparse {
                         Some(n) => Ok(Map::InHeader(
                             n.chunks_exact(2).map(|part| (part[0], part[1])).collect(),
                         )),
-                        None => Err(DAMAGED),
+                        None => Err(Refused::Damaged),
                     }
                 }
-                _ => Err(UNKNOWN),
+                _ => Err(Refused::Unknown),
             }
         };
-        let map = if size.is_none() { map.and(Err(DAMAGED)) } else { map };
+        let map = if size.is_none() { map.and(Err(Refused::Damaged)) } else { map };
         Ok(Some(Self { name, size, map }))
     }
 }
@@ -156,17 +160,26 @@ pub(crate) fn content<'e, R: Read>(
     let Some(Sparse { size, map, .. }) = sparse else {
         return Ok(Box::new(WholeEntry::new(entry, stored)));
     };
-    let refused = |reason: &str| {
-        RustyRarError::UnsupportedFormat(format!("TAR with the sparse file '{name}': {reason}"))
+    let damaged = |what: &str| {
+        RustyRarError::Damaged(format!("TAR archive error: the sparse file '{name}': {what}"))
     };
-    let parts = match map.map_err(refused)? {
+    let unsupported = |what: &str| {
+        RustyRarError::UnsupportedFormat(format!("TAR with the sparse file '{name}': {what}"))
+    };
+    let map = map.map_err(|refused| match refused {
+        Refused::Damaged => damaged("its description is damaged"),
+        Refused::Unknown => unsupported("its form is not known"),
+        Refused::NoDescription => unsupported("its description cannot be found"),
+    })?;
+    let parts = match map {
         Map::InHeader(parts) => parts,
-        Map::BeforeData => read_map(entry, &mut stored)?
-            .ok_or_else(|| refused("the list of its parts is damaged"))?,
+        Map::BeforeData => read_map(entry, &mut stored)
+            .map_err(reading_error)?
+            .ok_or_else(|| damaged("the list of its parts is damaged"))?,
     };
     let size = size.unwrap_or(0);
     if !fits(&parts, size, stored) {
-        return Err(refused("the list of its parts is damaged"));
+        return Err(damaged("the list of its parts is damaged"));
     }
     Ok(Box::new(SparseContent { entry, parts: parts.into_iter(), position: 0, gap: 0, data: 0, size }))
 }

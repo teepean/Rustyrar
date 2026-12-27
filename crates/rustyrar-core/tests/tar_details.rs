@@ -43,13 +43,13 @@ impl Fixture {
     }
 
     /// Neither tested nor extracted, and nothing stays behind.
-    fn assert_refused(&self, tar: &[u8], case: &str) -> String {
+    fn assert_refused(&self, tar: &[u8], case: &str) -> RustyRarError {
         let archive = self.write("bad.tar", tar);
         let error = self.extract(&archive, &[]).expect_err(case);
         assert!(self.test(&archive).is_err(), "{case}");
         assert!(preview_entry(&archive, "s", None).is_err(), "{case}");
         assert!(!self.path("dest").exists(), "{case}");
-        error.to_string()
+        error
     }
 }
 
@@ -223,18 +223,21 @@ fn damaged_sparse_maps_are_refused() {
         ("no size", "", "1\n0\n10\n"),
     ] {
         let tar = tar_of(&[file("a", b"1"), sparse_1_0(size, map, b"0123456789")]);
-        fx.assert_refused(&tar, case);
+        let of_1_0 = fx.assert_refused(&tar, case);
         let mut numbers: Vec<&str> = map.trim_end().split('\n').skip(1).collect();
         if case.contains("count") {
             numbers.pop();
         }
         let tar = tar_of(&[sparse_0_1(size, &numbers.join(","), b"0123456789")]);
-        fx.assert_refused(&tar, &format!("{case}, 0.1"));
+        for error in [of_1_0, fx.assert_refused(&tar, &format!("{case}, 0.1"))] {
+            assert!(matches!(error, RustyRarError::Damaged(_)), "{case}: {error:?}");
+        }
     }
     // The archive ends inside the map or the data.
     let whole = tar_of(&[sparse_1_0("100", "1\n0\n10\n", b"0123456789")]);
     for len in [1536 + 100, 2048 + 5] {
-        fx.assert_refused(&whole[..len], "cut off");
+        let error = fx.assert_refused(&whole[..len], "cut off");
+        assert!(matches!(error, RustyRarError::Damaged(_)), "{error:?}");
     }
 }
 
@@ -251,6 +254,8 @@ fn unknown_sparse_forms_are_refused() {
     ] {
         let tar = tar_of(&[file("a", b"1"), pax(records), file("s", b"hello")]);
         let error = fx.assert_refused(&tar, &format!("{records:?}"));
+        assert!(matches!(error, RustyRarError::UnsupportedFormat(_)), "{error:?}");
+        let error = error.to_string();
         assert!(error.contains("sparse") && error.contains("'s'"), "{error}");
         // The rest of the archive can be read.
         let archive = fx.path("bad.tar");

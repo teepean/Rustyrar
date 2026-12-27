@@ -9,8 +9,9 @@ use tar::{Archive, Builder};
 
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::{
-    EXTRA_DATA, InputFile, InputItem, Inputs, ItemKind, build_listing_from_volumes,
-    collect_input_items, format_unix_timestamp, input_error, make_entry, matches_selection,
+    ArchiveData, EXTRA_DATA, InputFile, InputItem, Inputs, ItemKind, build_listing_from_volumes,
+    collect_input_items, format_unix_timestamp, from_io, input_error, make_entry,
+    matches_selection, reading_error,
     tar_sparse::{self, Sparse},
     unix_seconds,
 };
@@ -132,7 +133,7 @@ fn read_rest(mut reader: impl Read, cancel: &CancelToken) -> Result<bool, RustyR
             Ok(0) => return Ok(has_data),
             Ok(n) => has_data |= buf[..n].iter().any(|byte| *byte != 0),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(reading_error(e)),
         }
     }
 }
@@ -148,10 +149,10 @@ fn name_of<R: Read>(
         || kind.is_character_special()
         || kind.is_block_special()
         || kind.is_fifo());
-    let mut sparse = if is_file { Sparse::of(entry)? } else { None };
+    let mut sparse = if is_file { Sparse::of(entry).map_err(reading_error)? } else { None };
     let name = match sparse.as_mut().and_then(|sparse| sparse.name.take()) {
         Some(name) => name,
-        None => entry.path()?.to_string_lossy().into_owned(),
+        None => entry.path().map_err(reading_error)?.to_string_lossy().into_owned(),
     };
     Ok((name, sparse))
 }
@@ -199,7 +200,7 @@ fn read_tar_entries<R: Read>(reader: R) -> Result<Vec<ArchiveEntry>, RustyRarErr
     let mut out = Vec::new();
 
     for entry_res in archive.entries()? {
-        let mut entry = entry_res?;
+        let mut entry = entry_res.map_err(reading_error)?;
         if entry.header().entry_type().is_pax_global_extensions() {
             continue;
         }
@@ -423,7 +424,7 @@ pub fn extract_tar(
             let Some(mut out) = ex.file(&name, meta)? else {
                 return Ok(());
             };
-            io::copy(&mut decoder, &mut out)?;
+            io::copy(&mut ArchiveData(&mut decoder), &mut out).map_err(from_io)?;
             out.commit()?;
             decoder.has_extra_data
         }
@@ -454,7 +455,7 @@ fn extract_tar_stream<R: Read>(
     let mut archive = Archive::new(reader);
     for entry_res in archive.entries()? {
         ex.cancel.check()?;
-        let mut entry = entry_res?;
+        let mut entry = entry_res.map_err(reading_error)?;
         // Metadata, not a file.
         if entry.header().entry_type().is_pax_global_extensions() {
             continue;
@@ -481,7 +482,7 @@ fn extract_tar_stream<R: Read>(
             ex.dir(&raw_path, meta)?;
         } else if kind.is_symlink() || kind.is_hard_link() {
             // A link without a target gets an empty one, which is reported.
-            let target = entry.link_name()?.unwrap_or_default();
+            let target = entry.link_name().map_err(reading_error)?.unwrap_or_default();
             let target = target.to_string_lossy();
             if kind.is_symlink() {
                 ex.symlink(&raw_path, &target)?;
@@ -491,9 +492,9 @@ fn extract_tar_stream<R: Read>(
         } else if kind.is_character_special() || kind.is_block_special() || kind.is_fifo() {
             ex.skip(&raw_path, "devices and pipes are not extracted")?;
         } else {
-            let mut content = tar_sparse::content(&mut entry, sparse, &norm)?;
+            let content = tar_sparse::content(&mut entry, sparse, &norm)?;
             if let Some(mut out) = ex.file(&raw_path, meta)? {
-                io::copy(&mut content, &mut out)?;
+                io::copy(&mut ArchiveData(content), &mut out).map_err(from_io)?;
                 out.commit()?;
             }
         }
@@ -513,7 +514,7 @@ pub fn test_tar(
         ArchiveFormat::Gz => {
             let mut dec = GzReader::new(MultiVolumeReader::open(&vol_set)?);
             let mut sink = TrackedWriter::new(io::sink(), tracker, cancel);
-            let bytes = io::copy(&mut dec, &mut sink)?;
+            let bytes = io::copy(&mut dec, &mut sink).map_err(reading_error)?;
             tracker.inc_files(1);
             tracker.finish();
             return Ok(TestSummary {
@@ -562,7 +563,7 @@ fn test_tar_stream<R: Read>(
     let mut bytes = 0u64;
     for entry_res in archive.entries()? {
         cancel.check()?;
-        let mut entry = entry_res?;
+        let mut entry = entry_res.map_err(reading_error)?;
         // Metadata, not a file.
         if entry.header().entry_type().is_pax_global_extensions() {
             continue;
@@ -576,7 +577,7 @@ fn test_tar_stream<R: Read>(
         if !entry.header().entry_type().is_dir() {
             let mut sink = TrackedWriter::new(io::sink(), tracker, cancel);
             let mut content = tar_sparse::content(&mut entry, sparse, &raw_path)?;
-            bytes = bytes.saturating_add(io::copy(&mut content, &mut sink)?);
+            bytes = bytes.saturating_add(io::copy(&mut content, &mut sink).map_err(reading_error)?);
             files += 1;
             tracker.inc_files(1);
         }
@@ -604,7 +605,7 @@ pub fn preview_tar_or_gz(
         ArchiveFormat::Gz => {
             let dec = GzReader::new(MultiVolumeReader::open(&vol_set)?);
             let mut buf = Vec::new();
-            dec.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
+            dec.take((max_bytes + 1) as u64).read_to_end(&mut buf).map_err(reading_error)?;
             let total = buf.len() as u64;
             Ok(build_preview(entry_path, &buf, total))
         }
@@ -639,14 +640,14 @@ fn read_tar_entry_preview<R: Read>(
     // Like when extracting, the last entry of a name wins, so all of the archive is read.
     let mut found = None;
     for entry_res in archive.entries()? {
-        let mut entry = entry_res?;
+        let mut entry = entry_res.map_err(reading_error)?;
         let (raw_path, sparse) = name_of(&mut entry)?;
         if let Ok(norm) = normalize_archive_entry_path(&raw_path) {
             if norm == target_norm && !entry.header().entry_type().is_dir() {
                 let total = real_size(&entry, sparse.as_ref());
                 let mut buf = Vec::new();
                 let content = tar_sparse::content(&mut entry, sparse, &norm)?;
-                content.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
+                content.take((max_bytes + 1) as u64).read_to_end(&mut buf).map_err(reading_error)?;
                 found = Some((buf, total));
             }
         }
@@ -690,6 +691,37 @@ mod tests {
             let n = self.data.read(&mut buf[..len])?;
             self.at = self.at.saturating_sub(n);
             Ok(n)
+        }
+    }
+
+    /// The `tar` crate puts its own error around the one of the disk.
+    #[test]
+    fn a_disk_error_is_not_damage() {
+        struct Disk<'a>(&'a [u8], i32);
+        impl Read for Disk<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.0.read(buf)? {
+                    0 => Err(io::Error::from_raw_os_error(self.1)),
+                    count => Ok(count),
+                }
+            }
+        }
+        const EIO: i32 = 5;
+        let mut tar = Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(2000);
+        tar.append_data(&mut header, "a", &[7; 2000][..]).unwrap();
+        let tar = tar.into_inner().unwrap();
+        for len in [0, 100, 512, 1000, 3000] {
+            let error = read_tar_entries(Disk(&tar[..len], EIO)).unwrap_err();
+            assert!(matches!(error, RustyRarError::Io(_)), "{len}: {error:?}");
+            let read = |reader| read_tar_entry_preview(reader, "a", 5000);
+            let error = read(Disk(&tar[..len], EIO)).unwrap_err();
+            assert!(matches!(error, RustyRarError::Io(_)), "{len}: {error:?}");
+        }
+        for len in [100, 1000] {
+            let error = read_tar_entry_preview(&tar[..len], "a", 5000).unwrap_err();
+            assert!(matches!(error, RustyRarError::Damaged(_)), "{len}: {error:?}");
         }
     }
 

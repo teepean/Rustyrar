@@ -308,8 +308,7 @@ fn every_problem_has_its_code() {
 #[test]
 fn damaged_archives_have_their_own_code() {
     let fx = Fixture::new();
-    let data: Vec<u8> = (0..100_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
-    let input = fx.write("a", &data);
+    let input = fx.write("a", &noise());
     for (name, format) in [
         ("t.zip", "zip"),
         ("t.7z", "seven_z"),
@@ -319,21 +318,148 @@ fn damaged_archives_have_their_own_code() {
         ("a.gz", "gz"),
         ("a.zst", "zst"),
     ] {
-        let archive = fx.pack(name, format, &[input.clone()], None);
-        let bytes = fs::read(&archive).unwrap();
-        let mut changed = bytes.clone();
+        let bytes = fs::read(fx.pack(name, format, &[input.clone()], None)).unwrap();
         // TAR has a checksum only for its header.
         let at = if format == "tar" { 100 } else { bytes.len() / 2 };
-        changed[at] ^= 0x55;
-        let changed = fx.write(&format!("changed/{name}"), &changed);
-        let cut = fx.write(&format!("cut/{name}"), &bytes[..bytes.len() / 2]);
-        for archive in [changed, cut] {
-            for reply in [call("test", json!({"path": archive})), call("extract", fx.extract(&archive))] {
-                assert_eq!(reply["error"]["code"], "damaged", "{}: {reply}", archive.display());
-            }
-            assert!(fx.out().is_empty());
-        }
+        assert_damaged(&fx, name, &bytes, Some(at));
     }
+    let bytes = rar(0, &noise());
+    ok(call("test", json!({"path": fx.write("t.rar", &bytes)})));
+    assert_damaged(&fx, "t.rar", &bytes, Some(bytes.len() / 2));
+}
+
+/// The same for the formats that only macOS reads.
+#[test]
+#[cfg(target_os = "macos")]
+fn damaged_archives_that_macos_reads_have_the_same_code() {
+    use std::process::Command;
+
+    let fx = Fixture::new();
+    fx.write("src/a", &noise());
+    let run = |tool: &str, args: &[&str]| {
+        let status = Command::new(tool).args(args).current_dir(fx.path("")).status();
+        assert!(status.unwrap().success(), "{tool} {args:?}");
+    };
+    for (name, args) in [
+        ("a.bz2", &["--format", "raw", "-cjf"][..]),
+        ("a.xz", &["--format", "raw", "-cJf"]),
+        ("t.tar.bz2", &["-cjf"]),
+        ("t.tar.xz", &["-cJf"]),
+    ] {
+        run("/usr/bin/tar", &[args, &[name, "-C", "src", "a"]].concat());
+    }
+    run("/usr/bin/hdiutil", &["makehybrid", "-quiet", "-iso", "-joliet", "-o", "t.iso", "src"]);
+    for name in ["cab_2.cab", "lha_header2.lzh"] {
+        let samples = "../rustyrar-core/tests/fixtures/libarchive";
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join(samples).join(name);
+        fs::copy(sample, fx.path(name)).unwrap();
+    }
+    for name in
+        ["a.bz2", "a.xz", "t.tar.bz2", "t.tar.xz", "t.iso", "cab_2.cab", "lha_header2.lzh"]
+    {
+        ok(call("test", json!({"path": fx.path(name)})));
+        let mut bytes = fs::read(fx.path(name)).unwrap();
+        // An ISO ends with padding.
+        bytes.truncate(bytes.iter().rposition(|byte| *byte != 0).unwrap() + 1);
+        // It also has no checksums.
+        let at = (name != "t.iso").then_some(bytes.len() / 2);
+        assert_damaged(&fx, name, &bytes, at);
+    }
+}
+
+/// Test and extract the archive with the byte `at` changed, and with only its first half.
+#[track_caller]
+fn assert_damaged(fx: &Fixture, name: &str, bytes: &[u8], at: Option<usize>) {
+    let changed = at.map(|at| {
+        let mut changed = bytes.to_vec();
+        changed[at] ^= 0x55;
+        fx.write(&format!("changed/{name}"), &changed)
+    });
+    let cut = fx.write(&format!("cut/{name}"), &bytes[..bytes.len() / 2]);
+    for archive in changed.into_iter().chain([cut]) {
+        for reply in [call("test", json!({"path": archive})), call("extract", fx.extract(&archive))] {
+            assert_eq!(reply["error"]["code"], "damaged", "{}: {reply}", archive.display());
+        }
+        assert!(fx.out().is_empty());
+    }
+}
+
+/// They are fine, but need another program or a larger computer.
+#[test]
+fn archives_that_ask_for_too_much_are_unsupported() {
+    let fx = Fixture::new();
+    // Compressed with a number that no method has.
+    let mut zip = fs::read(fx.pack("t.zip", "zip", &[fx.write("a", b"some data")], None)).unwrap();
+    let central = zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    zip[8] = 77;
+    zip[central + 10] = 77;
+    // A frame with a window of 2 TB.
+    let zst = [0x28, 0xb5, 0x2f, 0xfd, 0, 0xf8, 1, 0, 0];
+    let mut archives = vec![
+        ("t.zip", zip),
+        ("a.zst", zst.to_vec()),
+        ("t.tar.zst", zst.to_vec()),
+        // A later version of the method, and a dictionary of 16 GB.
+        ("version.rar", rar(5 | 1 << 7, b"some data")),
+        ("dictionary.rar", rar(1 | 1 << 7 | 17 << 10, b"some data")),
+    ];
+    if cfg!(target_os = "macos") {
+        // A dictionary of 4 GB, and the start of a file with the method LH1.
+        let mut xz = b"\xfd7zXZ\0\0\x04\xe6\xd6\xb4\x46\x02\0\x21\x01\x28\0\0\0".to_vec();
+        xz.extend([0; 40]);
+        archives.push(("a.xz", xz));
+        let mut lha = b"\x17\0-lh1-\x09\0\0\0\x09\0\0\0\0\0\0\0\x20\0\x01a\0\0".to_vec();
+        lha[1] = lha[2..].iter().fold(0, |sum: u8, byte| sum.wrapping_add(*byte));
+        lha.extend(b"some data\0");
+        archives.push(("t.lzh", lha));
+    }
+    for (name, bytes) in archives {
+        let path = fx.write(name, &bytes);
+        let entry = if name.starts_with("t.tar") { "none" } else { "a" };
+        for reply in [
+            call("test", json!({"path": path})),
+            call("extract", fx.extract(&path)),
+            call("extract_entry", json!({"path": path, "entry": entry, "dir": fx.path("out")})),
+        ] {
+            assert_eq!(reply["error"]["code"], "unsupported", "{name}: {reply}");
+        }
+        assert!(fx.out().is_empty());
+    }
+}
+
+/// Data that hardly gets smaller.
+fn noise() -> Vec<u8> {
+    (0..100_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect()
+}
+
+/// A RAR 5 archive with the file `a`. `method` is the field for the version, the method and the
+/// dictionary of the compression. 0 means none.
+fn rar(method: usize, data: &[u8]) -> Vec<u8> {
+    let vint = |mut n: usize| {
+        let mut out = Vec::new();
+        while n > 0x7f {
+            out.push(n as u8 | 0x80);
+            n >>= 7;
+        }
+        out.push(n as u8);
+        out
+    };
+    let block = |header: &[u8]| {
+        let body = [vint(header.len()), header.to_vec()].concat();
+        [crc32(&body).to_le_bytes().to_vec(), body].concat()
+    };
+    let size = vint(data.len());
+    let file = [
+        &[2, 2][..], &size, &[4], &size, &[0], &crc32(data).to_le_bytes(), &vint(method), &[1, 1, b'a'],
+    ];
+    let start = b"Rar!\x1a\x07\x01\0".to_vec();
+    [start, block(&[1, 0, 0]), block(&file.concat()), data.to_vec(), block(&[5, 0, 0])].concat()
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    !data.iter().fold(!0, |crc, byte| {
+        (0..8).fold(crc ^ u32::from(*byte), |crc, _| crc >> 1 ^ (crc & 1) * 0xedb8_8320)
+    })
 }
 
 #[test]

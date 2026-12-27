@@ -54,15 +54,16 @@
  *   invalid_password   The password is wrong. A damaged encrypted archive can look the same.
  *   cancelled          The job was cancelled.
  *   already_exists     A file is in the way, `overwrite` is false and nobody could be asked.
- *   unsupported        The format, or something that the archive uses, is not supported.
+ *   unsupported        The format, or something that the archive uses, is not supported, or it
+ *                      needs too much memory. The archive itself can be fine.
  *   unsafe_path        An entry would be written outside of the destination.
- *   damaged            The content of the archive is broken. For 7Z and RAR this is also the code of
- *                      a few other problems with reading the archive, which the message names.
+ *   damaged            The content of the archive is broken. In an encrypted RAR of the older format,
+ *                      the password can also be wrong.
  *   io                 A problem with a disk or file: no space, no permission, file not found.
  *   invalid_request    The operation or the request is wrong, or it names something that does not
  *                      exist: an entry, an input or a volume of a split archive.
- *   internal           Anything else: an entry that cannot be extracted alone, a damaged BZ2, XZ, ISO,
- *                      CAB or LHA archive, or a bug. The message tells which.
+ *   internal           Anything else: an entry that cannot be extracted alone, or a bug. The message
+ *                      tells which.
  *
  *
  * OPERATIONS
