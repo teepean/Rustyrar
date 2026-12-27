@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/rustyrar-core",
+    "crates/rustyrar-ffi",
     "crates/rustyrar-cli",
     "crates/rustyrar-shell",
     "desktop/src-tauri",

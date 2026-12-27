@@ -4,8 +4,9 @@
 use rustyrar_core::extract_out::ConflictHandler;
 use rustyrar_core::{
     ArchiveFormat, CancelToken, CompressionLevel, ConflictChoice, CreateOptions, ExtractOptions,
-    ExtractTarget, OperationSummary, ProgressEvent, ProgressTracker, RustyRarError, create_archive,
-    extract_archive_with, list_archive, preview_entry, test_archive,
+    ExtractTarget, OperationSummary, ProgressEvent, ProgressPhase, ProgressTracker, RustyRarError,
+    SevenZAdvanced, create_archive,
+    extract_archive_with, list_archive, preview_entry, sevenz_defaults, test_archive,
 };
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -2048,4 +2049,44 @@ fn an_unwanted_entry_of_a_solid_rar_can_be_paused_and_cancelled() {
         assert_eq!(tracker.snapshot().percent, percent, "it went on after the cancel");
     });
     assert!(!fx.out().exists());
+}
+
+/// Reading all of a large encrypted file takes a while, and the numbers stand still.
+#[test]
+fn checking_the_password_is_a_phase_of_its_own() {
+    let fx = Fixture::new();
+    let plain = fx.write("plain.rar", &rar5(&[RarEntry::file("a", b"text")]));
+    let mut archives = vec![(plain, None)];
+    archives.push((fx.write("t.rar", &rar5(&[RarEntry::locked("a")])), Some("right")));
+    let names = SevenZAdvanced { encrypt_names: false, ..sevenz_defaults(CompressionLevel::Fast, 9) };
+    for (name, format, password) in [
+        ("t.zip", ArchiveFormat::Zip, Some("right")),
+        ("t.7z", ArchiveFormat::SevenZ, Some("right")),
+        ("plain.zip", ArchiveFormat::Zip, None),
+        ("plain.7z", ArchiveFormat::SevenZ, None),
+    ] {
+        let input = fx.write("a", b"some data");
+        let mut opts = create_opts(&fx.path(name), format, &[input], password);
+        opts.advanced = Some(names.clone());
+        let tracker = ProgressTracker::noop("create");
+        let summary = create_archive(&opts, &tracker, &CancelToken::new()).unwrap();
+        archives.push((summary.output_path, password));
+    }
+    for (archive, password) in archives {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        let tracker = ProgressTracker::new("extract", 0, 0, move |event| seen.lock().unwrap().push(event));
+        extract_archive_with(&fx.opts(&archive, password), 1, &tracker, &CancelToken::new(), None).unwrap();
+        let events = events.lock().unwrap();
+        let phases: Vec<_> = events.iter().map(|event| event.phase).collect();
+        let is_first = phases.first() == Some(&Some(ProgressPhase::CheckingPassword));
+        assert_eq!(is_first, password.is_some(), "{}: {phases:?}", archive.display());
+        assert!(phases.iter().skip(1).all(Option::is_none), "{phases:?}");
+        // Other events look as they did before.
+        let json = serde_json::to_value(events.last().unwrap()).unwrap();
+        assert!(json.get("phase").is_none(), "{json}");
+        if is_first {
+            assert_eq!(serde_json::to_value(&events[0]).unwrap()["phase"], "checking_password");
+        }
+    }
 }

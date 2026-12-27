@@ -19,7 +19,7 @@ use crate::formats::{
 };
 use crate::model::{ArchiveFormat, ArchiveListing, PreviewContent, TestSummary};
 use crate::preview::build_preview;
-use crate::progress::{CancelToken, ProgressTracker};
+use crate::progress::{CancelToken, ProgressPhase, ProgressTracker};
 use crate::security::normalize_archive_entry_path;
 use crate::volume::{MultiVolumeReader, VolumeKind, VolumeSet, resolve_volume_set};
 use crate::RustyRarError;
@@ -537,7 +537,7 @@ pub fn extract_rar(
         ex.tracker.set_totals(files, bytes);
     }
     if counted.is_err() || encrypted {
-        check_password(&effective_path, password, selected, ex.cancel)?;
+        check_password(&effective_path, password, selected, ex.tracker, ex.cancel)?;
     }
 
     let position = Position { tracker: ex.tracker, done: Cell::new(0), size: all_bytes };
@@ -597,6 +597,7 @@ fn check_password(
     archive_path: &Path,
     password: Option<&str>,
     selected: &[String],
+    tracker: &ProgressTracker,
     cancel: &CancelToken,
 ) -> Result<(), RustyRarError> {
     let mut encrypted: Vec<Locked> = Vec::new();
@@ -642,6 +643,7 @@ fn check_password(
     if password.is_none() {
         return Err(RustyRarError::PasswordRequired);
     }
+    let _phase = tracker.enter_phase(ProgressPhase::CheckingPassword);
     let checked = |entry: &Locked| (entry.index, entry.is_checked);
     let mut left: HashMap<usize, bool> = encrypted.iter().map(checked).collect();
     let mut verified = 0;
@@ -701,7 +703,7 @@ fn test_entries(
     let Some(last) = chosen.keys().max() else {
         return Ok(0);
     };
-    // The progress is that of the extraction, which has not started.
+    // The numbers of the progress are those of the extraction, which has not started.
     let tracker = ProgressTracker::noop("check");
     let mut index = 0;
     let mut verified = 0u64;

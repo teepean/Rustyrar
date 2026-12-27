@@ -69,6 +69,15 @@ impl CancelToken {
     }
 }
 
+/// Work during which the numbers of the progress stand still.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgressPhase {
+    /// Before an extraction, encrypted content is read to be sure of the password. If the archive
+    /// is one huge file, that takes about as long as the extraction itself.
+    CheckingPassword,
+}
+
 /// Live progress snapshot emitted to CLI or Desktop UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,6 +93,9 @@ pub struct ProgressEvent {
     pub speed_mb_s: f64,
     pub percent: f64,
     pub paused: bool,
+    /// `None` during the main part of the work, and then left out when serialized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<ProgressPhase>,
 }
 
 /// Thread-safe progress tracker with throttled callback emission.
@@ -103,6 +115,7 @@ pub struct ProgressTracker {
     /// Start of the speed window: the time and the bytes done at that time.
     speed_window: std::sync::Mutex<(Instant, u64)>,
     paused: AtomicBool,
+    phase: std::sync::Mutex<Option<ProgressPhase>>,
     current_file: std::sync::Mutex<String>,
     callback: Arc<dyn Fn(ProgressEvent) + Send + Sync>,
 }
@@ -126,6 +139,7 @@ impl ProgressTracker {
             last_emit_ms: AtomicU64::new(0),
             speed_window: std::sync::Mutex::new((Instant::now(), 0)),
             paused: AtomicBool::new(false),
+            phase: std::sync::Mutex::new(None),
             current_file: std::sync::Mutex::new(String::new()),
             callback: Arc::new(callback),
         }
@@ -150,6 +164,17 @@ impl ProgressTracker {
         self.archive_read.store(read, Ordering::Relaxed);
         self.archive_size.store(size, Ordering::Relaxed);
         self.maybe_emit(false);
+    }
+
+    /// Show a phase until the result is dropped.
+    pub(crate) fn enter_phase(&self, phase: ProgressPhase) -> PhaseGuard<'_> {
+        self.set_phase(Some(phase));
+        self.maybe_emit(true);
+        PhaseGuard(self)
+    }
+
+    fn set_phase(&self, phase: Option<ProgressPhase>) {
+        *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = phase;
     }
 
     pub fn set_current_file(&self, name: impl Into<String>) {
@@ -234,6 +259,7 @@ impl ProgressTracker {
             speed_mb_s,
             percent,
             paused,
+            phase: *self.phase.lock().unwrap_or_else(|e| e.into_inner()),
         }
     }
 
@@ -257,6 +283,16 @@ impl ProgressTracker {
             }
         }
         (self.callback)(self.snapshot());
+    }
+}
+
+/// Ends a phase. The next event shows that.
+pub(crate) struct PhaseGuard<'a>(&'a ProgressTracker);
+
+impl Drop for PhaseGuard<'_> {
+    fn drop(&mut self) {
+        // Without an event, as this can be during a panic, and the callback could panic too.
+        self.0.set_phase(None);
     }
 }
 

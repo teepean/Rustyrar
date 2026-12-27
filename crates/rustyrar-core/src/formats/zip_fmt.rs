@@ -19,7 +19,7 @@ use crate::model::{
     TestSummary,
 };
 use crate::preview::{build_preview, max_preview_bytes_for_entry};
-use crate::progress::{CancelToken, ProgressTracker, TrackedWriter};
+use crate::progress::{CancelToken, ProgressPhase, ProgressTracker, TrackedWriter};
 use crate::security::normalize_archive_entry_path;
 use crate::volume::{ArchiveSink, MultiVolumeReader, resolve_volume_set};
 use crate::RustyRarError;
@@ -350,7 +350,7 @@ pub fn extract_zip(
     }
 
     groups.iter_mut().for_each(|group| group.sort_unstable());
-    check_password(&mut index_archive, encrypted, password, ex.cancel)?;
+    check_password(&mut index_archive, encrypted, password, ex)?;
     ex.tracker.set_totals(total_files, total_bytes);
     for (raw_name, meta) in dirs {
         ex.dir(&raw_name, meta)?;
@@ -391,8 +391,12 @@ fn check_password<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     mut encrypted: Vec<(u64, usize)>,
     password: Option<&str>,
-    cancel: &CancelToken,
+    ex: &Extractor<'_>,
 ) -> Result<(), RustyRarError> {
+    if encrypted.is_empty() {
+        return Ok(());
+    }
+    let _phase = ex.tracker.enter_phase(ProgressPhase::CheckingPassword);
     encrypted.sort_by_key(|(size, _)| (*size < PASSWORD_CHECK_LEN, *size));
     let mut checked = 0;
     let mut buf = [0u8; 16 * 1024];
@@ -403,7 +407,7 @@ fn check_password<R: Read + Seek>(
         let is_aes = archive.get_aes_verification_key_and_salt(index)?.is_some();
         let mut entry = open_entry(archive, index, password)?;
         loop {
-            cancel.check()?;
+            ex.cancel.check()?;
             match entry.read(&mut buf) {
                 Ok(0) => break,
                 Ok(_) => {}

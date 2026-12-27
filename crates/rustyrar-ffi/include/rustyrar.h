@@ -1,0 +1,218 @@
+/*
+ * The C interface of the RustyRAR engine, for the macOS app.
+ *
+ * One function does everything: rr_call() takes the name of an operation and a request in JSON,
+ * and returns a reply in JSON. It blocks until the work is done, so call it from a background
+ * thread.
+ *
+ * On macOS, link with -larchive -lc++ -liconv -framework CoreFoundation as well.
+ *
+ *
+ * STRINGS
+ *
+ * All strings are UTF-8 and end with a zero byte.
+ *
+ * - The caller owns the strings that it passes in. They are only read during the call.
+ * - The caller owns the reply, and frees it with rr_string_free(), not with free().
+ * - A string given to a callback is valid only until the callback returns. Copy it to keep it.
+ *
+ * A path that is not valid UTF-8 has the replacement character U+FFFD in replies, in events and
+ * for the callbacks, so it does not lead to the file.
+ *
+ *
+ * JOBS AND THREADS
+ *
+ * - A job lets other threads pause and cancel a call. Make one with rr_job_new() and free it with
+ *   rr_job_free(). It must not be freed while a call uses it.
+ * - rr_job_cancel() and rr_job_set_paused() may be called from any thread while rr_call() runs,
+ *   and from its callbacks.
+ * - A job is for one call at a time. A second one gets the error `invalid_request`. Calls with
+ *   different jobs, or without one, can run at the same time.
+ * - A cancelled job stays cancelled, and every later call with it gives `cancelled`. Make a new
+ *   job for each task. A job that is only paused can be used again, and is still paused.
+ * - A cancelled or failed extraction removes what it has made. A cancelled or failed creation
+ *   leaves an older archive as it was, except for one that is split into volumes.
+ * - `list`, `sevenz_defaults` and `destination` look at the job only when they start.
+ *
+ *
+ * CALLBACKS
+ *
+ * - They are called on other threads than the one in rr_call(). They must not wait for that
+ *   thread, and must not throw or jump out.
+ * - The two callbacks can run at the same time. Neither runs twice at the same time.
+ * - None is called after rr_call() has returned. It waits for one that is still running.
+ *
+ *
+ * REPLIES
+ *
+ *   {"ok": <result>}
+ *   {"error": {"code": "invalid_password", "message": "incorrect password for encrypted archive"}}
+ *
+ * The message is in English, for the user or a log, and never has a password in it. The codes:
+ *
+ *   password_required  The archive is encrypted, and no password was given.
+ *   invalid_password   The password is wrong. A damaged encrypted archive can look the same.
+ *   cancelled          The job was cancelled.
+ *   already_exists     A file is in the way, `overwrite` is false and nobody could be asked.
+ *   unsupported        The format, or something that the archive uses, is not supported.
+ *   unsafe_path        An entry would be written outside of the destination.
+ *   damaged            The content of the archive is broken. For 7Z and RAR this is also the code of
+ *                      a few other problems with reading the archive, which the message names.
+ *   io                 A problem with a disk or file: no space, no permission, file not found.
+ *   invalid_request    The operation or the request is wrong, or it names something that does not
+ *                      exist: an entry, an input or a volume of a split archive.
+ *   internal           Anything else: an entry that cannot be extracted alone, a damaged BZ2, XZ, ISO,
+ *                      CAB or LHA archive, or a bug. The message tells which.
+ *
+ *
+ * OPERATIONS
+ *
+ * Fields with a `?` can be left out or null, and all others are required. Fields that are not known
+ * are ignored. An empty password is none. Sizes are in bytes. A `format` is one of "zip", "seven_z",
+ * "rar", "tar", "tar_gz", "tar_zst", "gz", "zst", "bz2", "xz", "tar_bz2", "tar_xz", "iso", "cab" and
+ * "lha". New archives can have the first of these except "rar", up to "zst".
+ *
+ * list: what is in an archive.
+ *   {path, password?}
+ *   In the reply, `compressedSize`, `ratio`, `modified`, `method` and `crc32` of an entry can be null.
+ *   `modified` has no time zone. `zipBombRatio` is there only if the archive unpacks to so much more
+ *   than its size that the user should be warned.
+ *
+ *   list request: {"path": "/tmp/a.zip", "password": "secret"}
+ *   list reply: {"ok": {"archivePath": "/tmp/a.zip", "format": "zip", "formatLabel": "ZIP", "archiveSize": 150, "volumeCount": 1, "totalUncompressed": 5, "totalCompressed": 7, "entryCount": 1, "folderCount": 0, "hasEncryptedEntries": false, "entries": [{"path": "d/a.txt", "name": "a.txt", "parent": "d", "isDir": false, "size": 5, "compressedSize": 7, "ratio": -40.0, "modified": "2026-12-27 10:00:00", "encrypted": false, "method": "Deflated", "crc32": 907060870}], "zipBombRatio": 1000}}
+ *
+ * extract: an archive, or the entries that are selected.
+ *   {archivePath, target, password?, selectedEntries, overwrite}
+ *   `target` is {"mode": "here"} for the folder of the archive, {"mode": "to_folder"} for a folder
+ *   there with the name of the archive, or {"mode": "custom", "path": "/a/folder"}.
+ *   `selectedEntries` has paths as `list` gives them. A folder comes with all that is in it, and an
+ *   empty list means everything.
+ *   `overwrite` is only used without the callback for conflicts.
+ *   In the reply, `skipped` has everything that was left out or altered.
+ *
+ *   extract request: {"archivePath": "/tmp/a.zip", "target": {"mode": "custom", "path": "/tmp/out"}, "password": null, "selectedEntries": ["d/a.txt"], "overwrite": false}
+ *   extract reply: {"ok": {"outputPath": "/tmp/out", "format": "zip", "filesProcessed": 1, "bytesProcessed": 5, "elapsedMs": 12, "averageSpeedMbS": 0.4, "volumeCount": 1, "skipped": [{"path": "d/link", "reason": "link to '/etc' leads outside the destination"}]}}
+ *
+ * create: a new archive.
+ *   {inputs, outputPath, format, level, password?, threads, volumeSize?, advanced?}
+ *   `level` is "store", "fast", "normal", "maximum" or "ultra". `threads` 0 chooses the number.
+ *   `password` is for "zip" and "seven_z". `volumeSize` splits the archive into files of that size,
+ *   at least 4096. `advanced` is for "seven_z", see `sevenz_defaults`, and without it the level
+ *   decides.
+ *   In the reply, `outputPath` is the first volume, and `skipped` has everything that was left out or
+ *   altered.
+ *
+ *   create request: {"inputs": ["/tmp/d"], "outputPath": "/tmp/a.7z", "format": "seven_z", "level": "normal", "password": "secret", "threads": 0, "volumeSize": null, "advanced": {"dictionarySize": 16777216, "wordSize": 32, "solidBlockSize": 268435456, "encryptNames": true}}
+ *   create reply: {"ok": {"outputPath": "/tmp/a.7z", "format": "seven_z", "filesProcessed": 1, "bytesProcessed": 5, "elapsedMs": 12, "averageSpeedMbS": 0.4, "volumeCount": 1, "skipped": []}}
+ *
+ * test: read everything in an archive and compare the checksums, without writing anything.
+ *   {path, password?}
+ *
+ *   test request: {"path": "/tmp/a.zip"}
+ *   test reply: {"ok": {"archivePath": "/tmp/a.zip", "format": "zip", "filesTested": 1, "bytesVerified": 5, "elapsedMs": 12, "ok": true}}
+ *
+ * extract_entry: one entry into the folder `dir`, for a preview or for dragging it out.
+ *   {path, entry, password?, dir}
+ *   `entry` is a path as `list` gives it, and it keeps this path below `dir`. Nothing is overwritten
+ *   and nobody is asked: a file whose name is taken gets a number. In the reply, `path` is where it
+ *   is, and `skipped` is as for `extract`.
+ *
+ *   extract_entry request: {"path": "/tmp/a.zip", "entry": "d/a.txt", "password": null, "dir": "/tmp/preview"}
+ *   extract_entry reply: {"ok": {"path": "/tmp/preview/d/a.txt", "skipped": []}}
+ *
+ * checksum: of files, and of all files in folders.
+ *   {paths, kinds}
+ *   The kinds are "crc32", "md5", "sha1", "sha256" and "sha512". The values of a file are in the
+ *   order of `kinds`, each as a pair of kind and value.
+ *
+ *   checksum request: {"paths": ["/tmp/a.txt"], "kinds": ["crc32", "md5"]}
+ *   checksum reply: {"ok": [{"path": "/tmp/a.txt", "size": 3, "values": [["crc32", "352441C2"], ["md5", "900150983cd24fb0d6963f7d28e17f72"]]}]}
+ *
+ * sevenz_defaults: the settings of a level, for files of `totalBytes` together on this computer.
+ *   {level, totalBytes}
+ *
+ *   sevenz_defaults request: {"level": "normal", "totalBytes": 1000000000}
+ *   sevenz_defaults reply: {"ok": {"dictionarySize": 16777216, "wordSize": 32, "solidBlockSize": 268435456, "encryptNames": true}}
+ *
+ * destination: the folder that `extract` would use. Nothing is read or made.
+ *   {path, target}
+ *
+ *   destination request: {"path": "/tmp/a.zip", "target": {"mode": "to_folder"}}
+ *   destination reply: {"ok": {"path": "/tmp/a"}}
+ */
+
+#ifndef RUSTYRAR_H
+#define RUSTYRAR_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+/* Swift reads these to know which pointers are optional. */
+#ifdef __clang__
+#define RR_NULLABLE _Nullable
+#define RR_NONNULL _Nonnull
+#else
+#define RR_NULLABLE
+#define RR_NONNULL
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct rr_job rr_job;
+
+/*
+ * Told how far `extract`, `create`, `test`, `extract_entry` and `checksum` are, about 13 times a
+ * second, also while the job is paused or a question is open. Once the work has started, there is
+ * always a last event when it has ended, whether it succeeded or not.
+ *
+ * `phase` is there only while something other than the main work is done. The only one so far is
+ * "checking_password": before an extraction, encrypted content is read to be sure of the password,
+ * and the numbers stand still. `currentFile` can be empty, `etaMs` can be null, and totals are 0
+ * while they are not known. Use `percent` for a progress bar: for some archives it also moves when
+ * the bytes do not.
+ *
+ *   event: {"operation": "extract", "currentFile": "d/a.txt", "filesDone": 0, "filesTotal": 1, "bytesDone": 0, "bytesTotal": 5, "elapsedMs": 80, "etaMs": null, "speedMbS": 0.0, "percent": 0.0, "paused": false, "phase": "checking_password"}
+ */
+typedef void (*rr_progress_cb)(void *RR_NULLABLE ctx, const char *RR_NONNULL event_json);
+
+/*
+ * Asked by `extract` what to do when `path` exists already. The answers are 0 to replace it, 1 to
+ * keep both (the new file gets a number) and 2 to skip the entry. Everything else skips too.
+ *
+ * The extraction waits for the answer. Cancelling does not interrupt the callback, but takes effect
+ * as soon as it returns, whatever the answer is.
+ */
+typedef int32_t (*rr_conflict_cb)(void *RR_NULLABLE ctx, const char *RR_NONNULL path);
+
+/* A new job. Free it with rr_job_free(). NULL only if something is badly wrong. */
+rr_job *RR_NULLABLE rr_job_new(void);
+
+/* Cancel the call that uses the job, and all later ones. Does not wait until it has ended. */
+void rr_job_cancel(rr_job *RR_NULLABLE job);
+
+/* Pause the call that uses the job, or let it go on. */
+void rr_job_set_paused(rr_job *RR_NULLABLE job, bool paused);
+
+/* Free a job that no call uses. */
+void rr_job_free(rr_job *RR_NULLABLE job);
+
+/*
+ * Do the operation `op` and return the reply, to be freed with rr_string_free(). See above.
+ *
+ * `job` and the callbacks can be NULL. `ctx` is passed on to the callbacks as it is. If `op` or
+ * `request_json` is NULL, the reply is an error.
+ */
+char *RR_NONNULL rr_call(const char *RR_NULLABLE op, const char *RR_NULLABLE request_json,
+                         rr_job *RR_NULLABLE job, rr_progress_cb RR_NULLABLE on_progress,
+                         rr_conflict_cb RR_NULLABLE on_conflict, void *RR_NULLABLE ctx);
+
+/* Free a reply of rr_call(). */
+void rr_string_free(char *RR_NULLABLE string);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

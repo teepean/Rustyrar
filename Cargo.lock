@@ -2882,6 +2882,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustyrar-ffi"
+version = "0.3.1"
+dependencies = [
+ "rustyrar-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "zip",
+]
+
+[[package]]
 name = "rustyrar-shell"
 version = "0.3.1"
 dependencies = [
