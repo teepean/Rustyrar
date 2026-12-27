@@ -40,35 +40,12 @@ import XCTest
         try await Task.sleep(for: .milliseconds(5))
     }
 
-    /// The files in this order, also with the same name.
-    private func tar(_ files: [(String, String)]) throws -> URL {
-        var data = Data()
-        for (name, text) in files {
-            var header = [UInt8](repeating: 0, count: 512)
-            func put(_ text: String, at place: Int) { header.replaceSubrange(place..<place + text.utf8.count, with: text.utf8) }
-            put(name, at: 0)
-            put("0000644\0", at: 100)
-            put("0000765\0", at: 108)
-            put("0000024\0", at: 116)
-            put(String(format: "%011o", text.utf8.count) + "\0", at: 124)
-            put("14000000000\0", at: 136)
-            put("        ", at: 148)
-            put("0", at: 156)
-            put("ustar\u{0}00", at: 257)
-            put(String(format: "%06o", header.reduce(0) { $0 + Int($1) }) + "\0 ", at: 148)
-            data += header + text.utf8 + [UInt8](repeating: 0, count: (512 - text.utf8.count % 512) % 512)
-        }
-        let archive = folder.url.appending(exactName: "d.tar")
-        try (data + Data(count: 1024)).write(to: archive)
-        return archive
-    }
-
     private func row(_ name: String, folder: Bool = false, size: UInt64? = nil) throws -> EntryNode {
         try XCTUnwrap(browser.visible.first { $0.name == name && $0.isFolder == folder && (size == nil || $0.size == size) })
     }
 
     func testAnEarlierEntryWithTheSameNameIsRefused() async throws {
-        try await open(tar([("doc.txt", "one"), ("doc.txt", "second!"), ("other", "x")]))
+        try await open(folder.tar([("doc.txt", "one"), ("doc.txt", "second!"), ("other", "x")]))
         let (old, new) = (try row("doc.txt", size: 3), try row("doc.txt", size: 7))
         browser.open(old)
         try await settle()
@@ -92,7 +69,7 @@ import XCTest
 
     func testAFileAndAFolderWithTheSameNameAreRefused() async throws {
         for files in [[("x.app", "plain"), ("x.app/in", "bundle")], [("x.app/in", "bundle"), ("x.app", "plain")]] {
-            try await open(tar(files))
+            try await open(folder.tar(files))
             for node in [try row("x.app"), try row("x.app", folder: true)] {
                 browser.message = nil
                 browser.open(node)
@@ -177,7 +154,7 @@ import XCTest
 
     /// Selected on its own it would give the later one, but all together is the same as everything.
     func testSelectionsWithTheSameName() async throws {
-        try await open(tar([("doc.txt", "one"), ("doc.txt", "second!"), ("x.app", "plain"), ("x.app/in", "bundle"), ("other", "x")]))
+        try await open(folder.tar([("doc.txt", "one"), ("doc.txt", "second!"), ("x.app", "plain"), ("x.app/in", "bundle"), ("other", "x")]))
         let old = try row("doc.txt", size: 3), other = try row("other")
         for nodes in [[old, other], [try row("x.app"), other], [try row("x.app", folder: true)]] {
             browser.message = nil
@@ -243,7 +220,7 @@ import XCTest
 
     /// The other app may use the older file otherwise.
     func testKeepBothTellsWhereTheItemIs() async throws {
-        try await open(tar([("a.txt", "theirs")]))
+        try await open(folder.tar([("a.txt", "theirs")]))
         XCTAssertTrue(FileManager.default.createFile(atPath: target.exactPath + "/a.txt", contents: Data("mine".utf8)))
         prompter.onConflict = { _ in (.keepBoth, false) }
         let error = await browser.promise(of: try row("a.txt")).keep(at: target.appending(exactName: "a.txt"), in: queue)

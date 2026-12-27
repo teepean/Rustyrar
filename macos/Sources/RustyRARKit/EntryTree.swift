@@ -51,6 +51,11 @@ public struct TotalSize: Equatable, Sendable {
     public var known: UInt64 = 0
     public var isComplete = true
 
+    public init(known: UInt64 = 0, isComplete: Bool = true) {
+        self.known = known
+        self.isComplete = isComplete
+    }
+
     mutating func add(_ other: TotalSize) {
         let (sum, overflow) = known.addingReportingOverflow(other.known)
         known = overflow ? .max : sum

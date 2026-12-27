@@ -34,16 +34,16 @@ public struct DeliverRequest: Equatable, Sendable {
     /// Anything else is not moved there.
     public var kind: EntryKind
     /// The known sizes, for the warnings.
-    public var neededBytes: UInt64
+    public var size: TotalSize
     public var zipBombRatio: UInt64?
 
-    public init(archivePath: URL, entry: String, destination: URL, kind: EntryKind, neededBytes: UInt64 = 0,
+    public init(archivePath: URL, entry: String, destination: URL, kind: EntryKind, size: TotalSize = TotalSize(),
                 zipBombRatio: UInt64? = nil) {
         self.archivePath = archivePath
         self.entry = entry
         self.destination = destination
         self.kind = kind
-        self.neededBytes = neededBytes
+        self.size = size
         self.zipBombRatio = zipBombRatio
     }
 }

@@ -55,9 +55,11 @@ final class ModelsTests: XCTestCase {
 
     func testHugeNumbers() throws {
         var text = String(decoding: try example("list reply"), as: UTF8.self)
-        text = text.replacingOccurrences(of: "\"totalUncompressed\": 5", with: "\"totalUncompressed\": 18446744073709551615")
+        text = text.replacingOccurrences(of: "\"totalUncompressed\": 10", with: "\"totalUncompressed\": 18446744073709551615")
         let reply = try JSONDecoder().decode(Reply<ArchiveListing>.self, from: Data(text.utf8))
         XCTAssertEqual(reply.ok.totalUncompressed, .max)
+        XCTAssertEqual(reply.ok.entries.map(\.linkKind), [nil, .symbolic])
+        XCTAssertEqual(reply.ok.unsafeCount, 1)
     }
 
     func testPathsKeepTheirBytes() throws {
@@ -131,16 +133,6 @@ final class ListingFieldsTests: XCTestCase {
         XCTAssertEqual(listing.unsafeCount, 1234)
     }
 
-    /// The example of the engine that has the new fields. Nothing of it may be lost.
-    func testTheNewExample() throws {
-        let data = Data(#"""
-            {"ok": {"archivePath": "/tmp/a.zip", "format": "zip", "formatLabel": "ZIP", "archiveSize": 450, "volumeCount": 1, "totalUncompressed": 10, "sizesIncomplete": false, "totalCompressed": 12, "entryCount": 2, "folderCount": 0, "hasEncryptedEntries": false, "entries": [{"path": "d/a.txt", "name": "a.txt", "parent": "d", "isDir": false, "size": 5, "sizeUnknown": false, "compressedSize": 7, "ratio": -40.0, "modified": "2026-12-27 10:00:00", "encrypted": false, "method": "Deflated", "crc32": 907060870}, {"path": "d/link", "name": "link", "parent": "d", "isDir": false, "size": 5, "sizeUnknown": false, "compressedSize": 5, "ratio": 0.0, "modified": "2026-12-27 10:00:00", "encrypted": false, "method": "Stored", "crc32": 3253467066, "linkKind": "symbolic", "linkTarget": "a.txt"}], "unsafeEntries": ["../b.txt"], "unsafeEntryCount": 1, "zipBombRatio": 1000}}
-            """#.utf8)
-        func plain(_ data: Data) throws -> NSObject { try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? NSObject) }
-        let reply = try JSONDecoder().decode([String: ArchiveListing].self, from: data)
-        XCTAssertEqual(try plain(JSONEncoder().encode(reply)), try plain(data))
-    }
-
     /// RAR has 2^63 - 1 for a size that it does not know, and the sum has all of them in it.
     func testPlaceholdersAreNeverUsed() throws {
         let open = UInt64(Int64.max)
@@ -150,7 +142,7 @@ final class ListingFieldsTests: XCTestCase {
             let json = """
                 {"archivePath": "/tmp/a.rar", "format": "rar", "formatLabel": "RAR", "archiveSize": 1, "volumeCount": 1,
                  "totalUncompressed": \(sum), "totalCompressed": 7, "entryCount": 4, "folderCount": 0, "hasEncryptedEntries": false,
-                 "sizesIncomplete": true, "zipBombRatio": \(sum), "entries": [\(entries.joined(separator: ", "))]}
+                 "sizesIncomplete": true, "entries": [\(entries.joined(separator: ", "))]}
                 """
             let listing = try JSONDecoder().decode(ArchiveListing.self, from: Data(json.utf8))
             let tree = EntryTree(entries: listing.entries)

@@ -282,7 +282,7 @@ import Foundation
                          _ progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> OperationSummary {
         var password: String?
         let folder = request.destination.deletingLastPathComponent()
-        try await confirm(SpaceNeed(bytes: request.neededBytes, zipBombRatio: request.zipBombRatio), in: folder, running)
+        try await confirm(SpaceNeed(request.size, zipBombRatio: request.zipBombRatio), in: folder, running)
         let staging = try await onDisk { try Staging(in: folder) }
         do {
             try stopIfCancelled(running)
@@ -459,26 +459,25 @@ struct SpaceNeed: Sendable {
     var bytes: UInt64
     var zipBombRatio: UInt64?
 
-    init(bytes: UInt64, zipBombRatio: UInt64?) {
-        self.bytes = bytes
-        // The engine warns from this size.
-        self.zipBombRatio = bytes < 100 << 20 ? nil : zipBombRatio
+    /// For a part of an archive. The ratio is about all of it, and counts only for as much as the engine warns
+    /// from, or if a size is not known.
+    init(_ size: TotalSize, zipBombRatio: UInt64?) {
+        bytes = size.known
+        self.zipBombRatio = size.isComplete && size.known < 100 << 20 ? nil : zipBombRatio
     }
 
     init(_ listing: ArchiveListing, selected: [String]) {
         let chosen = Set(selected)
-        guard !chosen.isEmpty || listing.hasUnknownSizes else {
-            bytes = listing.totalUncompressed
-            zipBombRatio = listing.zipBombRatio
-            return
-        }
         var total = TotalSize()
-        for entry in listing.entries where !entry.isDir && (chosen.isEmpty || Self.isSelected(entry.path, chosen)) {
-            total.add(TotalSize(known: entry.knownSize ?? 0))
+        if chosen.isEmpty, !listing.hasUnknownSizes {
+            total.known = listing.totalUncompressed
+        } else {
+            for entry in listing.entries where !entry.isDir && (chosen.isEmpty || Self.isSelected(entry.path, chosen)) {
+                total.add(TotalSize(known: entry.knownSize ?? 0, isComplete: entry.knownSize != nil))
+            }
         }
-        bytes = total.known
-        // The ratio is about the whole archive. The engine warns from this size.
-        zipBombRatio = !chosen.isEmpty && bytes < 100 << 20 ? nil : listing.knownZipBombRatio
+        self.init(total, zipBombRatio: listing.zipBombRatio)
+        if chosen.isEmpty { zipBombRatio = listing.zipBombRatio }
     }
 
     /// Whether the entry or a folder that it is in was selected.

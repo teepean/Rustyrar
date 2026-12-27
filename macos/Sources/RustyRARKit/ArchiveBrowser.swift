@@ -177,7 +177,7 @@ import Foundation
         stamp = content.stamp
         unsafePaths = content.listing.unsafePaths
         unsafeCount = content.listing.unsafeCount
-        zipBombRatio = content.zipBombRatio
+        zipBombRatio = content.listing.zipBombRatio
         dragLimit = Self.dragLimit(content.listing.format, max(content.tree.size.known, content.listing.archiveSize))
         rows = Rows(tree: content.tree, found: nil)
         folder = place.flatMap(content.tree.folder)
@@ -361,7 +361,7 @@ import Foundation
     public func promise(of node: EntryNode) -> EntryPromise {
         EntryPromise(self, refusal(of: node),
                      DeliverRequest(archivePath: archive, entry: rows.tree.path(of: node), destination: archive, kind: node.kind,
-                                    neededBytes: rows.tree.size(of: node).known, zipBombRatio: zipBombRatio))
+                                    size: rows.tree.size(of: node), zipBombRatio: zipBombRatio))
     }
 
     fileprivate var canDeliver: Bool { trouble == nil && !isRefused }
@@ -599,7 +599,6 @@ func isAboutPassword(_ error: EngineError) -> Bool { ["password_required", "inva
 private struct Content: Sendable {
     let listing: ArchiveListing
     let tree: EntryTree
-    let zipBombRatio: UInt64?
     let stamp: FileStamp?
     /// While it was read.
     let hasChanged: Bool
@@ -610,10 +609,10 @@ private func read(_ archive: URL, _ engine: ArchiveEngine, _ password: String?,
     let before = try await onDisk { try FileStamp(archive) }
     let listing = try await engine.list(archive, password: password)
     let after = try await onDisk { try FileStamp(archive) }
-    let (tree, ratio) = try await inBackground {
-        (try EntryTree(checking: listing.entries).sorted(checkingBy: order.key, ascending: order.ascending), listing.knownZipBombRatio)
+    let tree = try await inBackground {
+        try EntryTree(checking: listing.entries).sorted(checkingBy: order.key, ascending: order.ascending)
     }
-    return Content(listing: listing, tree: tree, zipBombRatio: ratio, stamp: before, hasChanged: before != after)
+    return Content(listing: listing, tree: tree, stamp: before, hasChanged: before != after)
 }
 
 /// Computes on another thread, and is cancelled with the task that waits for it.
