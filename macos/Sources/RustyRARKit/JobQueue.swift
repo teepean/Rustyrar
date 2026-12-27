@@ -92,11 +92,24 @@ import Foundation
     public func cancelAll() async {
         // Again if a job was added in the meantime.
         while true {
-            for job in jobs where job.state == .waiting { finish(job.id, .cancelled) }
+            cancelWaiting()
             guard let running else { return }
             cancel(running)
             await running.task?.value
         }
+    }
+
+    /// All in one change, as there can be thousands.
+    private func cancelWaiting() {
+        guard jobs.contains(where: { $0.state == .waiting }) else { return }
+        jobs = jobs.map { job in
+            guard job.state == .waiting else { return job }
+            var job = job
+            job.work.forgetPassword()
+            job.state = .cancelled
+            return job
+        }
+        forgetOld()
     }
 
     private func cancel(_ running: Running) {

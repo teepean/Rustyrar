@@ -87,6 +87,22 @@ final class JobQueueTests: XCTestCase {
         XCTAssertEqual(queue.jobs.map(\.state), [.cancelled, .cancelled, .cancelled])
     }
 
+    /// One change for all that wait. One for each took seconds with thousands of jobs.
+    func testCancelAllOfManyIsOneChange() async throws {
+        let archive = try folder.file("a")
+        let started = Signal()
+        engine.onTest = { _, _, call in started.set(); call.cancelled.wait(); throw cancelled }
+        (1...500).forEach { _ in queue.add(.test(archive)) }
+        await started.wait()
+        var changes = 0
+        let watching = queue.$jobs.dropFirst().sink { _ in changes += 1 }
+        await queue.cancelAll()
+        watching.cancel()
+        XCTAssertLessThan(changes, 10)
+        XCTAssertEqual(queue.jobs.count, 100)
+        XCTAssertTrue(queue.jobs.allSatisfy { $0.state == .cancelled })
+    }
+
     func testCancelOneWaitingJob() async throws {
         let archive = try folder.file("a")
         let calls = Shared(0)
