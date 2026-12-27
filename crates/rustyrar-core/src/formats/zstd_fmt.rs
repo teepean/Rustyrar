@@ -176,7 +176,7 @@ pub fn create_zst(
         input.report_changes(&name, &mut skipped)?;
         tracker.inc_files(1);
         let sink = encoder.finish()?;
-        let (final_path, volume_count) = sink.commit(cancel)?;
+        let (final_path, volume_count) = sink.commit(cancel, &mut skipped)?;
         tracker.finish();
 
         let snap = tracker.snapshot();
@@ -203,7 +203,7 @@ pub fn create_zst(
     write_tar_items(&mut builder, &items, &mut skipped, tracker, cancel)?;
     let encoder = builder.into_inner()?;
     let sink = encoder.finish()?;
-    let (final_path, volume_count) = sink.commit(cancel)?;
+    let (final_path, volume_count) = sink.commit(cancel, &mut skipped)?;
 
     tracker.finish();
     let snap = tracker.snapshot();

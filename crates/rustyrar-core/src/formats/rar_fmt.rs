@@ -722,12 +722,13 @@ pub fn extract_rar(
 
     // Header-only pass for the totals. It reads no file data, so it is cheap.
     let (mut files, mut bytes, mut all_bytes) = (0, 0u64, 0u64);
-    let (mut solid, mut encrypted) = (false, false);
+    let (mut solid, mut encrypted, mut old_locked) = (false, false, false);
     let mut not_found: Vec<&String> = selected.iter().collect();
     let counted = walk_rar_archive(&source, password, sys::RAR_OM_LIST, ex.cancel, |handle, meta| {
         ex.cancel.check()?;
         solid = meta.archive_flags & sys::ROADF_SOLID != 0;
         encrypted |= meta.encrypted;
+        old_locked |= is_old_locked(meta);
         // The size of a link is not that of data in the archive.
         let size = if meta.is_dir || meta.redirect.is_some() { 0 } else { meta.size };
         all_bytes = all_bytes.saturating_add(size);
@@ -746,7 +747,17 @@ pub fn extract_rar(
         ex.tracker.set_totals(files, bytes);
     }
     if counted.is_err() || encrypted {
-        check_password(&source, password, selected, ex.tracker, ex.cancel)?;
+        match check_password(&source, password, selected, ex.tracker, ex.cancel) {
+            // The selected entries can be damaged, and others show that the password is right.
+            Err(RustyRarError::InvalidPassword) if old_locked && !selected.is_empty() => {
+                let damage = RustyRarError::Damaged(
+                    "RAR archive error: an encrypted entry is damaged, or has another password"
+                        .to_owned(),
+                );
+                return Err(password_or(damage, &source, password, ex.tracker, ex.cancel));
+            }
+            result => result?,
+        }
     }
     // If the headers cannot be read to the end, the extraction fails too.
     let is_cut = match &counted {

@@ -1,10 +1,20 @@
 use base64::Engine;
 use std::path::Path;
 
+use crate::RustyRarError;
 use crate::model::PreviewContent;
 
 pub const MAX_TEXT_PREVIEW_BYTES: usize = 512 * 1024;
 pub const MAX_IMAGE_PREVIEW_BYTES: usize = 10 * 1024 * 1024;
+
+/// How much a preview reads, beyond its own content, to find out whether the password is right.
+pub const MAX_PASSWORD_CHECK_BYTES: u64 = 32 * 1024 * 1024;
+
+pub(crate) fn password_unchecked(entry_path: &str) -> RustyRarError {
+    RustyRarError::InvalidInput(format!(
+        "'{entry_path}' is too large to check the password for a preview; extract it instead"
+    ))
+}
 
 /// Build a bounded, safe preview payload from raw extracted entry bytes.
 pub fn build_preview(entry_path: &str, bytes: &[u8], total_size: u64) -> PreviewContent {

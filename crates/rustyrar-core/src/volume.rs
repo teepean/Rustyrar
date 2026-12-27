@@ -6,6 +6,7 @@ use std::time::SystemTime;
 use tempfile::{NamedTempFile, TempPath};
 
 use crate::RustyRarError;
+use crate::model::SkippedEntry;
 use crate::progress::CancelToken;
 
 /// Minimum allowed split volume size (4 KB) to prevent accidental millions of tiny part files.
@@ -628,11 +629,6 @@ impl MultiVolumeWriter {
             fs::create_dir_all(parent)?;
         }
 
-        if overwrite {
-            // A folder in the way is found now, not after all the work.
-            old_volumes(&base_path, 0)?;
-        }
-
         let mut writer = Self {
             base_path,
             volume_size,
@@ -705,10 +701,14 @@ impl MultiVolumeWriter {
 
     /// Give the volumes their names, and return these.
     pub fn commit(self) -> Result<Vec<PathBuf>, RustyRarError> {
-        self.commit_unless(&CancelToken::new())
+        self.commit_unless(&CancelToken::new(), &mut Vec::new())
     }
 
-    fn commit_unless(mut self, cancel: &CancelToken) -> Result<Vec<PathBuf>, RustyRarError> {
+    fn commit_unless(
+        mut self,
+        cancel: &CancelToken,
+        skipped: &mut Vec<SkippedEntry>,
+    ) -> Result<Vec<PathBuf>, RustyRarError> {
         if let Some(mut f) = self.open_file.take() {
             f.flush()?;
         }
@@ -718,7 +718,7 @@ impl MultiVolumeWriter {
             OpenOptions::new().write(true).open(temp)?.sync_all()?;
         }
         cancel.check()?;
-        self.put_in_place()?;
+        skipped.extend(self.put_in_place()?);
         Ok(std::mem::take(&mut self.parts))
     }
 
@@ -727,9 +727,11 @@ impl MultiVolumeWriter {
     /// The old volumes are first moved aside, beginning with the first, and the first of the new
     /// ones comes last. So at every moment there is one of the sets, or one that has no first
     /// volume and cannot be opened, but no mix of both.
-    fn put_in_place(&mut self) -> Result<(), RustyRarError> {
+    ///
+    /// Returns a note if old volumes could not be removed.
+    fn put_in_place(&mut self) -> Result<Option<SkippedEntry>, RustyRarError> {
         let aside = if self.overwrite {
-            move_aside(old_volumes(&self.base_path, self.parts.len())?)?
+            move_aside(replaceable_volumes(&self.base_path)?)?
         } else {
             check_free(&self.base_path, true)?;
             Vec::new()
@@ -746,21 +748,39 @@ impl MultiVolumeWriter {
                 }
             }
         }
-        for (_, hidden) in aside {
-            // The new archive is complete, and a file that could be renamed can be removed.
-            let _ = fs::remove_file(hidden);
-        }
-        Ok(())
+        Ok(remove_old(aside, &self.parts[0]))
     }
 }
+
+/// Remove old volumes that were moved aside. The new archive is complete, so a failure is only a
+/// note about `archive`.
+fn remove_old(aside: Vec<(PathBuf, PathBuf)>, archive: &Path) -> Option<SkippedEntry> {
+    let mut left = Vec::new();
+    for (_, hidden) in aside {
+        match fs::remove_file(&hidden) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                left.push(format!("'{}' ({e})", hidden.display()));
+            }
+            _ => {}
+        }
+    }
+    (!left.is_empty()).then(|| SkippedEntry {
+        path: archive.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        reason: format!("volumes of the old archive could not be removed: {}", left.join(", ")),
+    })
+}
+
+/// The device and the number on it.
+#[cfg(unix)]
+type FileId = (u64, u64);
+/// The date when it was made.
+#[cfg(not(unix))]
+type FileId = Option<SystemTime>;
 
 /// Tells whether a file is still the same one, and was not written to.
 #[derive(Debug, PartialEq, Eq)]
 struct Identity {
-    #[cfg(unix)]
-    file: (u64, u64),
-    #[cfg(not(unix))]
-    file: Option<SystemTime>,
+    file: FileId,
     len: u64,
     modified: Option<SystemTime>,
 }
@@ -814,8 +834,8 @@ fn take_back(placed: Vec<(&Path, Identity)>) -> Vec<String> {
     problems
 }
 
-/// The volumes that a new set replaces: up to the number `count`, and all that follow without a gap.
-fn old_volumes(base_path: &Path, count: usize) -> Result<Vec<PathBuf>, RustyRarError> {
+/// The volumes of an older set, up to the first number that is missing.
+fn old_volumes(base_path: &Path) -> Result<Vec<PathBuf>, RustyRarError> {
     let mut found = Vec::new();
     for number in 1.. {
         let path = MultiVolumeWriter::format_part_path(base_path, number);
@@ -827,12 +847,80 @@ fn old_volumes(base_path: &Path, count: usize) -> Result<Vec<PathBuf>, RustyRarE
                 )));
             }
             Ok(_) => found.push(path),
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-            Err(_) if number as usize > count => break,
-            Err(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(found)
+}
+
+/// The volumes that a new set replaces. An error if there is another one, such as after a gap. It
+/// can be anything, so it is not replaced, but it would look like a part of the new archive.
+fn replaceable_volumes(base_path: &Path) -> Result<Vec<PathBuf>, RustyRarError> {
+    let old = old_volumes(base_path)?;
+    let file = |path: &Path| fs::symlink_metadata(path).ok().map(|meta| Identity::of(&meta).file);
+    for (path, number) in volumes_named_like(base_path)? {
+        // The case of the name can differ, and then the disk decides whether it is the same file.
+        let is_old = old.get(number as usize - 1).is_some_and(|old| {
+            old.extension() == path.extension() && (*old == path || file(old) == file(&path))
+        });
+        // Reading an archive ignores folders, and a first volume that is named in another way.
+        if !is_old && number > 1 && path.is_file() {
+            return Err(RustyRarError::InvalidInput(format!(
+                "'{}' would look like a part of the new archive, but does not belong to the old \
+                 one that it replaces. Move it to another folder first",
+                path.display()
+            )));
+        }
+    }
+    Ok(old)
+}
+
+/// Fail before the work if a new split archive cannot replace what is there.
+pub(crate) fn check_replaceable(output_path: &Path) -> Result<(), RustyRarError> {
+    replaceable_volumes(&strip_split_output_suffix(output_path)).map(drop)
+}
+
+/// Everything in the folder that has the name of a volume of `base_path`, with its number.
+fn volumes_named_like(base_path: &Path) -> Result<Vec<(PathBuf, u32)>, RustyRarError> {
+    let name = base_path.file_name().unwrap_or_default().to_string_lossy();
+    let entries = match fs::read_dir(folder_of(base_path)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in entries {
+        let other = entry?.file_name();
+        let other = other.to_string_lossy();
+        let Some((stem, _, number)) = split_numbered_suffix(&other) else {
+            continue;
+        };
+        // Reading an archive ignores the case, also where the disk does not.
+        if stem.eq_ignore_ascii_case(&name) {
+            found.push((base_path.with_file_name(&*other), number));
+            continue;
+        }
+        // The disk knows best which names are the same, such as with `Ä` and `ä`.
+        let suffix = &other[stem.len()..];
+        if seen.insert(suffix.to_owned()) {
+            let mut path = base_path.as_os_str().to_owned();
+            path.push(suffix);
+            if is_there(path.as_ref())? {
+                found.push((path.into(), number));
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn is_there(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// The older archive that a new one at `output_path` replaces: one file, or its volumes.
@@ -841,7 +929,7 @@ pub(crate) fn old_archive(
     split: bool,
 ) -> Result<Vec<PathBuf>, RustyRarError> {
     if split {
-        return old_volumes(&strip_split_output_suffix(output_path), 0);
+        return old_volumes(&strip_split_output_suffix(output_path));
     }
     Ok(vec![output_path.to_owned()])
 }
@@ -1009,8 +1097,13 @@ impl ArchiveSink {
 
     /// Flush buffers, commit volume files, and return `(primary_output_path, volume_count)`.
     ///
-    /// This replaces an older archive, so it is the last chance to pause or cancel.
-    pub fn commit(self, cancel: &CancelToken) -> Result<(PathBuf, usize), RustyRarError> {
+    /// This replaces an older archive, so it is the last chance to pause or cancel. What is left of
+    /// that archive is added to `skipped`.
+    pub fn commit(
+        self,
+        cancel: &CancelToken,
+        skipped: &mut Vec<SkippedEntry>,
+    ) -> Result<(PathBuf, usize), RustyRarError> {
         match self {
             Self::Single {
                 path,
@@ -1034,7 +1127,7 @@ impl ArchiveSink {
                 let mv = writer
                     .into_inner()
                     .map_err(|e| RustyRarError::Io(e.into_error()))?;
-                let parts = mv.commit_unless(cancel)?;
+                let parts = mv.commit_unless(cancel, skipped)?;
                 let first = parts
                     .first()
                     .cloned()
@@ -1057,39 +1150,8 @@ fn already_exists(path: &Path) -> RustyRarError {
 /// is any volume of an older one: a later volume would look like a part of the new archive.
 pub(crate) fn check_free(output_path: &Path, split: bool) -> Result<(), RustyRarError> {
     let base = if split { strip_split_output_suffix(output_path) } else { output_path.to_owned() };
-    let is_there = |path: &Path| match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
-    };
-    if split {
-        let name = base.file_name().unwrap_or_default().to_string_lossy();
-        let entries = match fs::read_dir(folder_of(&base)) {
-            Ok(entries) => Some(entries),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
-        let mut seen = HashSet::new();
-        for entry in entries.into_iter().flatten() {
-            let other = entry?.file_name();
-            let other = other.to_string_lossy();
-            let Some((stem, _, _)) = split_numbered_suffix(&other) else {
-                continue;
-            };
-            // Reading an archive ignores the case, also where the disk does not.
-            if stem.eq_ignore_ascii_case(&name) {
-                return Err(already_exists(&base.with_file_name(&*other)));
-            }
-            // The disk knows best which names are the same, such as with `Ä` and `ä`.
-            let number = &other[stem.len()..];
-            if seen.insert(number.to_owned()) {
-                let mut path = base.clone().into_os_string();
-                path.push(number);
-                if is_there(path.as_ref())? {
-                    return Err(already_exists(path.as_ref()));
-                }
-            }
-        }
+    if split && let Some((path, _)) = volumes_named_like(&base)?.first() {
+        return Err(already_exists(path));
     }
     let first = if split { MultiVolumeWriter::format_part_path(&base, 1) } else { base };
     if is_there(&first)? { Err(already_exists(&first)) } else { Ok(()) }
@@ -1118,22 +1180,34 @@ fn reserve_and_persist(temp: TempPath, path: &Path) -> Result<(), RustyRarError>
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(already_exists(path)),
         Err(e) => return Err(e.into()),
     };
-    let ours = Identity::of(&reserved.metadata()?).file;
-    let is_ours = || {
-        fs::symlink_metadata(path)
-            .is_ok_and(|meta| meta.is_file() && meta.len() == 0 && Identity::of(&meta).file == ours)
-    };
-    if !is_ours() {
-        return Err(already_exists(path));
-    }
+    let ours = Identity::of(&reserved.metadata().map_err(|e| unsure(path, e))?).file;
+    check_placeholder(path, &ours)?;
     // Windows does not replace an open file.
     drop(reserved);
     temp.persist(path).map_err(|e| {
-        if is_ours() {
+        if check_placeholder(path, &ours).is_ok() {
             let _ = fs::remove_file(path);
         }
         e.error.into()
     })
+}
+
+/// Whether the empty file at `path` is still ours. The name only counts as taken if there is clearly
+/// something else, as the caller may then do all the work again for another name.
+fn check_placeholder(path: &Path, ours: &FileId) -> Result<(), RustyRarError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| unsure(path, e))?;
+    if !meta.is_file() || meta.len() > 0 {
+        return Err(already_exists(path));
+    }
+    if Identity::of(&meta).file != *ours {
+        return Err(unsure(path, io::Error::other("it may be a file of another program")));
+    }
+    Ok(())
+}
+
+fn unsure(path: &Path, e: io::Error) -> RustyRarError {
+    let text = format!("cannot replace the empty file '{}', which may be left: {e}", path.display());
+    io::Error::new(e.kind(), text).into()
 }
 
 /// A temporary file in `dir`, with the normal mode of a new file. They are private by default.
@@ -1307,6 +1381,53 @@ mod tests {
         let result = reserve_and_persist(lost, &target);
         assert!(matches!(result, Err(RustyRarError::Io(_))), "{result:?}");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// Whoever sees `AlreadyExists` may try again with another name.
+    #[test]
+    fn only_a_file_of_another_program_means_that_the_name_is_taken() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("a.zip");
+        fs::write(&path, "").unwrap();
+        let ours = Identity::of(&fs::symlink_metadata(&path).unwrap()).file;
+        check_placeholder(&path, &ours).unwrap();
+        // An empty file that is not known to be ours.
+        let other = Identity::of(&fs::symlink_metadata(dir.path()).unwrap()).file;
+        let unsure = check_placeholder(&path, &other);
+        fs::write(&path, "theirs").unwrap();
+        let taken = check_placeholder(&path, &ours);
+        fs::remove_file(&path).unwrap();
+        let gone = check_placeholder(&path, &ours);
+        fs::create_dir(&path).unwrap();
+        let folder = check_placeholder(&path, &ours);
+        for result in [taken, folder] {
+            assert!(matches!(result, Err(RustyRarError::AlreadyExists(_))), "{result:?}");
+        }
+        for result in [unsure, gone] {
+            assert!(
+                matches!(&result, Err(RustyRarError::Io(e)) if e.to_string().contains("a.zip")),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn old_volumes_that_cannot_be_removed_are_named() {
+        let dir = TempDir::new().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        for name in ["hidden 1", "hidden 3"] {
+            fs::write(path(name), "old").unwrap();
+        }
+        // Not a file, so it cannot be removed like one.
+        fs::create_dir(path("hidden 2")).unwrap();
+        let aside = [1, 2, 3, 4].map(|i| (path("a"), path(&format!("hidden {i}"))));
+        let note = remove_old(aside.to_vec(), &path("a.001")).unwrap();
+        assert_eq!(note.path, "a.001");
+        assert!(note.reason.contains("hidden 2'"), "{note:?}");
+        assert_eq!(note.reason.matches("hidden").count(), 1, "{note:?}");
+        assert_eq!(names_in(dir.path()), ["hidden 2"]);
+        fs::remove_dir(path("hidden 2")).unwrap();
+        assert!(remove_old(aside.to_vec(), &path("a.001")).is_none());
     }
 
     fn names_in(dir: &Path) -> Vec<String> {

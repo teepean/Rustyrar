@@ -60,8 +60,8 @@
  *                      password is right. In the first two, it is `damaged` if other content has shown
  *                      that the password is right. `extract` and `test` follow the same rule. Two
  *                      limits: if the small files used for this check are damaged themselves, the
- *                      password looks wrong, and an entry of a ZIP that has another password than
- *                      those before it looks damaged to `test`.
+ *                      password looks wrong, and an entry that has another password than the others
+ *                      can look damaged.
  *   cancelled          The job was cancelled.
  *   already_exists     A file is in the way, `overwrite` is false and nobody could be asked. For
  *                      `create` it can also be a volume of an older archive.
@@ -80,6 +80,7 @@
  *   invalid_request    The operation or the request is wrong, or it names something that does not
  *                      exist: an entry or an input. Also when the first volume of a split archive or
  *                      one between others is missing, or if the password for a RAR has a zero byte.
+ *                      For `create`, also when an old volume has to be moved first.
  *   internal           Anything else: an entry that cannot be extracted alone, or a bug. The message
  *                      tells which. After a bug, stderr has its place in the source, but no data.
  *
@@ -124,14 +125,20 @@
  *   `overwrite` is true if it is left out, and then an older archive is replaced. This happens only
  *   when the new one is complete, so there must be room for both. The volumes of an older archive
  *   get hidden names first (.rustyrar-old.001.XXXXXX and so on), and are removed at the end. If the
- *   program crashes in that moment, they are still there.
+ *   program crashes in that moment, they are still there. If some cannot be removed, `skipped` has
+ *   the name of the new archive, with a reason that names them.
+ *   A volume of the old archive that comes after a missing one, such as .005 without .004, is not
+ *   replaced, as it can be anything. But it would look like a part of the new archive, so this is an
+ *   `invalid_request` that names it, before the work or when the archive is put in place. It has to
+ *   be moved first.
  *   With false, a name that is taken gives `already_exists`, and what is there stays as it is. For an
  *   archive that is split, every .001, .002 and so on with this name counts, also those beyond the
  *   new archive, as they would look like a part of it. The names are looked at when the work starts,
  *   and again when the archive is put in place, so one that is taken meanwhile is safe too. Only on
  *   disks that cannot rename a file without replacing another (exFAT, FAT32, many on a network) a
  *   short gap is left: there an empty file takes the name first, and what another program writes to
- *   it just before it is replaced is lost.
+ *   it just before it is replaced is lost. If it is not clear whose empty file it is, the error is
+ *   `io`, and the file can be left there.
  *   If a split archive cannot be put in place, the message also names files that could not be
  *   removed or put back.
  *   With `volumeSize`, "a.7z" and "a.7z.001" as `outputPath` mean the same: a .001 at the end is taken

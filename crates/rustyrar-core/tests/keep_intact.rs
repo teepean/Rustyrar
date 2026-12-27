@@ -3,9 +3,8 @@
 
 use rustyrar_core::extract_out::ConflictHandler;
 use rustyrar_core::{
-    PreviewContent,
     ArchiveFormat, CancelToken, CompressionLevel, ConflictChoice, CreateOptions, ExtractOptions,
-    ExtractTarget, OperationSummary, ProgressEvent, ProgressPhase, ProgressTracker, RustyRarError,
+    ExtractTarget, OperationSummary, PreviewContent, ProgressEvent, ProgressPhase, ProgressTracker, RustyRarError,
     SevenZAdvanced, create_archive,
     extract_archive_with, list_archive, preview_entry, sevenz_defaults, test_archive,
 };
@@ -1056,6 +1055,16 @@ fn assert_error(archive: &Path, entry: &str, password: &str, expected: fn(&Rusty
     assert!(tested.as_ref().is_err_and(expected), "{password}: {tested:?}");
     let shown = preview_entry(archive, entry, Some(password));
     assert!(shown.as_ref().is_err_and(expected), "{password}: {shown:?}");
+    let out = TempDir::new().unwrap();
+    let opts = ExtractOptions {
+        archive_path: archive.to_owned(),
+        target: ExtractTarget::Custom(out.path().to_owned()),
+        password: Some(password.to_owned()),
+        selected_entries: vec![entry.to_owned()],
+        overwrite: false,
+    };
+    let extracted = extract_archive_with(&opts, 1, &tracker, &CancelToken::new(), None);
+    assert!(extracted.as_ref().is_err_and(expected), "{password}: {extracted:?}");
 }
 
 fn is_wrong_password(error: &RustyRarError) -> bool {
@@ -1122,12 +1131,64 @@ fn a_wrong_password_for_the_old_zip_encryption_is_no_damage() {
     content[descriptor - 1] ^= 1;
     let archive = fx.write("damaged.zip", &content);
     assert_error(&archive, "b", "right", is_damage);
-    // The byte that checks the password of `b`, just before the content. `a` has shown that the
-    // password is right.
-    bytes[descriptor - b"other data".len() - 1] ^= 1;
-    let archive = fx.write("check.zip", &bytes);
-    let res = test_archive(&archive, Some("right"), &ProgressTracker::noop("x"), &CancelToken::new());
-    assert!(res.as_ref().is_err_and(is_damage), "{res:?}");
+    // The byte that checks the password of an entry, just before its content. The other entry shows
+    // that the password is right.
+    let descriptor_a = bytes.windows(4).position(|w| w == b"PK\x07\x08").unwrap();
+    let checks = [("a", descriptor_a - b"some data".len()), ("b", descriptor - b"other data".len())];
+    for (name, content) in checks {
+        let mut bytes = bytes.clone();
+        bytes[content - 1] ^= 1;
+        let archive = fx.write("check.zip", &bytes);
+        assert_error(&archive, name, "right", is_damage);
+        for i in 0..300 {
+            assert_error(&archive, name, &format!("wrong {i}"), is_wrong_password);
+        }
+    }
+    // Nothing shows it if both are damaged.
+    for (_, content) in checks {
+        bytes[content - 1] ^= 1;
+    }
+    let archive = fx.write("both.zip", &bytes);
+    assert_error(&archive, "b", "right", is_wrong_password);
+}
+
+/// A preview cannot be cancelled, so it does not read a huge file to check the password.
+#[test]
+fn a_preview_reads_only_so_much_to_check_the_password() {
+    let fx = Fixture::new();
+    let large = fx.write("large.txt", b"text");
+    let file = fs::File::options().write(true).open(&large).unwrap();
+    file.set_len(33 << 20).unwrap();
+    let small = fx.write("small.txt", b"some data");
+    for with_small in [false, true] {
+        let inputs = if with_small { vec![large.clone(), small.clone()] } else { vec![large.clone()] };
+        let zip = fx.path(&format!("{with_small}.zip"));
+        let mut tool = Command::new("/usr/bin/zip");
+        tool.args(["-q", "-0", "-j", "-P", "right"]).arg(&zip).args(&inputs);
+        assert!(tool.status().unwrap().success());
+        let sevenz = fx.path(&format!("{with_small}.7z"));
+        let mut opts = create_opts(&sevenz, ArchiveFormat::SevenZ, &inputs, Some("right"));
+        opts.level = CompressionLevel::Store;
+        let mut advanced = rustyrar_core::sevenz_defaults(opts.level, u64::MAX);
+        advanced.encrypt_names = false;
+        opts.advanced = Some(advanced);
+        create_archive(&opts, &ProgressTracker::noop("x"), &CancelToken::new()).unwrap();
+        for (archive, passwords) in [(&zip, 300), (&sevenz, 3)] {
+            let shown = preview_entry(archive, "large.txt", Some("right"));
+            // A small file in a ZIP is enough. In a 7Z it comes after the large one.
+            if with_small && archive == &zip {
+                assert!(shown.is_ok(), "{shown:?}");
+            } else {
+                let refused = |e: &RustyRarError| e.to_string().contains("extract it");
+                assert!(shown.as_ref().is_err_and(refused), "{archive:?}: {shown:?}");
+            }
+            // No noise, whatever the error is.
+            for i in 0..passwords {
+                let shown = preview_entry(archive, "large.txt", Some(&format!("wrong {i}")));
+                assert!(shown.is_err(), "{i}: {archive:?}");
+            }
+        }
+    }
 }
 
 /// The preview ends before the checksum of such a file.

@@ -245,10 +245,6 @@ fn a_new_set_replaces_all_of_the_old_one() {
         for old in [0, 1, 2, 3, 6] {
             let fx = Fixture::new();
             write_old(&fx, old);
-            // Not a part of the old set, but the new one would reach up to it.
-            if old < 3 {
-                fs::write(fx.out.join("t.x.004"), "lost").unwrap();
-            }
             let opts = CreateOptions { overwrite: true, ..fx.options(format, SPLIT) };
             let made = create(&opts).unwrap();
             assert_eq!(made.volume_count, 3);
@@ -257,6 +253,92 @@ fn a_new_set_replaces_all_of_the_old_one() {
             test_archive(&made.output_path, None, &tracker, &CancelToken::new()).unwrap();
         }
     }
+}
+
+/// Such a volume would stay, and then the new archive could not be opened.
+#[test]
+fn an_old_volume_after_a_gap_is_refused() {
+    let cases: [(&[&str], &str); 8] = [
+        (&["t.x.001", "t.x.002", "t.x.003", "t.x.005"], "t.x.005"),
+        (&["t.x.001", "t.x.002", "t.x.003", "t.x.004", "t.x.005", "t.x.007"], "t.x.007"),
+        (&["t.x.005"], "t.x.005"),
+        (&["t.x.002"], "t.x.002"),
+        (&["t.x.001", "T.X.003"], "T.X.003"),
+        (&["t.x.001", "t.x.0002"], "t.x.0002"),
+        (&["t.x.001", "t.x.2024"], "t.x.2024"),
+        (&["t.x.001", "t.x.002", "Ö.x.004", "t.x.004"], "t.x.004"),
+    ];
+    for format in FORMATS {
+        for (old, named) in cases {
+            let fx = Fixture::new();
+            for name in old {
+                fs::write(fx.out.join(name), format!("old {name}")).unwrap();
+            }
+            let before = contents(&fx.out);
+            let mut opts = CreateOptions { overwrite: true, ..fx.options(format, SPLIT) };
+            // Again with an input that is missing: this comes before the work.
+            for _ in 0..2 {
+                let result = create(&opts);
+                assert!(
+                    matches!(&result, Err(RustyRarError::InvalidInput(text))
+                        if text.contains(&format!("{named}'")) && text.contains("Move")),
+                    "{format:?} {old:?}: {result:?}"
+                );
+                assert_eq!(contents(&fx.out), before);
+                opts.inputs = vec![fx.out.join("missing")];
+            }
+        }
+    }
+}
+
+/// It is the same archive for the disk, so it is replaced and not refused.
+#[test]
+#[cfg(target_os = "macos")]
+fn an_old_set_can_have_another_case() {
+    for old in ["T.X", "Ä.x"] {
+        let fx = Fixture::new();
+        for i in 1..=5 {
+            fs::write(fx.out.join(format!("{old}.{i:03}")), "old").unwrap();
+        }
+        let mut opts = CreateOptions { overwrite: true, ..fx.options(ArchiveFormat::Zip, SPLIT) };
+        opts.output_path = fx.out.join(old.to_lowercase());
+        let made = create(&opts).unwrap().output_path;
+        assert_eq!(names_in(&fx.out).len(), 3);
+        test_archive(&made, None, &ProgressTracker::noop("x"), &CancelToken::new()).unwrap();
+    }
+}
+
+#[test]
+fn other_files_and_folders_are_no_volumes() {
+    let fx = Fixture::new();
+    write_old(&fx, 2);
+    for name in ["t.y.005", "t.x", "t.x.05", "t.x.000", "Ö.x.005"] {
+        fs::write(fx.out.join(name), "other").unwrap();
+    }
+    fs::create_dir(fx.out.join("t.x.007")).unwrap();
+    let opts = CreateOptions { overwrite: true, ..fx.options(ArchiveFormat::Zip, SPLIT) };
+    let made = create(&opts).unwrap();
+    assert!(made.skipped.is_empty(), "{:?}", made.skipped);
+    test_archive(&made.output_path, None, &ProgressTracker::noop("x"), &CancelToken::new()).unwrap();
+    assert_eq!(names_in(&fx.out).len(), 3 + 6);
+}
+
+#[test]
+fn a_volume_after_a_gap_that_appears_during_the_work_is_refused() {
+    let fx = Fixture::new();
+    let mut before = write_old(&fx, 2);
+    File::options().write(true).open(&fx.input).unwrap().set_len(17 << 20).unwrap();
+    let mut opts = fx.options(ArchiveFormat::Zip, LARGE_SPLIT);
+    opts.overwrite = true;
+    let late = fx.out.join("t.x.009");
+    let tracker = act_mid_work(move || fs::write(&late, "late").unwrap());
+    let result = create_archive(&opts, &tracker, &CancelToken::new());
+    assert!(
+        matches!(&result, Err(RustyRarError::InvalidInput(text)) if text.contains("t.x.009")),
+        "{result:?}"
+    );
+    before.push(("t.x.009".into(), b"late".to_vec()));
+    assert_eq!(contents(&fx.out), before);
 }
 
 #[test]

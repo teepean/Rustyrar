@@ -23,7 +23,9 @@ use crate::model::{
     ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent,
     SevenZAdvanced, SkippedEntry, TestSummary,
 };
-use crate::preview::{build_preview, max_preview_bytes_for_entry};
+use crate::preview::{
+    MAX_PASSWORD_CHECK_BYTES, build_preview, max_preview_bytes_for_entry, password_unchecked,
+};
 use crate::progress::{
     CancelToken, ProgressPhase, ProgressTracker, TrackedReader, TrackedWriter,
 };
@@ -191,12 +193,15 @@ impl<R: Read + Seek> Reader<R> {
     /// Find a missing or wrong password without giving out any entry. This reads the start of the
     /// encrypted block with a wanted entry where the least has to be read to be sure, or of
     /// several if each holds only a few bytes. Nothing after the last wanted entry is read.
+    ///
+    /// Returns false, and does not know, if that is more than `limit` bytes.
     fn check_password(
         &mut self,
         tracker: &ProgressTracker,
         cancel: &CancelToken,
+        limit: u64,
         wanted: impl Fn(&Entry) -> bool,
-    ) -> Result<(), RustyRarError> {
+    ) -> Result<bool, RustyRarError> {
         // Whether the block is too short, how much to read, its index, and its last wanted entry.
         let mut checks: Vec<(bool, u64, usize, usize)> = Vec::new();
         for (index, block) in self.archive.blocks.iter().enumerate() {
@@ -222,15 +227,19 @@ impl<R: Read + Seek> Reader<R> {
         }
         // Then opening the archive has already proved the password.
         if checks.is_empty() || has_encrypted_header(&mut self.source, self.limit_kb) {
-            return Ok(());
+            return Ok(true);
         }
         let _phase = tracker.enter_phase(ProgressPhase::CheckingPassword);
         checks.sort_unstable();
 
-        let mut checked = 0u64;
-        for (_, _, index, last) in checks {
+        let (mut checked, mut total) = (0u64, 0u64);
+        for (_, read, index, last) in checks {
             if checked >= PASSWORD_CHECK_LEN {
                 break;
+            }
+            total = total.saturating_add(read);
+            if total > limit {
+                return Ok(false);
             }
             self.read_block(index, 0, |position, entry, data| {
                 skip(data, cancel)?;
@@ -238,7 +247,7 @@ impl<R: Read + Seek> Reader<R> {
                 Ok(checked < PASSWORD_CHECK_LEN && position < last)
             })?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Fail if the name of any entry is unsafe.
@@ -386,7 +395,7 @@ fn extract_entries<R: Read + Seek>(
             .is_ok_and(|norm| !norm.is_empty() && matches_selection(&norm, selected))
     };
     // Nothing may be written, replaced or asked before a password error.
-    reader.check_password(ex.tracker, ex.cancel, wanted)?;
+    reader.check_password(ex.tracker, ex.cancel, u64::MAX, wanted)?;
     let is_file = |f: &&Entry| !f.is_directory() && !is_delete_mark(f) && wanted(f);
     let files = || reader.archive.files.iter().filter(is_file);
     let total_bytes = files().fold(0u64, |sum, f| sum.saturating_add(f.size));
@@ -488,7 +497,10 @@ pub fn preview_7z(
             && reader.block_entries(index).iter().any(wanted)
     };
     if is_cut && (0..reader.archive.blocks.len()).any(shows_noise) {
-        reader.check_password(&ProgressTracker::noop("preview"), &CancelToken::new(), wanted)?;
+        let (tracker, cancel) = (ProgressTracker::noop("preview"), CancelToken::new());
+        if !reader.check_password(&tracker, &cancel, MAX_PASSWORD_CHECK_BYTES, wanted)? {
+            return Err(password_unchecked(entry_path));
+        }
     }
 
     found.ok_or_else(|| RustyRarError::EntryNotFound(entry_path.to_owned()))
@@ -675,7 +687,8 @@ pub fn create_7z(
     }
 
     let sink = writer.finish()?;
-    let (final_path, volume_count) = sink.inner.commit(cancel)?;
+    let mut skipped = job.skipped.into_inner().unwrap_or_else(|e| e.into_inner());
+    let (final_path, volume_count) = sink.inner.commit(cancel, &mut skipped)?;
     tracker.finish();
     let snap = tracker.snapshot();
     Ok(OperationSummary {
@@ -686,7 +699,7 @@ pub fn create_7z(
         elapsed_ms: snap.elapsed_ms,
         average_speed_mb_s: snap.speed_mb_s,
         volume_count,
-        skipped: job.skipped.into_inner().unwrap_or_else(|e| e.into_inner()),
+        skipped,
     })
 }
 
@@ -954,9 +967,9 @@ mod tests {
         let source = writer.finish().unwrap();
         let mut reader = Reader::new(source, Some("pw"), 1 << 30).unwrap();
         let (tracker, cancel) = (ProgressTracker::noop("extract"), CancelToken::new());
-        reader.check_password(&tracker, &cancel, |_| true).unwrap();
+        reader.check_password(&tracker, &cancel, u64::MAX, |_| true).unwrap();
         cancel.cancel();
-        let result = reader.check_password(&tracker, &cancel, |_| true);
+        let result = reader.check_password(&tracker, &cancel, u64::MAX, |_| true);
         assert!(matches!(result, Err(RustyRarError::Cancelled)), "{result:?}");
     }
 
@@ -992,7 +1005,7 @@ mod tests {
             let source = Counted { inner: writer.finish().unwrap(), read: 0 };
             let mut reader = Reader::new(source, Some("pw"), 1 << 30).unwrap();
             let tracker = ProgressTracker::noop("extract");
-            reader.check_password(&tracker, &CancelToken::new(), |_| true).unwrap();
+            reader.check_password(&tracker, &CancelToken::new(), u64::MAX, |_| true).unwrap();
             let read = reader.source.read;
             assert_eq!(read < 10_000, encrypt_names, "{read}");
         }

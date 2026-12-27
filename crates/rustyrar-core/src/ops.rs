@@ -11,7 +11,7 @@ use crate::model::{
 };
 use crate::progress::{CancelToken, ProgressTracker};
 use crate::security::normalize_archive_entry_path;
-use crate::volume::{VolumeKind, VolumeSet, check_free, resolve_volume_set};
+use crate::volume::{VolumeKind, VolumeSet, check_free, check_replaceable, resolve_volume_set};
 use crate::RustyRarError;
 
 /// Inspect an archive's contents without extracting it to disk.
@@ -240,9 +240,12 @@ pub fn create_archive(
         )));
     }
 
+    // Before minutes of work. This is checked again when the archive is ready.
+    let is_split = opts.volume_size.is_some();
     if !opts.overwrite {
-        // Before minutes of work. When the archive is ready, the names must still be free.
-        check_free(&opts.output_path, opts.volume_size.is_some())?;
+        check_free(&opts.output_path, is_split)?;
+    } else if is_split {
+        check_replaceable(&opts.output_path)?;
     }
 
     let result = match opts.format {
@@ -338,6 +341,10 @@ pub fn test_archive(
 }
 
 /// Read an archive entry into memory (bounded to preview caps) for in-app text/code/image preview.
+///
+/// This cannot be cancelled. In a ZIP or 7Z, if more than `preview::MAX_PASSWORD_CHECK_BYTES` would
+/// have to be read to tell a right password from a wrong one, it is an error, and not a preview that
+/// can be noise.
 pub fn preview_entry(
     archive_path: &Path,
     entry_path: &str,
