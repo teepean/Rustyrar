@@ -22,8 +22,6 @@ import Foundation
     static let finishedLimit = 100
     /// So many names are tried for a new archive when the engine says that they are taken.
     private static let nameTries = 100
-    /// Extracting more than this is confirmed first.
-    private static let large: UInt64 = 10_000_000_000
 
     @Published public private(set) var jobs: [Job] = []
     /// Without one, a job that has a question is cancelled.
@@ -33,6 +31,8 @@ import Foundation
     private let email: @MainActor (OperationSummary) -> Void
     private let freeSpace: @Sendable (URL) -> UInt64?
     private var running: Running?
+    /// Those who wait for the end of a job.
+    private var watchers: [Job.ID: [CheckedContinuation<State, Never>]] = [:]
 
     /// The job that has started and not ended.
     @MainActor private final class Running {
@@ -99,8 +99,21 @@ import Foundation
         }
     }
 
+    /// How the job ends. `cancelled` if the queue does not know it any more.
+    public func end(of id: Job.ID) async -> State {
+        guard let job = jobs.last(where: { $0.id == id }) else { return .cancelled }
+        guard !job.state.isFinished else { return job.state }
+        return await withCheckedContinuation { watchers[id, default: []].append($0) }
+    }
+
+    private func tellWatchers(of id: Job.ID, _ state: State) {
+        watchers.removeValue(forKey: id)?.forEach { $0.resume(returning: state) }
+    }
+
     /// All in one change, as there can be thousands.
     private func cancelWaiting() {
+        let waiting = jobs.filter { $0.state == .waiting }.map(\.id)
+        defer { waiting.forEach { tellWatchers(of: $0, .cancelled) } }
         guard jobs.contains(where: { $0.state == .waiting }) else { return }
         jobs = jobs.map { job in
             guard job.state == .waiting else { return job }
@@ -131,6 +144,7 @@ import Foundation
             job.skipped = result?.summary?.skipped ?? []
             job.state = state
         }
+        tellWatchers(of: id, state)
         forgetOld()
     }
 
@@ -183,9 +197,12 @@ import Foundation
         case .create(let request, let thenEmail):
             try await check(request.inputs, running)
             return .created(try await create(request, thenEmail, running, progress))
-        case .test(let archive):
+        case .deliver(let request):
+            try await check([request.archivePath], running)
+            return .extracted(try await deliver(request, running, progress))
+        case .test(let archive, let known):
             try await check([archive], running)
-            var password: String?
+            var password = known.wrappedValue
             let summary = try await withPassword(&password, archive, running) { [engine] password in
                 try await engine.test(archive, password: password, job: running.engineJob, progress: progress)
             }
@@ -226,10 +243,9 @@ import Foundation
         }
         if folder != destination { request.target = .custom(folder) }
 
-        let free = try await onDisk { [freeSpace] in freeSpace(folder) }
-        if let warning = warning(for: listing, selected: request.selectedEntries, free: free) {
-            guard try await ask(running, { await $0.confirmLarge(warning) }) else { throw CancellationError() }
-        }
+        // Not on the main thread, as there can be very many entries.
+        let need = try await onDisk { [selected = request.selectedEntries] in SpaceNeed(listing, selected: selected) }
+        try await confirm(need, in: folder, running)
 
         let overwrite = request.overwrite
         let conflict: @Sendable (URL) -> ConflictChoice = { [weak self] file in
@@ -247,6 +263,61 @@ import Foundation
             var request = request
             request.password = password
             return try await engine.extract(request, job: running.engineJob, progress: progress, conflict: conflict)
+        }
+    }
+
+    /// Extracts into a hidden folder beside the destination, and moves the result there only when all of
+    /// it is ready and the user has answered all questions. So nothing is left behind before that.
+    private func deliver(_ request: DeliverRequest, _ running: Running,
+                         _ progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> OperationSummary {
+        var password = request.password
+        let folder = request.destination.deletingLastPathComponent()
+        try await confirm(SpaceNeed(bytes: request.neededBytes, zipBombRatio: request.zipBombRatio), in: folder, running)
+        let staging = try await onDisk { try Staging(in: folder) }
+        do {
+            try stopIfCancelled(running)
+            var summary = try await withPassword(&password, request.archivePath, running) { [engine] password in
+                let extraction = ExtractRequest(archivePath: request.archivePath, target: .custom(staging.url),
+                                                password: password, selectedEntries: [request.entry])
+                return try await engine.extract(extraction, job: running.engineJob, progress: progress, conflict: { _ in .keepBoth })
+            }
+            try stopIfCancelled(running)
+            let source = staging.url.appending(exactName: request.entry)
+            if try await onDisk({ firstMissing(of: [source]) }) != nil {
+                throw JobFailure(text: summary.skipped.first?.reason ?? L("Something went wrong."))
+            }
+
+            var moves: [Move] = [], open = [(source, request.destination)]
+            while let (from, to) = open.popLast() {
+                switch try await onDisk({ try meeting(of: from, with: to) }) {
+                case .free: moves.append(Move(from: from, to: to, kind: .new))
+                case .folders(let names):
+                    open += names.map { (from.appending(exactName: $0), to.appending(exactName: $0)) }
+                case .folderOnFile:
+                    let reason = fill(L("\"%@\" exists and is not a folder."), singleLine(to.lastPathComponent))
+                    if to == request.destination { throw JobFailure(text: reason) }
+                    summary.skipped.append(SkippedEntry(path: String(from.exactPath.dropFirst(staging.url.exactPath.count + 1)),
+                                                        reason: reason))
+                case .taken(let byFolder):
+                    // As in an extraction: a file never replaces a folder.
+                    switch await choice(for: to, running) {
+                    case .replace where !byFolder: moves.append(Move(from: from, to: to, kind: .replace))
+                    case .replace, .keepBoth: moves.append(Move(from: from, to: to, kind: .keepBoth))
+                    case .skip:
+                        if to == request.destination { throw CancellationError() }
+                        summary.skipped.append(SkippedEntry(path: String(from.exactPath.dropFirst(staging.url.exactPath.count + 1)),
+                                                            reason: L("a file with this name already exists")))
+                    }
+                }
+                try stopIfCancelled(running)
+            }
+            let placed = try await onDisk { [moves] in try carryOut(moves) }
+            summary.outputPath = placed.count == 1 && moves[0].from == source ? placed[0] : request.destination
+            try await onDisk { staging.remove() }
+            return summary
+        } catch {
+            try await onDisk { staging.remove() }
+            throw error
         }
     }
 
@@ -297,32 +368,12 @@ import Foundation
         return folder
     }
 
-    private func warning(for listing: ArchiveListing, selected: [String], free: UInt64?) -> ExtractWarning? {
-        var needed = listing.totalUncompressed
-        var bomb = listing.zipBombRatio
-        if !selected.isEmpty {
-            let selected = Set(selected)
-            needed = listing.entries.reduce(0) { sum, entry in
-                guard isSelected(entry.path, selected) else { return sum }
-                let (total, overflow) = sum.addingReportingOverflow(entry.size)
-                return overflow ? .max : total
-            }
-            // The engine warns from this size.
-            if needed < 100 << 20 { bomb = nil }
-        }
-        if let bomb { return .zipBomb(ratio: bomb) }
-        if let free, needed > free { return .lowSpace(needed: needed, free: free) }
-        return needed > Self.large ? .large(bytes: needed) : nil
-    }
-
-    /// Whether the entry or a folder that it is in was selected.
-    private func isSelected(_ path: String, _ selected: Set<String>) -> Bool {
-        var path = Substring(path)
-        while !selected.contains(String(path)) {
-            guard let slash = path.lastIndex(of: "/") else { return false }
-            path = path[..<slash]
-        }
-        return true
+    /// Asks first if there is a reason to.
+    private func confirm(_ need: SpaceNeed, in folder: URL, _ running: Running) async throws {
+        let free = try await onDisk { [freeSpace] in freeSpace(folder) }
+        try stopIfCancelled(running)
+        guard let warning = need.warning(free: free) else { return }
+        guard try await ask(running, { await $0.confirmLarge(warning) }) else { throw CancellationError() }
     }
 
     // ---- Questions ----
@@ -372,6 +423,53 @@ import Foundation
                 open = nil
             }
         }
+    }
+}
+
+/// What an extraction takes on the disk, as far as the archive tells.
+struct SpaceNeed: Sendable {
+    /// Extracting more than this is confirmed first.
+    private static let large: UInt64 = 10_000_000_000
+    /// Only the sizes that are known. More may be needed, and then nobody can say how much.
+    var bytes: UInt64
+    var zipBombRatio: UInt64?
+
+    init(bytes: UInt64, zipBombRatio: UInt64?) {
+        self.bytes = bytes
+        // The engine warns from this size.
+        self.zipBombRatio = bytes < 100 << 20 ? nil : zipBombRatio
+    }
+
+    init(_ listing: ArchiveListing, selected: [String]) {
+        let chosen = Set(selected)
+        guard !chosen.isEmpty || listing.hasUnknownSizes else {
+            bytes = listing.totalUncompressed
+            zipBombRatio = listing.zipBombRatio
+            return
+        }
+        var total = TotalSize()
+        for entry in listing.entries where !entry.isDir && (chosen.isEmpty || Self.isSelected(entry.path, chosen)) {
+            total.add(TotalSize(known: entry.knownSize ?? 0))
+        }
+        bytes = total.known
+        // The ratio is about the whole archive. The engine warns from this size.
+        zipBombRatio = !chosen.isEmpty && bytes < 100 << 20 ? nil : listing.zipBombRatio
+    }
+
+    /// Whether the entry or a folder that it is in was selected.
+    private static func isSelected(_ path: String, _ selected: Set<String>) -> Bool {
+        var path = Substring(path)
+        while !selected.contains(String(path)) {
+            guard let slash = path.lastIndex(of: "/") else { return false }
+            path = path[..<slash]
+        }
+        return true
+    }
+
+    func warning(free: UInt64?) -> ExtractWarning? {
+        if let zipBombRatio { return .zipBomb(ratio: zipBombRatio) }
+        if let free, bytes > free { return .lowSpace(needed: bytes, free: free) }
+        return bytes > Self.large ? .large(bytes: bytes) : nil
     }
 }
 

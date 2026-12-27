@@ -1,7 +1,7 @@
 import FinderShared
 import Foundation
 
-private let diskThreads = DispatchQueue(label: "dev.rustyrar.native.disk", qos: .userInitiated, attributes: .concurrent)
+let diskThreads = DispatchQueue(label: "dev.rustyrar.native.disk", qos: .userInitiated, attributes: .concurrent)
 
 /// Runs something that can wait for a disk, on neither the main thread nor one of Swift's own.
 func onDisk<Value: Sendable>(_ work: @escaping @Sendable () throws -> Value) async throws -> Value {

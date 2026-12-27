@@ -96,3 +96,50 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(error.localizedDescription, "The archive is damaged.\nx")
     }
 }
+
+/// The listing of an engine with and without the newer fields.
+final class ListingFieldsTests: XCTestCase {
+    private func decode(_ entryFields: String, _ listingFields: String) throws -> ArchiveListing {
+        let json = """
+            {"archivePath": "/tmp/a.tar", "format": "tar", "formatLabel": "TAR", "archiveSize": 150, "volumeCount": 1,
+             "totalUncompressed": 5, "totalCompressed": 7, "entryCount": 1, "folderCount": 0, "hasEncryptedEntries": false,
+             "entries": [{"path": "d/a", "name": "a", "parent": "d", "isDir": false, "size": 5, "compressedSize": null,
+                          "ratio": null, "modified": null, "encrypted": false, "method": "TAR", "crc32": null\(entryFields)}]
+             \(listingFields)}
+            """
+        return try JSONDecoder().decode(ArchiveListing.self, from: Data(json.utf8))
+    }
+
+    func testWithoutTheNewFields() throws {
+        let listing = try decode("", "")
+        XCTAssertEqual(listing.entries[0].knownSize, 5)
+        XCTAssertNil(listing.entries[0].linkKind)
+        XCTAssertNil(listing.entries[0].linkTarget)
+        XCTAssertFalse(listing.hasUnknownSizes)
+        XCTAssertEqual(listing.unsafeCount, 0)
+        XCTAssertEqual(listing.unsafePaths, [])
+    }
+
+    func testWithTheNewFields() throws {
+        let listing = try decode(", \"sizeUnknown\": true, \"linkKind\": \"symbolic\", \"linkTarget\": \"../b\"",
+                                 ", \"sizesIncomplete\": true, \"unsafeEntries\": [\"../x\", \"/abs\"], \"unsafeEntryCount\": 1234")
+        XCTAssertNil(listing.entries[0].knownSize)
+        XCTAssertEqual(listing.entries[0].linkKind, .symbolic)
+        XCTAssertEqual(listing.entries[0].linkTarget, "../b")
+        XCTAssertTrue(listing.hasUnknownSizes)
+        XCTAssertEqual(listing.unsafePaths, ["../x", "/abs"])
+        XCTAssertEqual(listing.unsafeCount, 1234)
+    }
+
+    func testOtherValues() throws {
+        let listing = try decode(", \"sizeUnknown\": null, \"linkKind\": \"hard\", \"linkTarget\": null",
+                                 ", \"sizesIncomplete\": null, \"unsafeEntries\": [\"../x\"], \"unsafeEntryCount\": null")
+        XCTAssertEqual(listing.entries[0].linkKind, .hard)
+        XCTAssertEqual(listing.entries[0].knownSize, 5)
+        XCTAssertEqual(listing.unsafeCount, 1)
+        // A kind that is newer than this app is still a link.
+        XCTAssertEqual(try decode(", \"linkKind\": \"junction\"", "").entries[0].linkKind, .other)
+        // An entry tells it, even if the listing does not.
+        XCTAssertTrue(try decode(", \"sizeUnknown\": true", "").hasUnknownSizes)
+    }
+}

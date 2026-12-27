@@ -25,6 +25,16 @@ struct ArchiveRequest: Codable {
     @Secret var password: String?
 }
 
+public enum LinkKind: String, Codable, Sendable {
+    case symbolic, hard
+    /// One that is newer than this app.
+    case other
+
+    public init(from decoder: Decoder) throws {
+        self = LinkKind(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .other
+    }
+}
+
 public struct ArchiveEntry: Codable, Equatable, Sendable {
     public var path: String
     public var name: String
@@ -37,6 +47,13 @@ public struct ArchiveEntry: Codable, Equatable, Sendable {
     public var encrypted: Bool
     public var method: String?
     public var crc32: UInt32?
+    /// `size` is then not the real one.
+    public var sizeUnknown: Bool?
+    public var linkKind: LinkKind?
+    /// Can be missing although it is a link.
+    public var linkTarget: String?
+
+    public var knownSize: UInt64? { sizeUnknown == true ? nil : size }
 
     public init(path: String, name: String, parent: String, isDir: Bool, size: UInt64, compressedSize: UInt64? = nil,
                 ratio: Double? = nil, modified: String? = nil, encrypted: Bool = false, method: String? = nil,
@@ -70,6 +87,15 @@ public struct ArchiveListing: Codable, Equatable, Sendable {
     public var entries: [ArchiveEntry]
     /// Only there if the user should be warned.
     public var zipBombRatio: UInt64?
+    public var sizesIncomplete: Bool?
+    /// Raw paths of entries that would be written outside of the destination. They are not in `entries`.
+    /// The first ones, if there are very many.
+    public var unsafeEntries: [String]?
+    public var unsafeEntryCount: Int?
+
+    public var hasUnknownSizes: Bool { sizesIncomplete == true || entries.contains { $0.sizeUnknown == true } }
+    public var unsafePaths: [String] { unsafeEntries ?? [] }
+    public var unsafeCount: Int { max(unsafeEntryCount ?? 0, unsafePaths.count) }
 }
 
 // ---- extract ----

@@ -407,6 +407,74 @@ final class JobQueueTests: XCTestCase {
         XCTAssertEqual(engine.extracted.value.last?.target, .custom(other.appending(exactName: "a")))
     }
 
+    /// What is known counts, and nothing is said about the rest.
+    func testUnknownSizesAreNoClaim() async throws {
+        let archive = try folder.file("a.gz")
+        func warning(known: UInt64, free: UInt64?, selected: [String] = [], bomb: UInt64? = nil) async -> ExtractWarning? {
+            var unknown = ArchiveEntry(path: "u", name: "u", parent: "", isDir: false, size: 50 << 30)
+            unknown.sizeUnknown = true
+            let entries = [unknown, ArchiveEntry(path: "k", name: "k", parent: "", isDir: false, size: known)]
+            // The sum can have the wrong size in it.
+            engine.onList = { path, _ in listing(path, total: 50 << 30, bomb: bomb, entries: entries) }
+            self.free.change { $0 = free }
+            prompter.warnings = []
+            queue.add(.extract(ExtractRequest(archivePath: archive, target: .here, selectedEntries: selected)))
+            await queue.waitUntilFinished()
+            return prompter.warnings.first
+        }
+        var found = await warning(known: 0, free: 1)
+        XCTAssertNil(found)
+        found = await warning(known: 10, free: 10)
+        XCTAssertNil(found)
+        found = await warning(known: 10, free: 9)
+        XCTAssertEqual(found, .lowSpace(needed: 10, free: 9))
+        found = await warning(known: 20 << 30, free: .max)
+        XCTAssertEqual(found, .large(bytes: 20 << 30))
+        found = await warning(known: 10, free: 0, selected: ["u"])
+        XCTAssertNil(found)
+        found = await warning(known: 10, free: .max, bomb: 1000)
+        XCTAssertEqual(found, .zipBomb(ratio: 1000))
+    }
+
+    func testTestTakesAPassword() async throws {
+        let archive = try folder.file("a.zip")
+        let passwords = Shared<[String?]>([])
+        engine.onTest = { path, password, _ in
+            passwords.change { $0.append(password) }
+            if password != "right" { throw invalidPassword }
+            return tested(path)
+        }
+        prompter.onPassword = { _ in "right" }
+        for password in ["right", "wrong"] { queue.add(.test(archive, password: Secret(wrappedValue: password))) }
+        XCTAssertFalse("\(queue.jobs)".contains("wrong"))
+        await queue.waitUntilFinished()
+        XCTAssertEqual(passwords.value, ["right", "wrong", "right"])
+        XCTAssertEqual(prompter.asked, ["wrong password"])
+        XCTAssertEqual(queue.jobs.map(\.work), [.test(archive), .test(archive)])
+    }
+
+    func testTheEndOfAJob() async throws {
+        let archive = try folder.file("a")
+        let started = Signal()
+        engine.onTest = { path, _, call in
+            started.set()
+            call.cancelled.wait()
+            throw cancelled
+        }
+        let ids = (1...3).map { _ in queue.add(.test(archive)) }
+        await started.wait()
+        async let first = queue.end(of: ids[0])
+        async let second = queue.end(of: ids[1])
+        async let third = queue.end(of: ids[2])
+        for _ in 1...20 { await Task.yield() }
+        queue.cancel(ids[1])
+        await queue.cancelAll()
+        let ends = await [first, second, third]
+        XCTAssertEqual(ends, [.cancelled, .cancelled, .cancelled])
+        let again = await queue.end(of: ids[0]), unknown = await queue.end(of: UUID())
+        XCTAssertEqual([again, unknown], [.cancelled, .cancelled])
+    }
+
     func testLowSpaceAsksFirst() async throws {
         let archive = try folder.file("a.zip")
         engine.onList = { path, _ in listing(path, total: 1000) }

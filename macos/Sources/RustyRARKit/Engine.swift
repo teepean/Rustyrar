@@ -20,7 +20,7 @@ public final class EngineJob: @unchecked Sendable {
 /// What the app needs from the engine. Errors are `EngineError`. The callbacks come from other
 /// threads. When the task that waits for a call is cancelled, so is the job of the call.
 public protocol ArchiveEngine: Sendable {
-    /// Cancelling has no effect once it has started.
+    /// An older engine ends only when it has read everything, also when the task is cancelled.
     func list(_ path: URL, password: String?) async throws -> ArchiveListing
     /// `conflict` may block. The extraction waits for it, also when it is cancelled.
     func extract(_ request: ExtractRequest, job: EngineJob, progress: @escaping @Sendable (ProgressEvent) -> Void,
@@ -30,7 +30,8 @@ public protocol ArchiveEngine: Sendable {
                 progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> OperationSummary
     func test(_ path: URL, password: String?, job: EngineJob,
               progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> TestSummary
-    func extractEntry(_ path: URL, entry: String, password: String?, to dir: URL, job: EngineJob) async throws -> ExtractedEntry
+    func extractEntry(_ path: URL, entry: String, password: String?, to dir: URL, job: EngineJob,
+                      progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> ExtractedEntry
     func checksum(_ paths: [URL], kinds: [ChecksumKind], job: EngineJob,
                   progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> [FileChecksums]
     /// Quick, so it does not need a background thread.
@@ -65,9 +66,10 @@ public final class RustEngine: ArchiveEngine {
         try await run("test", ArchiveRequest(path: path, password: password), job, Callbacks(progress: progress))
     }
 
-    public func extractEntry(_ path: URL, entry: String, password: String?, to dir: URL,
-                             job: EngineJob) async throws -> ExtractedEntry {
-        try await run("extract_entry", EntryRequest(path: path, entry: entry, password: password, dir: dir), job)
+    public func extractEntry(_ path: URL, entry: String, password: String?, to dir: URL, job: EngineJob,
+                             progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> ExtractedEntry {
+        try await run("extract_entry", EntryRequest(path: path, entry: entry, password: password, dir: dir), job,
+                      Callbacks(progress: progress))
     }
 
     public func checksum(_ paths: [URL], kinds: [ChecksumKind], job: EngineJob,

@@ -105,7 +105,8 @@ extension JobWork {
         switch self {
         case .extract(let request): return singleLine(request.archivePath.lastPathComponent)
         case .create(let request, _): return singleLine(request.outputPath.lastPathComponent)
-        case .test(let archive): return singleLine(archive.lastPathComponent)
+        case .test(let archive, _): return singleLine(archive.lastPathComponent)
+        case .deliver(let request): return singleLine(request.destination.lastPathComponent)
         case .checksum: return L("Checksums")
         }
     }
@@ -113,7 +114,7 @@ extension JobWork {
     /// What the job does, for the progress window.
     public var title: String {
         switch self {
-        case .extract: return fill(L("Extracting \"%@\""), name)
+        case .extract, .deliver: return fill(L("Extracting \"%@\""), name)
         case .create: return fill(L("Creating \"%@\""), name)
         case .test: return fill(L("Testing \"%@\""), name)
         case .checksum: return L("Calculating checksums")

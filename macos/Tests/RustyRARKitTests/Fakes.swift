@@ -12,9 +12,11 @@ final class FakeEngine: ArchiveEngine, @unchecked Sendable {
     }
 
     var onList: (URL, String?) throws -> ArchiveListing = { path, _ in listing(path) }
+    var onListCancelled: () -> Void = {}
     var onExtract: (ExtractRequest, Call) throws -> OperationSummary = { request, _ in summary(request.archivePath) }
     var onCreate: (CreateRequest, Call) throws -> OperationSummary = { request, _ in summary(request.outputPath) }
     var onTest: (URL, String?, Call) throws -> TestSummary = { path, _, _ in tested(path) }
+    var onEntry: (String, String?, URL, Call) throws -> ExtractedEntry = { _, _, dir, _ in ExtractedEntry(path: dir) }
     var onChecksum: ([URL], [ChecksumKind]) throws -> [FileChecksums] = { _, _ in [] }
 
     let extracted = Shared<[ExtractRequest]>([])
@@ -31,7 +33,11 @@ final class FakeEngine: ArchiveEngine, @unchecked Sendable {
     }
 
     func list(_ path: URL, password: String?) async throws -> ArchiveListing {
-        try await run(Call()) { try self.onList(path, password) }
+        try await withTaskCancellationHandler {
+            try await run(Call()) { try self.onList(path, password) }
+        } onCancel: {
+            onListCancelled()
+        }
     }
 
     func extract(_ request: ExtractRequest, job: EngineJob, progress: @escaping @Sendable (ProgressEvent) -> Void,
@@ -54,8 +60,10 @@ final class FakeEngine: ArchiveEngine, @unchecked Sendable {
         return try await run(call) { try self.onTest(path, password, call) }
     }
 
-    func extractEntry(_ path: URL, entry: String, password: String?, to dir: URL, job: EngineJob) async throws -> ExtractedEntry {
-        ExtractedEntry(path: dir)
+    func extractEntry(_ path: URL, entry: String, password: String?, to dir: URL, job: EngineJob,
+                      progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> ExtractedEntry {
+        let call = Call(progress: progress)
+        return try await run(call) { try self.onEntry(entry, password, dir, call) }
     }
 
     func checksum(_ paths: [URL], kinds: [ChecksumKind], job: EngineJob,

@@ -56,7 +56,7 @@ final class EngineTests: XCTestCase {
             XCTAssertEqual(read(target.appending(exactName: top).appending(exactName: name)), letter)
 
             let one = try await engine.extractEntry(archive, entry: entry.path, password: "s\u{E4}",
-                                                    to: folder.url.appending(exactName: "one\(number)"), job: EngineJob())
+                                                    to: folder.url.appending(exactName: "one\(number)"), job: EngineJob(), progress: { _ in })
             XCTAssertEqual(Array(one.path.lastPathComponent.utf8), Array(name.utf8))
             XCTAssertEqual(read(one.path), letter)
             XCTAssertEqual(one.skipped, [])
@@ -103,7 +103,8 @@ final class EngineTests: XCTestCase {
         let listing = try await engine.list(archive, password: nil)
         XCTAssertEqual(listing.entries.map(\.path), ["a.txt"])
         let entry = try await engine.extractEntry(archive, entry: "a.txt", password: nil,
-                                                  to: folder.url.appending(exactName: "p"), job: EngineJob())
+                                                  to: folder.url.appending(exactName: "p"), job: EngineJob(),
+                                                  progress: { _ in })
         XCTAssertEqual(read(entry.path), "hello")
         XCTAssertGreaterThan(try engine.sevenZDefaults(level: .ultra, totalBytes: 1 << 30).dictionarySize, 0)
         job.setPaused(false)

@@ -5,7 +5,9 @@ public enum JobWork: Equatable, Sendable {
     case extract(ExtractRequest)
     /// Never replaces a file: if the name of the output is taken, the archive gets a number.
     case create(CreateRequest, thenEmail: Bool)
-    case test(URL)
+    case test(URL, password: Secret = Secret(wrappedValue: nil))
+    /// One entry of an archive to a place of its own, for a drag to Finder.
+    case deliver(DeliverRequest)
     case checksum([URL], [ChecksumKind])
 }
 
@@ -18,8 +20,34 @@ extension JobWork {
         case .create(var request, let thenEmail):
             request.password = nil
             self = .create(request, thenEmail: thenEmail)
-        case .test, .checksum: break
+        case .test(let archive, _): self = .test(archive)
+        case .deliver(var request):
+            request.password = nil
+            self = .deliver(request)
+        case .checksum: break
         }
+    }
+}
+
+public struct DeliverRequest: Equatable, Sendable {
+    public var archivePath: URL
+    /// A path as in the listing. A folder comes with all that is in it.
+    public var entry: String
+    /// Where the entry itself will be, whatever folders it is in.
+    public var destination: URL
+    @Secret public var password: String?
+    /// The known sizes, for the warnings.
+    public var neededBytes: UInt64
+    public var zipBombRatio: UInt64?
+
+    public init(archivePath: URL, entry: String, destination: URL, password: String? = nil, neededBytes: UInt64 = 0,
+                zipBombRatio: UInt64? = nil) {
+        self.archivePath = archivePath
+        self.entry = entry
+        self.destination = destination
+        self.password = password
+        self.neededBytes = neededBytes
+        self.zipBombRatio = zipBombRatio
     }
 }
 
