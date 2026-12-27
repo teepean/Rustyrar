@@ -557,6 +557,24 @@ fn previews_an_entry() {
 }
 
 #[test]
+fn the_preview_shows_the_last_entry_of_a_name() {
+    let fx = Fixture::new();
+    let tar = tar_of(&[tar_file("a", b"first"), tar_file("./a", b"last"), tar_file("b", b"other")]);
+    let files: [(&[u8], &[u8]); 3] = [(b"a", b"first"), (b"a", b"last"), (b"b", b"other")];
+    let archives = [
+        fx.write("t.tar.xz", &fx.compress(ArchiveFormat::TarXz, &tar)),
+        fx.write("t.lzh", &lha(&files.map(|(name, data)| lha_file(name, data)))),
+        fx.write("t.cab", &cab(&files.map(|(name, data)| (name, 0x20, data)), 0)),
+    ];
+    for archive in archives {
+        let preview = preview_entry(&archive, "a", None).unwrap();
+        assert!(matches!(&preview, PreviewContent::Text { text, .. } if text == "last"), "{preview:?}");
+        fx.extract(&archive).unwrap();
+        assert_eq!(fx.dest()["a"], b"last", "{}", archive.display());
+    }
+}
+
+#[test]
 fn extracts_only_what_is_selected() {
     for format in [ArchiveFormat::TarBz2, ArchiveFormat::TarXz, ArchiveFormat::Iso, ArchiveFormat::Cab] {
         let fx = Fixture::new();

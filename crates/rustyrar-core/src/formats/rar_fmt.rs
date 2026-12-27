@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::CString;
 #[cfg(windows)]
@@ -199,9 +200,36 @@ struct StreamSink<'a> {
     cancel: &'a CancelToken,
     writer: Option<OutFile<'a>>,
     written: u64,
+    /// Where to count what the library unpacks, in a solid archive.
+    position: Option<&'a Position<'a>>,
     failed: Option<io::Error>,
     /// A panic to continue once the library has returned.
     panicked: Option<Box<dyn Any + Send>>,
+}
+
+impl<'a> StreamSink<'a> {
+    /// Without a writer the data goes nowhere, and `tracker` counts it.
+    fn new(
+        tracker: &'a ProgressTracker,
+        cancel: &'a CancelToken,
+        writer: Option<OutFile<'a>>,
+    ) -> Self {
+        Self { tracker, cancel, writer, written: 0, position: None, failed: None, panicked: None }
+    }
+}
+
+/// How far the library is in a solid archive. It has to unpack all of it, whatever is selected.
+struct Position<'a> {
+    tracker: &'a ProgressTracker,
+    done: Cell<u64>,
+    size: u64,
+}
+
+impl Position<'_> {
+    fn advance(&self, bytes: u64) {
+        self.done.set(self.done.get().saturating_add(bytes));
+        self.tracker.set_archive_position(self.done.get(), self.size);
+    }
 }
 
 /// Called by UnRAR for every block of unpacked data. Returning -1 stops the operation.
@@ -252,6 +280,9 @@ fn receive(
         None => sink.tracker.inc_bytes(data.len() as u64),
     }
     sink.written += data.len() as u64;
+    if let Some(position) = sink.position {
+        position.advance(data.len() as u64);
+    }
     0
 }
 
@@ -485,43 +516,70 @@ pub fn extract_rar(
     let _cleanup = TempCleanup(tmp);
 
     // Header-only pass for the totals. It reads no file data, so it is cheap.
-    let listing = list_rar(&effective_path, password);
-    if let Ok(listing) = &listing {
-        ex.tracker.set_totals(listing.entry_count as u64, listing.total_uncompressed);
+    let (mut files, mut bytes, mut all_bytes) = (0, 0u64, 0u64);
+    let (mut solid, mut encrypted) = (false, false);
+    let counted = walk_rar_archive(&effective_path, password, sys::RAR_OM_LIST, |handle, meta| {
+        ex.cancel.check()?;
+        solid = meta.archive_flags & sys::ROADF_SOLID != 0;
+        encrypted |= meta.encrypted;
+        // The size of a link is not that of data in the archive.
+        let size = if meta.is_dir || meta.redirect.is_some() { 0 } else { meta.size };
+        all_bytes = all_bytes.saturating_add(size);
+        let is_wanted = normalize_archive_entry_path(&meta.raw_name)
+            .is_ok_and(|norm| !norm.is_empty() && matches_selection(&norm, selected));
+        if is_wanted && !meta.is_dir {
+            files += 1;
+            bytes = bytes.saturating_add(size);
+        }
+        skip_entry(handle).map(|()| true)
+    });
+    if counted.is_ok() {
+        ex.tracker.set_totals(files, bytes);
     }
-    if listing.map_or(true, |listing| listing.entries.iter().any(|e| e.encrypted)) {
+    if counted.is_err() || encrypted {
         check_password(&effective_path, password, selected, ex.cancel)?;
     }
 
+    let position = Position { tracker: ex.tracker, done: Cell::new(0), size: all_bytes };
+    let position = solid.then_some(&position);
+    let not_counted = ProgressTracker::noop("skip");
+    // In a solid archive, skipping would unpack an entry too, but without a way to cancel.
+    let pass_over = |handle, meta: &RarEntryMeta| {
+        if !solid || meta.is_dir || meta.is_rest {
+            return skip_entry(handle).map(|()| true);
+        }
+        let mut sink = StreamSink::new(&not_counted, ex.cancel, None);
+        sink.position = position;
+        process_entry(handle, &mut sink).map(|()| true)
+    };
     walk_rar_archive(&effective_path, password, sys::RAR_OM_EXTRACT, |handle, meta| {
         ex.cancel.check()?;
         let norm = normalize_archive_entry_path(&meta.raw_name)?;
         if norm.is_empty() || !matches_selection(&norm, selected) {
-            return skip_entry(handle).map(|()| true);
+            return pass_over(handle, meta);
         }
         if let Some(redirect) = &meta.redirect {
             add_redirect(ex, &meta.raw_name, redirect)?;
-            return skip_entry(handle).map(|()| true);
+            return pass_over(handle, meta);
         }
         if meta.is_dir {
             ex.dir(&meta.raw_name, meta.details)?;
-            return skip_entry(handle).map(|()| true);
+            return pass_over(handle, meta);
         }
         let Some(out) = ex.file(&meta.raw_name, meta.details)? else {
-            return skip_entry(handle).map(|()| true);
+            return pass_over(handle, meta);
         };
-        let mut sink = StreamSink {
-            tracker: ex.tracker,
-            cancel: ex.cancel,
-            writer: Some(out),
-            written: 0,
-            failed: None,
-            panicked: None,
-        };
+        let mut sink = StreamSink::new(ex.tracker, ex.cancel, Some(out));
+        sink.position = position;
         process_entry(handle, &mut sink)?;
         sink.writer.map_or(Ok(()), OutFile::commit)?;
         Ok(true)
-    })
+    })?;
+    if solid {
+        // The sizes in the headers can be wrong.
+        ex.tracker.set_archive_position(1, 1);
+    }
+    Ok(())
 }
 
 /// An encrypted entry, as its header describes it.
@@ -660,14 +718,7 @@ fn test_entries(
             goes_on = meta.goes_on;
             skip_entry(handle)?;
         } else {
-            let mut sink = StreamSink {
-                tracker: &tracker,
-                cancel,
-                writer: None,
-                written: 0,
-                failed: None,
-                panicked: None,
-            };
+            let mut sink = StreamSink::new(&tracker, cancel, None);
             match unpack_entry(handle, &mut sink)? {
                 sys::ERAR_SUCCESS => {}
                 // The older format cannot tell a wrong password from damage. RAR 5 can.
@@ -727,14 +778,7 @@ pub fn test_rar(
         if meta.is_dir {
             return skip_entry(handle).map(|()| true);
         }
-        let mut sink = StreamSink {
-            tracker,
-            cancel,
-            writer: None,
-            written: 0,
-            failed: None,
-            panicked: None,
-        };
+        let mut sink = StreamSink::new(tracker, cancel, None);
         process_entry(handle, &mut sink)?;
         bytes = bytes.saturating_add(sink.written);
         tested += 1;
@@ -761,6 +805,14 @@ pub fn preview_rar(
     let target_norm = normalize_archive_entry_path(entry_path)?;
     let (_vol_set, effective_path, tmp) = prepare_rar_source(archive_path)?;
     let _cleanup = TempCleanup(tmp);
+    // Like when extracting, the last entry of a name wins.
+    let mut left = 0;
+    walk_rar_archive(&effective_path, password, sys::RAR_OM_LIST, |handle, meta| {
+        let is_named =
+            normalize_archive_entry_path(&meta.raw_name).is_ok_and(|norm| norm == target_norm);
+        left += usize::from(is_named && !meta.is_dir);
+        skip_entry(handle).map(|()| true)
+    })?;
     let mut cursor = match password {
         Some(pw) => Archive::with_password(&effective_path, pw).open_for_processing(),
         None => Archive::new(&effective_path).open_for_processing(),
@@ -773,10 +825,15 @@ pub fn preview_rar(
     while let Some(header) = cursor.read_header().map_err(|e| map_header_error(e, locked, is_first))? {
         let entry = header.entry();
         let raw_name = entry.filename.to_string_lossy().into_owned();
-        let is_dir = entry.is_directory();
         let total = entry.unpacked_size;
-        if let Ok(norm) = normalize_archive_entry_path(&raw_name) {
-            if norm == target_norm && !is_dir {
+        if let Ok(norm) = normalize_archive_entry_path(&raw_name)
+            && norm == target_norm
+            && !entry.is_directory()
+            // The rest of an entry that was skipped.
+            && !entry.is_split_before()
+        {
+            left = left.saturating_sub(1);
+            if left == 0 {
                 if entry.is_encrypted() && password.is_none() {
                     return Err(RustyRarError::PasswordRequired);
                 }
@@ -895,14 +952,7 @@ mod tests {
         cancel.cancel();
         let result = walk_rar_archive(&path, None, sys::RAR_OM_EXTRACT, |handle, _| {
             let tracker = ProgressTracker::noop("check");
-            let mut sink = StreamSink {
-                tracker: &tracker,
-                cancel: &cancel,
-                writer: None,
-                written: 0,
-                failed: None,
-                panicked: None,
-            };
+            let mut sink = StreamSink::new(&tracker, &cancel, None);
             unpack_entry(handle, &mut sink).map(|_| true)
         });
         assert!(matches!(result, Err(RustyRarError::Cancelled)), "{result:?}");

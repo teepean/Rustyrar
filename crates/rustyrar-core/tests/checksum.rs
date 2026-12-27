@@ -160,7 +160,11 @@ fn a_link_is_followed_only_as_an_input_and_to_a_file() {
     let result = sums(&[fx.path("to a")]).unwrap();
     assert_eq!((&result[0].path, result[0].size), (&fx.path("to a"), 3));
     assert_eq!(result[0].values[0].1, "352441C2");
-    assert_error_names(&[fx.path("to d")], &fx.path("to d"), "link to a folder");
+    for link in ["to d", "to d/", "to d//"] {
+        assert_error_names(&[fx.path(link)], &fx.path(link), "link to a folder");
+    }
+    // A real folder may end with a slash.
+    assert_eq!(listed(&[fx.path("d/")]), [fx.path("d/a")]);
     assert_error_names(&[fx.path("broken")], &fx.path("broken"), "cannot read");
     assert_error_names(&[fx.path("to p")], &fx.path("to p"), "not a regular file");
 }

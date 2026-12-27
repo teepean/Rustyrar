@@ -89,7 +89,9 @@ fn find_files(
         if !meta.is_dir() {
             return Err(not_a_regular_file(path));
         }
-        if fs::symlink_metadata(path).map_err(failed)?.is_symlink() {
+        // With a slash at the end, the system would follow the link.
+        let without_slash = path.components().as_path();
+        if fs::symlink_metadata(without_slash).map_err(failed)?.is_symlink() {
             return Err(RustyRarError::InvalidInput(format!(
                 "'{}' is a link to a folder, and only links to files are followed",
                 path.display()

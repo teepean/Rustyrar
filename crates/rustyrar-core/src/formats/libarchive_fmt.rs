@@ -1617,26 +1617,42 @@ pub fn preview(
 
     let latin1 = format == ArchiveFormat::Lha && scan(job)?.latin1;
     let name = normalize_archive_entry_path(entry_path)?;
-    let mut wanted = name.clone();
+    let is_named = |item: &Item, name: &str| {
+        !matches!(item.kind, Kind::Dir)
+            && normalize_archive_entry_path(&item.name).is_ok_and(|n| n == name)
+    };
+    // Like when extracting, the last entry of a name wins.
+    let mut found = None;
+    let mut link = None;
     let mut reader = Reader::open(job, latin1)?;
     while let Some(item) = reader.next()? {
-        let is_wanted = normalize_archive_entry_path(&item.name).is_ok_and(|n| n == wanted);
-        if !is_wanted || matches!(item.kind, Kind::Dir) {
-            continue;
-        }
-        if let (ArchiveFormat::Iso, Kind::Hardlink(target)) = (format, &item.kind) {
-            // The data is with the file that it leads to, which came before.
-            wanted = normalize_archive_entry_path(target)?;
-            reader = Reader::open(job, latin1)?;
+        if !is_named(&item, &name) {
             continue;
         }
         check_method(format, &item)?;
+        buf.clear();
         if let Kind::File = item.kind {
             reader.data(&item).take(limit).read_to_end(&mut buf).map_err(from_io)?;
         }
-        return Ok(build_preview(&name, &buf, item.size.unwrap_or(0)));
+        found = Some(item.size.unwrap_or(0));
+        link = match item.kind {
+            Kind::Hardlink(target) if format == ArchiveFormat::Iso => Some(target),
+            _ => None,
+        };
     }
-    Err(RustyRarError::EntryNotFound(entry_path.to_owned()))
+    if let Some(target) = link {
+        // The data is with the file that it leads to.
+        let target = normalize_archive_entry_path(&target)?;
+        let mut reader = Reader::open(job, latin1)?;
+        while let Some(item) = reader.next()? {
+            if is_named(&item, &target) && matches!(item.kind, Kind::File) {
+                reader.data(&item).take(limit).read_to_end(&mut buf).map_err(from_io)?;
+                break;
+            }
+        }
+    }
+    let size = found.ok_or_else(|| RustyRarError::EntryNotFound(entry_path.to_owned()))?;
+    Ok(build_preview(&name, &buf, size))
 }
 
 #[cfg(test)]

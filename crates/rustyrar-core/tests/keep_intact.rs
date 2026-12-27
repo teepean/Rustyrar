@@ -4,7 +4,7 @@
 use rustyrar_core::extract_out::ConflictHandler;
 use rustyrar_core::{
     ArchiveFormat, CancelToken, CompressionLevel, ConflictChoice, CreateOptions, ExtractOptions,
-    ExtractTarget, OperationSummary, ProgressTracker, RustyRarError, create_archive,
+    ExtractTarget, OperationSummary, ProgressEvent, ProgressTracker, RustyRarError, create_archive,
     extract_archive_with, list_archive, preview_entry, test_archive,
 };
 use std::fs::{self, File};
@@ -12,7 +12,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
@@ -1945,4 +1945,107 @@ fn testing_a_rar_waits_while_paused() {
         assert_eq!(done, at.load(Ordering::SeqCst), "went on while paused");
         assert!(test.join().unwrap().unwrap().ok);
     });
+}
+
+#[test]
+fn the_preview_of_a_rar_shows_the_last_entry_of_a_name() {
+    let fx = Fixture::new();
+    let entries = [
+        RarEntry::file("a", b"first"),
+        RarEntry::file("a", b"second"),
+        RarEntry::file("b", b"other"),
+        RarEntry::file("./a", b"last"),
+        RarEntry { attr: 0o040755, ..RarEntry::file("a", b"") },
+        RarEntry::file("c", b"other"),
+    ];
+    for flags in [0, 4] {
+        let archive = fx.write("t.rar", &rar5_with(flags, &entries));
+        let preview = format!("{:?}", preview_entry(&archive, "a", None).unwrap());
+        assert!(preview.contains("\"last\""), "{preview}");
+    }
+    // The entry goes on in the second volume, where it is not another one.
+    let main = |number: &[u8]| [&[1, 0, 1 | if number.is_empty() { 0 } else { 2 }], number].concat();
+    let part = |split, data| RarEntry { split, ..RarEntry::file("a", data) };
+    let first = [RarEntry::file("a", b"first"), part(16, b"last")];
+    let archive = fx.write("v.part1.rar", &rar5_volume(&main(&[]), &first, 1));
+    fx.write("v.part2.rar", &rar5_volume(&main(&[1]), &[part(8, b"last")], 0));
+    let preview = format!("{:?}", preview_entry(&archive, "a", None).unwrap());
+    assert!(preview.contains("\"last\""), "{preview}");
+}
+
+/// Calls `on_event` with every event, and lets the next one come after the next block.
+fn every_event(on_event: impl Fn(&ProgressEvent) + Send + Sync + 'static) -> ProgressTracker {
+    let gap = Duration::from_millis(70);
+    let tracker = ProgressTracker::new("test", 0, 0, move |event| {
+        on_event(&event);
+        if event.percent < 50.0 {
+            std::thread::sleep(gap);
+        }
+    });
+    std::thread::sleep(gap);
+    tracker
+}
+
+#[test]
+fn progress_of_a_rar_counts_what_is_selected() {
+    let fx = Fixture::new();
+    let (large, small) = (vec![7u8; 16 << 20], vec![8u8; 1 << 20]);
+    let entries = [
+        RarEntry::file("large", &large),
+        RarEntry::file("small", &small),
+        RarEntry::file("other", &small),
+    ];
+    for solid in [false, true] {
+        let archive = fx.write("t.rar", &rar5_with(if solid { 4 } else { 0 }, &entries));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        let tracker = every_event(move |event| seen.lock().unwrap().push(event.clone()));
+        let mut opts = fx.opts(&archive, None);
+        opts.selected_entries = vec!["small".to_owned()];
+        let summary =
+            extract_archive_with(&opts, 1, &tracker, &CancelToken::new(), None).unwrap();
+        assert_eq!((summary.files_processed, summary.bytes_processed), (1, 1 << 20));
+        let events = events.lock().unwrap();
+        let last = events.last().unwrap();
+        assert_eq!((last.files_done, last.files_total), (1, 1), "solid: {solid}");
+        assert_eq!((last.bytes_done, last.bytes_total), (1 << 20, 1 << 20), "solid: {solid}");
+        assert_eq!(last.percent, 100.0);
+        // The library has to unpack the large file too, and that shows.
+        let moved = events.iter().any(|e| e.bytes_done == 0 && e.percent > 0.0 && e.percent < 95.0);
+        assert_eq!(moved, solid);
+        assert!(events.windows(2).all(|pair| pair[0].percent <= pair[1].percent));
+    }
+}
+
+#[test]
+fn an_unwanted_entry_of_a_solid_rar_can_be_paused_and_cancelled() {
+    let fx = Fixture::new();
+    let large = vec![7u8; 32 << 20];
+    let entries = [RarEntry::file("large", &large), RarEntry::file("small", b"text")];
+    let archive = fx.write("t.rar", &rar5_with(4, &entries));
+    let mut opts = fx.opts(&archive, None);
+    opts.selected_entries = vec!["small".to_owned()];
+    let cancel = CancelToken::new();
+    let token = cancel.clone();
+    let tracker = every_event(move |event| {
+        // More than all of the small file.
+        if event.percent > 1.0 && event.percent < 90.0 {
+            token.pause();
+        }
+    });
+    std::thread::scope(|scope| {
+        let job = scope.spawn(|| extract_archive_with(&opts, 1, &tracker, &cancel, None));
+        while !cancel.is_paused() && !job.is_finished() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!job.is_finished(), "it went on while paused");
+        let percent = tracker.snapshot().percent;
+        assert!(percent > 1.0 && percent < 90.0, "{percent}");
+        cancel.cancel();
+        let result = job.join().unwrap();
+        assert!(matches!(result, Err(RustyRarError::Cancelled)), "{result:?}");
+        assert_eq!(tracker.snapshot().percent, percent, "it went on after the cancel");
+    });
+    assert!(!fx.out().exists());
 }

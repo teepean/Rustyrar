@@ -636,6 +636,8 @@ fn read_tar_entry_preview<R: Read>(
 ) -> Result<PreviewContent, RustyRarError> {
     let target_norm = normalize_archive_entry_path(target_path)?;
     let mut archive = Archive::new(reader);
+    // Like when extracting, the last entry of a name wins, so all of the archive is read.
+    let mut found = None;
     for entry_res in archive.entries()? {
         let mut entry = entry_res?;
         let (raw_path, sparse) = name_of(&mut entry)?;
@@ -645,11 +647,13 @@ fn read_tar_entry_preview<R: Read>(
                 let mut buf = Vec::new();
                 let content = tar_sparse::content(&mut entry, sparse, &norm)?;
                 content.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
-                return Ok(build_preview(&norm, &buf, total));
+                found = Some((buf, total));
             }
         }
     }
-    Err(RustyRarError::EntryNotFound(target_path.to_owned()))
+    let (buf, total) =
+        found.ok_or_else(|| RustyRarError::EntryNotFound(target_path.to_owned()))?;
+    Ok(build_preview(&target_norm, &buf, total))
 }
 
 fn gzip_inner_name(path: &Path) -> String {

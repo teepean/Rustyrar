@@ -558,41 +558,45 @@ pub fn preview_zip(
     let vol_set = resolve_volume_set(archive_path)?;
     let mut archive = ZipArchive::new(BufReader::new(MultiVolumeReader::open(&vol_set)?))?;
 
+    // Like when extracting, the last entry of a name wins, and the place in the index of the archive
+    // tells the order. A file goes before a folder.
+    let mut last: Option<((bool, u64), usize)> = None;
     for i in 0..archive.len() {
         let name_matches = matches!(
             archive.name_for_index(i),
             Some(Ok(n)) if normalize_archive_entry_path(n.as_ref()).is_ok_and(|norm| norm == target_norm)
         );
-        if !name_matches {
-            continue;
+        if name_matches {
+            let entry = archive.by_index_data(i)?;
+            last = last.max(Some(((!entry.is_dir(), entry.central_header_start()), i)));
         }
-        let entry = if let Some(pw) = password {
-            archive
-                .by_index_decrypt(i, pw.as_bytes())
-                .map_err(map_zip_decrypt_error)?
-        } else {
-            match archive.by_index(i) {
-                Ok(e) => e,
-                Err(zip::result::ZipError::UnsupportedArchive(_)) => {
-                    return Err(RustyRarError::PasswordRequired);
-                }
-                Err(e) => return Err(e.into()),
-            }
-        };
-
-        if entry.is_dir() {
-            return Err(RustyRarError::InvalidInput(
-                "cannot preview a directory entry".to_owned(),
-            ));
-        }
-
-        let total = entry.size();
-        let mut buf = Vec::new();
-        entry.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
-        return Ok(build_preview(&target_norm, &buf, total));
+    }
+    let Some(((is_file, _), i)) = last else {
+        return Err(RustyRarError::EntryNotFound(entry_path.to_owned()));
+    };
+    if !is_file {
+        return Err(RustyRarError::InvalidInput(
+            "cannot preview a directory entry".to_owned(),
+        ));
     }
 
-    Err(RustyRarError::EntryNotFound(entry_path.to_owned()))
+    let entry = if let Some(pw) = password {
+        archive
+            .by_index_decrypt(i, pw.as_bytes())
+            .map_err(map_zip_decrypt_error)?
+    } else {
+        match archive.by_index(i) {
+            Ok(e) => e,
+            Err(zip::result::ZipError::UnsupportedArchive(_)) => {
+                return Err(RustyRarError::PasswordRequired);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let total = entry.size();
+    let mut buf = Vec::new();
+    entry.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
+    Ok(build_preview(&target_norm, &buf, total))
 }
 
 fn map_zip_decrypt_error(err: zip::result::ZipError) -> RustyRarError {

@@ -95,7 +95,8 @@ pub struct ProgressTracker {
     bytes_done: AtomicU64,
     bytes_total: AtomicU64,
     /// How much of the archive was read, and its size. Used for formats that do not say how much
-    /// data they hold; 0 for the others.
+    /// data they hold, and for solid RAR archives, where entries that are not wanted have to be
+    /// unpacked too; 0 for the others.
     archive_read: AtomicU64,
     archive_size: AtomicU64,
     last_emit_ms: AtomicU64,
@@ -145,7 +146,6 @@ impl ProgressTracker {
     }
 
     /// Measure the progress by the position in the archive.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn set_archive_position(&self, read: u64, size: u64) {
         self.archive_read.store(read, Ordering::Relaxed);
         self.archive_size.store(size, Ordering::Relaxed);

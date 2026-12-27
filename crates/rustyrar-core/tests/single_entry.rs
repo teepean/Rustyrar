@@ -3,8 +3,8 @@
 
 use rustyrar_core::{
     ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, ExtractOptions, ExtractTarget,
-    ExtractedEntry, ProgressTracker, RustyRarError, SevenZAdvanced, create_archive, extract_archive,
-    extract_entry_to, list_archive, sevenz_defaults,
+    ExtractedEntry, PreviewContent, ProgressTracker, RustyRarError, SevenZAdvanced, create_archive,
+    extract_archive, extract_entry_to, list_archive, preview_entry, sevenz_defaults,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -12,6 +12,8 @@ use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
@@ -626,6 +628,8 @@ fn the_last_entry_of_a_name_wins() {
     let text = bytes.iter().map(|b| char::from(*b)).collect::<String>().replace("e/a", "d/a");
     let zip = fx.write("t.zip", &text.chars().map(|c| c as u8).collect::<Vec<u8>>());
     for archive in [tar, zip] {
+        let preview = preview_entry(&archive, "d/a", None).unwrap();
+        assert!(matches!(&preview, PreviewContent::Text { text, .. } if text == "third"), "{preview:?}");
         for _ in 0..5 {
             let fx = Fixture::new();
             let path = fx.one(&archive, "d/a", None).unwrap();
@@ -769,4 +773,48 @@ fn cancel_leaves_nothing() {
     let result = extract_entry_to(&archive, "a", None, &fx.path("out"), &tracker, &cancel);
     assert!(matches!(result, Err(RustyRarError::Cancelled)), "{result:?}");
     assert!(!fx.path("out").exists());
+}
+
+/// Both the solid 7Z, where another file has to be unpacked first, and the TAR are cancelled when
+/// a part of the entry is on the disk.
+#[test]
+fn cancel_while_writing_leaves_nothing() {
+    const LEN: usize = 8 << 20;
+    let fx = Fixture::new();
+    let inputs = vec![fx.write("a", &[1; 100_000]), fx.write("b", &vec![2; LEN])];
+    for format in [ArchiveFormat::SevenZ, ArchiveFormat::Tar] {
+        let defaults = sevenz_defaults(CompressionLevel::Fast, 1 << 30);
+        let solid = SevenZAdvanced { solid_block_size: 1 << 30, ..defaults };
+        let name = format!("t.{}", format.extension());
+        let archive = fx.pack_inputs(&name, format, inputs.clone(), None, Some(solid));
+        if format == ArchiveFormat::SevenZ {
+            let mut file = File::open(&archive).unwrap();
+            let header = sevenz_rust2::Archive::read(&mut file, &sevenz_rust2::Password::empty());
+            assert_eq!(header.unwrap().blocks.len(), 1);
+        }
+
+        let cancel = CancelToken::new();
+        // How much was done, and how large the temporary file was.
+        let (at, on_disk) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let (done, size, token, out) = (at.clone(), on_disk.clone(), cancel.clone(), fx.path("out"));
+        // Progress is reported at most every 60 ms.
+        let gap = Duration::from_millis(70);
+        let tracker = ProgressTracker::new("extract", 0, 0, move |event| {
+            std::thread::sleep(gap);
+            // The first piece can still be in the buffer.
+            if event.bytes_done >= 1 << 16 && !token.is_cancelled() {
+                let files = fs::read_dir(&out).unwrap().map(|e| e.unwrap().metadata().unwrap().len());
+                size.store(files.sum(), Ordering::SeqCst);
+                done.store(event.bytes_done, Ordering::SeqCst);
+                token.cancel();
+            }
+        });
+        std::thread::sleep(gap);
+        let result = extract_entry_to(&archive, "b", None, &fx.path("out"), &tracker, &cancel);
+        let at = at.load(Ordering::SeqCst);
+        assert!(at > 0 && at < LEN as u64, "{name}: cancelled at {at}");
+        assert!(on_disk.load(Ordering::SeqCst) > 0, "{name}: nothing was written yet");
+        assert!(matches!(result, Err(RustyRarError::Cancelled)), "{name}: {result:?}");
+        assert!(!fx.path("out").exists(), "{name}: {:?}", fx.out());
+    }
 }
