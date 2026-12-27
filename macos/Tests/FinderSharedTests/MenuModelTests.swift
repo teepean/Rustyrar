@@ -1,4 +1,4 @@
-import FinderShared
+@testable import FinderShared
 import XCTest
 
 private func file(_ path: String) -> URL { URL(fileURLWithPath: path, isDirectory: false) }
@@ -163,14 +163,18 @@ final class MenuModelTests: XCTestCase {
         ] + compressItems("holiday") + [checksumMenu])
     }
 
-    func testExtractFolderNameDropsTheWholeSuffix() {
-        let cases = [
-            "a.tar.gz": "a", "b.part1.rar": "b", "c.7z.001": "c", "d.r00": "d", "e.TAR.XZ": "e",
-            "f.v2.zip": "f.v2", "g.tbz2": "g", "h.zstd": "h", "data.001": "data",
-        ]
-        for (name, stem) in cases {
-            XCTAssertTrue(titles(menu([file("/a/\(name)")])).contains("Extract to \"\(stem)/\""), name)
+    /// The same pairs as the engine's `archive_folder_stem` is tested with.
+    func testExtractFolderNameDropsTheWholeSuffix() throws {
+        let fixture = URL(fileURLWithPath: #filePath)
+            .appendingPathComponent("../../../../crates/rustyrar-core/tests/fixtures/folder_names.json")
+            .standardized
+        let cases = try JSONDecoder().decode([[String]].self, from: Data(contentsOf: fixture))
+        XCTAssertFalse(cases.isEmpty)
+        for pair in cases {
+            let found = archiveFolderStem(file("/a/\(pair[0])"))
+            XCTAssertEqual(Array(found.utf8), Array(pair[1].utf8), "\(pair[0].debugDescription): \(found.debugDescription)")
         }
+        XCTAssertTrue(titles(menu([file("/a/...zip")])).contains("Extract to \"archive/\""))
     }
 
     func testTitlesReplaceControlCharacters() {

@@ -64,6 +64,7 @@ final class RequestTests: XCTestCase {
             "rustyrar://run?cmd=open&cmd=open&\(p)",
             "rustyrar://run?cmd=open&token=a&token=a&\(p)",
             "rustyrar://run?cmd=open&token&\(p)",
+            "rustyrar://run?cmd=open&token=&\(p)",
             "rustyrar://run?cmd=checksum&kind=md5&kind=md5&\(p)",
             "rustyrar://run?cmd=checksum&kind=crc64&\(p)",
             "rustyrar://run?cmd=open&kind=md5&\(p)",

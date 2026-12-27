@@ -51,7 +51,7 @@ public struct FinderRequest: Equatable {
             case "kind" where checksum == nil:
                 guard let known = ChecksumKind(rawValue: value) else { return nil }
                 checksum = known
-            case "token" where token == nil:
+            case "token" where token == nil && !value.isEmpty:
                 token = value
             case "p":
                 guard let path = decodePath(value) else { return nil }

@@ -43,6 +43,15 @@ final class NamingTests: XCTestCase {
         XCTAssertEqual(baseName(["/x/: "], folders: ["/x/: "]), "- ")
     }
 
+    /// A `:` or a dot followed by a combining mark or joiner is one `Character` with it.
+    func testSeparatorsAndLeadingDotsAreFoundInsideCharacters() {
+        func scalars(_ string: String) -> [Unicode.Scalar] { Array(string.unicodeScalars) }
+        XCTAssertEqual(scalars(baseName(["/x/a:\u{301}b.txt"])), scalars("a-\u{301}b"))
+        XCTAssertEqual(scalars(baseName(["/x/a:\u{200D}b.txt"])), scalars("a-\u{200D}b"))
+        XCTAssertEqual(scalars(baseName(["/x/.\u{301}env"])), scalars("\u{301}env"))
+        XCTAssertEqual(scalars(baseName(["/x/.\u{200D}env"])), scalars("\u{200D}env"))
+    }
+
     func testVeryLongNamesLeaveRoomForASuffix() {
         let long = baseName(["/x/" + String(repeating: "ä", count: 127)])
         XCTAssertLessThanOrEqual(long.utf8.count, 240)

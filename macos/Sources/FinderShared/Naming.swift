@@ -16,15 +16,26 @@ public func isArchive(_ url: URL) -> Bool {
     return (archiveSuffixes + [".zstd", ".001", ".r00"]).contains { name.hasSuffix($0) && name.count > $0.count }
 }
 
-/// The folder for "Extract to": the name without its whole suffix, as the engine's
-/// `archive_folder_stem` gives it.
+/// The folder for "Extract to": the name without its whole suffix. A copy of the engine's
+/// `archive_folder_stem`, tested with the same names.
 func archiveFolderStem(_ url: URL) -> String {
     let name = stripVolumeSuffix(url.lastPathComponent)
-    let lower = name.lowercased()
-    if let suffix = archiveSuffixes.first(where: { lower.hasSuffix($0) && name.count > $0.count }) {
-        return String(name.dropLast(suffix.count))
+    // Bytes, not `Character`s, as in the engine.
+    let lower = name.utf8.map { (65...90).contains($0) ? $0 + 32 : $0 }
+    var stem: String
+    if let suffix = archiveSuffixes.first(where: { lower.count > $0.utf8.count && lower.suffix($0.utf8.count).elementsEqual($0.utf8) }) {
+        stem = String(decoding: name.utf8.dropLast(suffix.utf8.count), as: UTF8.self)
+    } else {
+        // Rust's `file_stem`: cut at the last dot, unless that is the first character.
+        // (`deletingPathExtension` keeps an "extension" with a space in it.)
+        let scalars = name.unicodeScalars
+        if let dot = scalars.lastIndex(of: "."), dot != scalars.startIndex {
+            stem = String(scalars[..<dot])
+        } else {
+            stem = name
+        }
     }
-    return (name as NSString).deletingPathExtension
+    return ["", ".", ".."].contains(stem) || stem.utf8.contains(UInt8(ascii: "/")) ? "archive" : stem
 }
 
 /// `a.7z.001` is `a.7z`; `a.part2.rar` and `a.r00` are `a.rar`.
@@ -33,10 +44,11 @@ private func stripVolumeSuffix(_ name: String) -> String {
         guard let match = name.range(of: pattern, options: [.regularExpression, .caseInsensitive]) else { return nil }
         return name.replacingCharacters(in: match, with: template)
     }
-    // Part numbers start at 1, except in the old `.r00` names.
-    return replacing("(?<=.)\\.(?=[0-9]{3,6}$)(?!0+$)[0-9]+$", with: "")
-        ?? replacing("(?<=.)\\.part(?!0+\\.)[0-9]{1,6}(?=\\.rar$)", with: "")
-        ?? replacing("(?<=.)\\.r[0-9]{2,3}$", with: ".rar")
+    // `(?s)` lets "." match a line break, and `\z` is the very end: `$` also matches before a last
+    // line break. Part numbers start at 1, except in the old `.r00` names.
+    return replacing("(?s)(?<=.)\\.(?=[0-9]{3,6}\\z)(?!0+\\z)[0-9]+\\z", with: "")
+        ?? replacing("(?s)(?<=.)\\.part(?!0+\\.)[0-9]{1,6}(?=\\.rar\\z)", with: "")
+        ?? replacing("(?s)(?<=.)\\.r[0-9]{2,3}\\z", with: ".rar")
         ?? name
 }
 
@@ -55,7 +67,12 @@ public func archiveBaseName(for urls: [URL], isDirectory: (URL) -> Bool) -> Stri
     }
     // The top folder of the startup disk is called "/".
     name = name == "/" ? "" : withoutLeadingDots(name)
-    name = String(name.map { $0 == "/" || $0 == ":" ? "-" : $0 })
+    // Scalars: a `:` and a following combining mark are one `Character`.
+    var scalars = String.UnicodeScalarView()
+    for scalar in name.unicodeScalars {
+        scalars.append(scalar == "/" || scalar == ":" ? "-" : scalar)
+    }
+    name = String(scalars)
     // A file name can have 255 bytes, and the extension and a number must still fit.
     while name.utf8.count > 240 {
         name.removeLast()
@@ -64,7 +81,7 @@ public func archiveBaseName(for urls: [URL], isDirectory: (URL) -> Bool) -> Stri
 }
 
 private func withoutLeadingDots(_ name: String) -> String {
-    String(name.drop { $0 == "." })
+    String(name.unicodeScalars.drop { $0 == "." })
 }
 
 /// `directory/name`, or with " 2", " 3" and so on before the extension if that exists.
