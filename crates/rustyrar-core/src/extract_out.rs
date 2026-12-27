@@ -81,16 +81,19 @@ struct Dir {
     meta: EntryMeta,
 }
 
+#[derive(Clone)]
 struct NewFile {
     path: PathBuf,
+    id: FileId,
     /// These show a change by someone else, also where an identity can be used again.
     len: u64,
     modified: Option<SystemTime>,
 }
 
 struct SetAside {
-    link: NewFile,
-    link_id: FileId,
+    path: PathBuf,
+    /// `None` until the link is in place.
+    link: Option<NewFile>,
     old: TempPath,
 }
 
@@ -135,28 +138,29 @@ enum Decision {
     Skip,
 }
 
-/// Where an entry ended up.
-struct Landed {
-    path: PathBuf,
-    id: FileId,
-}
-
-/// Identifies a file whatever the case or accents of the name used to reach it.
-#[cfg(unix)]
+/// Identifies a file whatever the case or accents of the name used to reach it. A path does not
+/// survive a rename, and a file that replaces another one gets the same.
+#[cfg(all(unix, not(path_ids)))]
 type FileId = (u64, u64);
-#[cfg(not(unix))]
+#[cfg(any(not(unix), path_ids))]
 type FileId = PathBuf;
 
-#[cfg(unix)]
+#[cfg(all(unix, not(path_ids)))]
 fn file_id(_path: &Path, meta: &fs::Metadata) -> io::Result<FileId> {
     use std::os::unix::fs::MetadataExt;
     Ok((meta.dev(), meta.ino()))
 }
 
-/// The resolved path has the name as it is on disk.
-#[cfg(not(unix))]
-fn file_id(path: &Path, _meta: &fs::Metadata) -> io::Result<FileId> {
-    fs::canonicalize(path)
+/// The resolved path has the name as it is on disk. A link is not followed, so its own name is
+/// compared without case.
+#[cfg(any(not(unix), path_ids))]
+fn file_id(path: &Path, meta: &fs::Metadata) -> io::Result<FileId> {
+    match path.file_name() {
+        Some(name) if meta.is_symlink() => {
+            Ok(fs::canonicalize(parent_of(path))?.join(name.to_string_lossy().to_lowercase()))
+        }
+        _ => fs::canonicalize(path),
+    }
 }
 
 fn id_of(path: &Path) -> io::Result<FileId> {
@@ -178,20 +182,19 @@ impl State {
     }
 
     /// Note a file or link that was put in place. `replaced` is what had the name before.
-    fn add_file(&mut self, path: &Path, replaced: Option<&Existing>) -> io::Result<FileId> {
-        let meta = fs::symlink_metadata(path)?;
-        let id = file_id(path, &meta)?;
+    fn add_file(&mut self, path: &Path, replaced: Option<&Existing>) -> io::Result<NewFile> {
+        let file = NewFile::read(path)?;
         // The name was free before this extraction if one of its own new files was replaced.
         // That file may have had another spelling, so see which of its names leads here now.
         let is_new = replaced.is_none_or(|old| {
             let names = self.new_files.get(&old.id).map_or(&[][..], Vec::as_slice);
-            names.iter().any(|f| id_of(&f.path).is_ok_and(|now| now == id))
+            names.iter().any(|f| id_of(&f.path).is_ok_and(|now| now == file.id))
         });
         if is_new {
-            self.new_files.entry(id.clone()).or_default().push(NewFile::new(path, &meta));
+            self.new_files.entry(file.id.clone()).or_default().push(file.clone());
         }
-        self.written.insert(id.clone());
-        Ok(id)
+        self.written.insert(file.id.clone());
+        Ok(file)
     }
 
     fn skip(&mut self, name: &str, reason: impl Into<String>) {
@@ -506,7 +509,7 @@ impl<'a> Extractor<'a> {
         state: &mut State,
         slot: &Slot,
         mut temp: TempPath,
-    ) -> Result<Option<Landed>, RustyRarError> {
+    ) -> Result<Option<NewFile>, RustyRarError> {
         if state.placed.get(&slot.key).is_some_and(|p| p.seq > slot.seq) {
             return Ok(None);
         }
@@ -521,11 +524,9 @@ impl<'a> Extractor<'a> {
                             state.placed.retain(|_, p| p.id != existing.id);
                         }
                         if slot.is_link {
-                            let meta = fs::symlink_metadata(&temp)?;
-                            let link_id = file_id(&temp, &meta)?;
                             let old = move_aside(&path)?;
-                            let link = NewFile::new(&path, &meta);
-                            state.set_aside.push(SetAside { link, link_id, old });
+                            let path = path.clone();
+                            state.set_aside.push(SetAside { path, link: None, old });
                         }
                         replaced = Some(existing);
                     }
@@ -540,14 +541,20 @@ impl<'a> Extractor<'a> {
                 Some(back) => temp = back,
             }
         };
-        let id = state.add_file(&path, replaced.as_ref())?;
+        let landed = state.add_file(&path, replaced.as_ref())?;
+        if slot.is_link
+            && replaced.is_some()
+            && let Some(set_aside) = state.set_aside.last_mut()
+        {
+            set_aside.link = Some(landed.clone());
+        }
         let placed = Placed {
-            path: path.clone(),
-            id: id.clone(),
+            path,
+            id: landed.id.clone(),
             seq: slot.seq,
         };
         state.placed.insert(slot.key.clone(), placed);
-        Ok(Some(Landed { path, id }))
+        Ok(Some(landed))
     }
 
     /// Undo this extraction: put back what links replaced, then remove the new files and links,
@@ -568,19 +575,17 @@ impl<'a> Extractor<'a> {
             Err(_) => true, // A folder above the destination.
         };
         // A link can have replaced an earlier link, so the last one goes first.
-        for SetAside { link, link_id, old } in set_aside.into_iter().rev() {
-            let is_free = exists(&link.path).is_ok_and(|exists| !exists);
-            if is_reached(&link.path) && (is_free || link.is_unchanged(&link_id)) {
-                restore(old, &link.path);
+        for SetAside { path, link, old } in set_aside.into_iter().rev() {
+            let is_free = exists(&path).is_ok_and(|exists| !exists);
+            if is_reached(&path) && (is_free || link.is_some_and(|l| l.is_unchanged())) {
+                restore(old, &path);
             } else {
                 let _ = old.keep();
             }
         }
-        for (id, files) in new_files {
-            for file in files {
-                if is_reached(&file.path) && file.is_unchanged(&id) {
-                    let _ = fs::remove_file(&file.path);
-                }
+        for file in new_files.into_values().flatten() {
+            if is_reached(&file.path) && file.is_unchanged() {
+                let _ = fs::remove_file(&file.path);
             }
         }
         // Parents are made before what is in them.
@@ -645,13 +650,14 @@ impl<'a> Extractor<'a> {
         // an earlier link among them, so check again until nothing is removed.
         loop {
             let (escaping, safe): (Vec<_>, Vec<_>) =
-                created.into_iter().partition(|(_, landed)| self.leads_out(landed));
+                created.into_iter().partition(|(link, landed)| self.leads_out(link, landed));
             created = safe;
             if escaping.is_empty() {
                 break;
             }
             for (link, landed) in escaping.into_iter().rev() {
-                match state.set_aside.iter().position(|s| s.link_id == landed.id) {
+                // The last one, since several links can have had this path.
+                match state.set_aside.iter().rposition(|s| s.path == landed.path) {
                     Some(i) => restore(state.set_aside.remove(i).old, &landed.path),
                     None => fs::remove_file(&landed.path)?,
                 }
@@ -663,13 +669,16 @@ impl<'a> Extractor<'a> {
         Ok(())
     }
 
-    /// Whether a created link leads outside. False for one that a later link has replaced.
-    fn leads_out(&self, landed: &Landed) -> bool {
+    /// Whether a created link leads outside. False for one that a later link has replaced. Where
+    /// the identity is a path, only the target tells those two apart.
+    fn leads_out(&self, link: &Link, landed: &NewFile) -> bool {
         if !id_of(&landed.path).is_ok_and(|id| id == landed.id) {
             return false;
         }
-        !fs::read_link(&landed.path)
-            .is_ok_and(|target| self.stays_inside(parent_of(&landed.path), target))
+        fs::read_link(&landed.path).map_or(true, |target| {
+            target == Path::new(&link.target)
+                && !self.stays_inside(parent_of(&landed.path), target)
+        })
     }
 
     fn create_hardlink(&self, state: &mut State, link: &Link) -> Result<(), RustyRarError> {
@@ -702,7 +711,7 @@ impl<'a> Extractor<'a> {
         &self,
         state: &mut State,
         link: &Link,
-    ) -> Result<Option<Landed>, RustyRarError> {
+    ) -> Result<Option<NewFile>, RustyRarError> {
         let folder = parent_of(&link.slot.path);
         match temp_builder().make_in(folder, |p| make_symlink(&link.target, p)) {
             Ok(temp) => self.place(state, &link.slot, temp.into_temp_path()),
@@ -770,19 +779,19 @@ impl Drop for Extractor<'_> {
 }
 
 impl NewFile {
-    fn new(path: &Path, meta: &fs::Metadata) -> Self {
-        Self {
+    fn read(path: &Path) -> io::Result<Self> {
+        let meta = fs::symlink_metadata(path)?;
+        Ok(Self {
             path: path.to_path_buf(),
+            id: file_id(path, &meta)?,
             len: meta.len(),
             modified: meta.modified().ok(),
-        }
+        })
     }
 
-    fn is_unchanged(&self, id: &FileId) -> bool {
-        fs::symlink_metadata(&self.path).is_ok_and(|meta| {
-            meta.len() == self.len
-                && meta.modified().ok() == self.modified
-                && file_id(&self.path, &meta).is_ok_and(|now| now == *id)
+    fn is_unchanged(&self) -> bool {
+        Self::read(&self.path).is_ok_and(|now| {
+            now.id == self.id && now.len == self.len && now.modified == self.modified
         })
     }
 }

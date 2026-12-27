@@ -1,4 +1,4 @@
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::path::Path;
 
 use crate::formats::tar_fmt::GzReader;
@@ -120,7 +120,7 @@ fn gzip_holds_tar(vol_set: &VolumeSet) -> bool {
     let Ok(r) = MultiVolumeReader::open(vol_set) else {
         return false;
     };
-    let mut decoder = GzReader::new(BufReader::new(r));
+    let mut decoder = GzReader::new(r);
     let mut inner = [0u8; 265];
     read_exact_prefix(&mut decoder, &mut inner) && &inner[257..262] == b"ustar"
 }

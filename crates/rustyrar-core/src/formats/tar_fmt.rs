@@ -29,15 +29,19 @@ const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 pub(crate) struct GzReader<R> {
     /// `None` once the file has ended. The start of a later member is already read when it is
     /// recognised, so it is put back in front.
-    member: Option<GzDecoder<io::Chain<&'static [u8], R>>>,
+    member: Option<GzDecoder<io::Chain<&'static [u8], BufReader<Uninterrupted<R>>>>>,
+    /// The first error. It is given again if reading goes on, so that it cannot look like the end.
+    failed: Option<io::ErrorKind>,
     /// Whether data other than zeros was found after the last member.
     has_extra_data: bool,
 }
 
-impl<R: BufRead> GzReader<R> {
+impl<R: Read> GzReader<R> {
     pub fn new(reader: R) -> Self {
+        let reader = BufReader::new(Uninterrupted(reader));
         Self {
             member: Some(GzDecoder::new([].as_slice().chain(reader))),
+            failed: None,
             has_extra_data: false,
         }
     }
@@ -45,6 +49,17 @@ impl<R: BufRead> GzReader<R> {
     /// The date in the header of the current member.
     fn modified(&self) -> Option<SystemTime> {
         self.member.as_ref()?.header()?.mtime_as_datetime()
+    }
+
+    fn read_members(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while let Some(member) = &mut self.member {
+            let n = member.read(buf)?;
+            // At its end the checksum of the member was right.
+            if n > 0 || !self.next_member()? {
+                return Ok(n);
+            }
+        }
+        Ok(0)
     }
 
     /// Go to the next member. False if there is none.
@@ -78,19 +93,29 @@ impl<R: BufRead> GzReader<R> {
     }
 }
 
-impl<R: BufRead> Read for GzReader<R> {
+impl<R: Read> Read for GzReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(kind) = self.failed {
+            return Err(kind.into());
+        }
         if buf.is_empty() {
             return Ok(0);
         }
-        while let Some(member) = &mut self.member {
-            let n = member.read(buf)?;
-            // At its end the checksum of the member was right.
-            if n > 0 || !self.next_member()? {
-                return Ok(n);
+        self.read_members(buf).inspect_err(|e| self.failed = Some(e.kind()))
+    }
+}
+
+/// Repeats a read that a signal has interrupted. The steps of `GzReader` cannot be repeated.
+struct Uninterrupted<R>(R);
+
+impl<R: Read> Read for Uninterrupted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.0.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                result => return result,
             }
         }
-        Ok(0)
     }
 }
 
@@ -108,7 +133,7 @@ pub fn list_tar(path: &Path, format: ArchiveFormat) -> Result<ArchiveListing, Ru
     let entries = match format {
         ArchiveFormat::Tar => read_tar_entries(BufReader::new(MultiVolumeReader::open(&vol_set)?))?,
         ArchiveFormat::TarGz => {
-            read_tar_entries(GzReader::new(BufReader::new(MultiVolumeReader::open(&vol_set)?)))?
+            read_tar_entries(GzReader::new(MultiVolumeReader::open(&vol_set)?))?
         }
         ArchiveFormat::TarZst => {
             let dec =
@@ -288,7 +313,7 @@ pub fn extract_tar(
     ex: &Extractor<'_>,
 ) -> Result<(), RustyRarError> {
     let vol_set = resolve_volume_set(archive_path)?;
-    let reader = BufReader::new(MultiVolumeReader::open(&vol_set)?);
+    let reader = MultiVolumeReader::open(&vol_set)?;
     let report_extra_data = |gz: &GzReader<_>| {
         if gz.has_extra_data {
             let name = archive_path.file_name().unwrap_or_default().to_string_lossy();
@@ -312,7 +337,7 @@ pub fn extract_tar(
             report_extra_data(&decoder);
             Ok(())
         }
-        ArchiveFormat::Tar => extract_tar_stream(reader, selected, ex),
+        ArchiveFormat::Tar => extract_tar_stream(BufReader::new(reader), selected, ex),
         ArchiveFormat::TarGz => {
             let mut decoder = GzReader::new(reader);
             extract_tar_stream(&mut decoder, selected, ex)?;
@@ -320,7 +345,8 @@ pub fn extract_tar(
             Ok(())
         }
         ArchiveFormat::TarZst => {
-            extract_tar_stream(zstd::stream::read::Decoder::new(reader)?, selected, ex)
+            let decoder = zstd::stream::read::Decoder::new(BufReader::new(reader))?;
+            extract_tar_stream(decoder, selected, ex)
         }
         _ => Err(RustyRarError::UnsupportedFormat(
             archive_path.display().to_string(),
@@ -391,7 +417,7 @@ pub fn test_tar(
     let vol_set = resolve_volume_set(archive_path)?;
     match format {
         ArchiveFormat::Gz => {
-            let mut dec = GzReader::new(BufReader::new(MultiVolumeReader::open(&vol_set)?));
+            let mut dec = GzReader::new(MultiVolumeReader::open(&vol_set)?);
             let mut sink = TrackedWriter::new(io::sink(), tracker, cancel);
             let bytes = io::copy(&mut dec, &mut sink)?;
             tracker.inc_files(1);
@@ -413,7 +439,7 @@ pub fn test_tar(
             cancel,
         ),
         ArchiveFormat::TarGz => test_tar_stream(
-            GzReader::new(BufReader::new(MultiVolumeReader::open(&vol_set)?)),
+            GzReader::new(MultiVolumeReader::open(&vol_set)?),
             &vol_set.first_volume,
             format,
             tracker,
@@ -481,7 +507,7 @@ pub fn preview_tar_or_gz(
     let vol_set = resolve_volume_set(archive_path)?;
     match format {
         ArchiveFormat::Gz => {
-            let dec = GzReader::new(BufReader::new(MultiVolumeReader::open(&vol_set)?));
+            let dec = GzReader::new(MultiVolumeReader::open(&vol_set)?);
             let mut buf = Vec::new();
             dec.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
             let total = buf.len() as u64;
@@ -493,7 +519,7 @@ pub fn preview_tar_or_gz(
             max_bytes,
         ),
         ArchiveFormat::TarGz => read_tar_entry_preview(
-            GzReader::new(BufReader::new(MultiVolumeReader::open(&vol_set)?)),
+            GzReader::new(MultiVolumeReader::open(&vol_set)?),
             entry_path,
             max_bytes,
         ),
@@ -539,5 +565,78 @@ fn gzip_inner_name(path: &Path) -> String {
         stripped.to_owned()
     } else {
         format!("{name}.out")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fails once at the position `at`, with the error `kind`.
+    struct Failing<'a> {
+        data: &'a [u8],
+        at: usize,
+        kind: Option<io::ErrorKind>,
+    }
+
+    impl Read for Failing<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.at == 0
+                && let Some(kind) = self.kind.take()
+            {
+                return Err(kind.into());
+            }
+            let len = if self.at > 0 { buf.len().min(self.at) } else { buf.len() };
+            let n = self.data.read(&mut buf[..len])?;
+            self.at = self.at.saturating_sub(n);
+            Ok(n)
+        }
+    }
+
+    /// Two members with zeros between and after them.
+    fn two_members() -> Vec<u8> {
+        let member = |text: &[u8]| {
+            let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+            gz.write_all(text).unwrap();
+            gz.finish().unwrap()
+        };
+        [&member(b"one ")[..], &[0; 3], &member(b"two"), &[0; 3]].concat()
+    }
+
+    fn open(data: &[u8], at: usize, kind: io::ErrorKind) -> GzReader<Failing<'_>> {
+        GzReader::new(Failing { data, at, kind: Some(kind) })
+    }
+
+    #[test]
+    fn an_interrupted_read_loses_no_gzip_data() {
+        let data = two_members();
+        for at in 0..=data.len() {
+            let mut reader = open(&data, at, io::ErrorKind::Interrupted);
+            let mut text = Vec::new();
+            io::copy(&mut reader, &mut text).unwrap();
+            assert_eq!(text, b"one two", "at {at}");
+            assert!(!reader.has_extra_data, "at {at}");
+        }
+    }
+
+    #[test]
+    fn a_failed_gzip_reader_never_looks_finished() {
+        let data = two_members();
+        let fails_for_good = |mut reader: GzReader<_>, case: String| {
+            assert!(io::copy(&mut reader, &mut io::sink()).is_err(), "{case}");
+            for _ in 0..3 {
+                assert!(reader.read(&mut [0; 8]).is_err(), "{case}");
+            }
+        };
+        for at in 0..=data.len() {
+            fails_for_good(open(&data, at, io::ErrorKind::TimedOut), format!("error at {at}"));
+        }
+        // The checksum of the first member.
+        let mut damaged = data.clone();
+        let end = data.windows(3).position(|w| w == [0x1f, 0x8b, 8]).unwrap();
+        let second = data[end + 1..].windows(3).position(|w| w == [0x1f, 0x8b, 8]).unwrap() + 1;
+        damaged[second - 3 - 8] ^= 1;
+        let reader = open(&damaged, usize::MAX, io::ErrorKind::Other);
+        fails_for_good(reader, "damaged".to_owned());
     }
 }
