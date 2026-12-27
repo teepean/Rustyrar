@@ -16,10 +16,10 @@ use std::time::Duration;
 
 use rustyrar_core::{
     ArchiveListing, CancelToken, ChecksumKind, CompressionLevel, ConflictChoice, CreateOptions,
-    ExtractOptions, ExtractTarget, ExtractedEntry, FileChecksums, OperationSummary, ProgressTracker,
-    RustyRarError, THREAD_NAME, TestSummary, checksum_files, create_archive, extract_archive_checked,
-    extract_entry_to, list_archive_with, resolve_extract_destination, sevenz_defaults, test_archive,
-    zip_bomb_ratio,
+    ExtractOptions, ExtractTarget, ExtractedEntry, FileChecksums, LeftFile, OperationSummary,
+    ProgressTracker, RustyRarError, THREAD_NAME, TestSummary, checksum_files, create_archive,
+    extract_archive_checked, extract_entry_to, list_archive_with, resolve_extract_destination,
+    sevenz_defaults, test_archive, zip_bomb_ratio,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -236,16 +236,19 @@ enum Reply<T> {
 struct Failure {
     code: &'static str,
     message: String,
+    #[serde(rename = "leftFiles", skip_serializing_if = "Vec::is_empty")]
+    left_files: Vec<LeftFile>,
 }
 
 impl Failure {
     fn request(message: String) -> Self {
-        Self { code: "invalid_request", message }
+        Self { code: "invalid_request", message, left_files: Vec::new() }
     }
 
     fn internal() -> Self {
         // Without the text of the panic, as nobody knows what is in it.
-        Self { code: "internal", message: "something went wrong inside of RustyRAR".to_owned() }
+        let message = "something went wrong inside of RustyRAR".to_owned();
+        Self { code: "internal", message, left_files: Vec::new() }
     }
 
     fn reply(self) -> String {
@@ -289,7 +292,15 @@ fn without_empty(password: &Option<String>) -> Option<&str> {
 // ---- Errors ----
 
 fn failure(error: &RustyRarError) -> Failure {
-    Failure { code: code_of(error), message: error.to_string() }
+    let left_files = match error {
+        RustyRarError::FilesLeft { files, .. } => files.iter().cloned().map(|file| LeftFile {
+            path: utf8(file.path),
+            now: file.now.map(utf8),
+            ..file
+        }).collect(),
+        _ => Vec::new(),
+    };
+    Failure { code: code_of(error), message: error.to_string(), left_files }
 }
 
 fn code_of(error: &RustyRarError) -> &'static str {
@@ -312,6 +323,7 @@ fn code_of(error: &RustyRarError) -> &'static str {
         RustyRarError::EntryNotFound(_) | RustyRarError::InvalidInput(_) => "invalid_request",
         RustyRarError::AlreadyExists(_) => "already_exists",
         RustyRarError::Cancelled => "cancelled",
+        RustyRarError::FilesLeft { error, .. } => code_of(error),
         // 7Z: only from creating an archive.
         RustyRarError::SevenZ(_) | RustyRarError::Other(_) => "internal",
     }
@@ -587,6 +599,8 @@ mod tests {
         ok::<SevenZAdvanced>("sevenz_defaults");
         request::<DestinationRequest>("destination");
         ok::<DestinationReply>("destination");
+        let mut left: Value = serde_json::from_str(example("left files reply")).unwrap();
+        assert_shape::<Vec<LeftFile>>("left files", left["error"]["leftFiles"].take());
         assert_shape::<ProgressEvent>("event", serde_json::from_str(example("event")).unwrap());
     }
 

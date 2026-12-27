@@ -7,25 +7,27 @@
 //! - A folder is never replaced, and no file is replaced without a decision (see `decide`). That can
 //!   be old when the file is replaced, so it is confirmed then (see `ReplaceCheck` and `place`).
 //! - An extraction that does not succeed removes what it made (see `clean_up`).
+//! - A file of the user that cannot go back to its name is always reported (see `LeftFile`).
 //! - On macOS, new files and folders get the archive's quarantine mark (see `with_quarantine`).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use tempfile::{NamedTempFile, TempPath};
 
 use crate::RustyRarError;
 use crate::model::{
-    ArchiveFormat, ConflictChoice, ExtractedEntry, OperationSummary, SkippedEntry,
+    ArchiveFormat, ConflictChoice, ExtractedEntry, LeftFile, OperationSummary, SkippedEntry,
 };
 use crate::progress::{CancelToken, ProgressTracker, TrackedWriter};
 use crate::security::{clean_entry_path, normalize_archive_entry_path};
-use crate::volume::reserve_and_persist;
+use crate::volume::{Reserved, reserve_and_persist};
 
 /// Gatekeeper warns before it runs a downloaded app. This marks one as downloaded.
 #[cfg(target_os = "macos")]
@@ -71,7 +73,11 @@ pub struct Extractor<'a> {
     attributes_beside: bool,
     /// Set when nothing can fail any more, so that the result is kept.
     succeeded: bool,
+    /// Filled by `clean_up`, for the error. Outlives this.
+    left: LeftFiles,
 }
+
+type LeftFiles = Arc<Mutex<Vec<LeftFile>>>;
 
 #[derive(Default)]
 struct State {
@@ -92,10 +98,16 @@ struct State {
     new_files: HashMap<FileId, Vec<NewFile>>,
     /// Files that a link replaced, in that order. They go back if the extraction fails.
     set_aside: Vec<SetAside>,
+    /// Files of the user that have a hidden name and should not. See `settle`.
+    stranded: Vec<Stranded>,
+    /// Empty files that may be left, on disks that cannot rename without replacing.
+    reserved: Vec<Reserved>,
     /// All folders made, parents first, with the destination and those above it.
     new_dirs: Vec<(PathBuf, FileId)>,
     /// Decisions already made, by `Slot::key`, so nobody is asked twice.
     choices: HashMap<String, (Existing, ConflictChoice)>,
+    /// How often the user was asked about an entry, by `Slot::key`.
+    questions: HashMap<String, u32>,
     links: Vec<Link>,
     skipped: Vec<SkippedEntry>,
     /// Set when only one entry is extracted.
@@ -143,6 +155,15 @@ struct SetAside {
     /// `None` until the link is in place.
     link: Option<NewFile>,
     old: TempPath,
+    /// `old` is from this extraction, so nobody misses it if the extraction fails.
+    is_ours: bool,
+}
+
+struct Stranded {
+    /// The entry that wanted the name.
+    entry: String,
+    path: PathBuf,
+    hidden: PathBuf,
 }
 
 struct Placed {
@@ -338,10 +359,32 @@ impl<'a> Extractor<'a> {
             quarantine_lost: AtomicBool::new(false),
             attributes_beside: false,
             succeeded: false,
+            left: LeftFiles::default(),
         };
         ex.make_dest()?;
         ex.root = fs::canonicalize(dest)?;
         Ok(ex)
+    }
+
+    /// Let `work` use up this extractor. Its error, also after a panic, names the files that could not
+    /// be put back.
+    pub(crate) fn run<T>(
+        self,
+        work: impl FnOnce(Self) -> Result<T, RustyRarError>,
+    ) -> Result<T, RustyRarError> {
+        let left = self.left.clone();
+        // Safe: nothing that the work has touched is used after a panic, apart from the list.
+        match catch_unwind(AssertUnwindSafe(|| work(self))) {
+            Ok(result) => result.map_err(|e| with_left_files(e, &left)),
+            Err(panic) => {
+                // Without its text, as nobody knows what is in it.
+                let error = "something went wrong inside of RustyRAR".to_owned();
+                match with_left_files(RustyRarError::Other(error), &left) {
+                    error @ RustyRarError::FilesLeft { .. } => Err(error),
+                    _ => resume_unwind(panic),
+                }
+            }
+        }
     }
 
     /// Ask `may_replace` before each replacement. Without it, the first answer stands.
@@ -578,13 +621,21 @@ impl<'a> Extractor<'a> {
         Ok(ExtractedEntry { path, skipped })
     }
 
-    fn complete(mut self) -> Result<(Vec<SkippedEntry>, Option<PathBuf>), RustyRarError> {
+    fn complete(self) -> Result<(Vec<SkippedEntry>, Option<PathBuf>), RustyRarError> {
+        let left = self.left.clone();
+        self.try_complete().map_err(|e| with_left_files(e, &left))
+    }
+
+    fn try_complete(mut self) -> Result<(Vec<SkippedEntry>, Option<PathBuf>), RustyRarError> {
         self.cancel.check()?;
         let mut state = self.lock();
         self.create_links(&mut state)?;
         let path = state.find_wanted()?;
         // Nothing can fail from here on. This changes folder dates, so it comes before those.
         state.set_aside.clear();
+        for (entry, file) in settle(&mut state, |_| true) {
+            state.report(&entry, file.to_string());
+        }
         restore_dirs(&mut state);
         if self.quarantine_lost.load(Ordering::Relaxed) {
             let dest = self.dest.display().to_string();
@@ -727,6 +778,12 @@ impl<'a> Extractor<'a> {
         let (mut choice, reason) = if slot.is_link && existing.ours && existing.is_dir {
             (ConflictChoice::Skip, "the archive also has a folder with this name")
         } else if let Some(ask) = self.on_conflict {
+            // A file that keeps changing would lead to one question after the other.
+            let questions = state.questions.entry(slot.key.clone()).or_default();
+            *questions += 1;
+            if *questions > 2 {
+                return Ok(Decision::KeepBoth);
+            }
             let choice = ask(&slot.path);
             self.cancel.check()?;
             (choice, "a file with this name already exists")
@@ -817,7 +874,7 @@ impl<'a> Extractor<'a> {
                     name => name?,
                 },
             };
-            match persist_new(temp, &path)? {
+            match persist_new(temp, &path, &mut state.reserved)? {
                 None => break path,
                 Some(back) => temp = back,
             }
@@ -844,13 +901,12 @@ impl<'a> Extractor<'a> {
     /// Undo this extraction: put back what links replaced, then remove the new files and links,
     /// then the new folders that are empty, the deepest first. Only things that are still as they
     /// were made are replaced or removed, and only through real folders. Errors are ignored, since
-    /// the extraction has its own to report.
+    /// the extraction has its own to report, but files of the user that cannot go back are noted.
     fn clean_up(&self) {
         let mut state = self.lock();
         let new_files = std::mem::take(&mut state.new_files);
         let new_dirs = std::mem::take(&mut state.new_dirs);
         let set_aside = std::mem::take(&mut state.set_aside);
-        drop(state);
 
         let dest_moved = !fs::canonicalize(&self.dest).is_ok_and(|now| now == self.root);
         let is_reached = |path: &Path| match path.strip_prefix(&self.dest) {
@@ -859,12 +915,14 @@ impl<'a> Extractor<'a> {
             Err(_) => true, // A folder above the destination.
         };
         // A link can have replaced an earlier link, so the last one goes first.
-        for SetAside { path, link, old } in set_aside.into_iter().rev() {
-            let is_free = exists(&path).is_ok_and(|exists| !exists);
-            if is_reached(&path) && (is_free || link.is_some_and(|l| l.is_unchanged())) {
-                restore(old, &path);
-            } else {
-                let _ = old.keep();
+        for SetAside { path, link, mut old, is_ours } in set_aside.into_iter().rev() {
+            old.disable_cleanup(!is_ours);
+            let hidden = old.to_path_buf();
+            let is_back = is_reached(&path)
+                && link.is_some_and(|l| l.is_unchanged())
+                && old.persist(&path).is_ok();
+            if !is_back && !is_ours {
+                state.stranded.push(Stranded { entry: String::new(), path, hidden });
             }
         }
         for file in new_files.into_values().flatten() {
@@ -872,6 +930,9 @@ impl<'a> Extractor<'a> {
                 let _ = fs::remove_file(&file.path);
             }
         }
+        // Now all names are free that this extraction had taken.
+        let left = settle(&mut state, &is_reached).into_iter().map(|(_, file)| file);
+        self.left.lock().unwrap_or_else(|e| e.into_inner()).extend(left);
         // Parents are made before what is in them.
         for (path, id) in new_dirs.into_iter().rev() {
             if is_reached(&path) && id_of(&path).is_ok_and(|now| now == id) {
@@ -891,15 +952,10 @@ impl<'a> Extractor<'a> {
 
     /// "name 2.ext", "name 3.ext" and so on.
     fn free_name(&self, path: &Path) -> Result<PathBuf, RustyRarError> {
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        let ext = path
-            .extension()
-            .map(|e| format!(".{}", e.to_string_lossy()))
-            .unwrap_or_default();
-        let mut number = 2u64;
+        let mut number = 2;
         loop {
             self.cancel.check()?;
-            let candidate = path.with_file_name(format!("{stem} {number}{ext}"));
+            let candidate = numbered(path, number);
             if !exists(&candidate)? {
                 return Ok(candidate);
             }
@@ -942,7 +998,15 @@ impl<'a> Extractor<'a> {
             for (link, landed) in escaping.into_iter().rev() {
                 // The last one, since several links can have had this path.
                 match state.set_aside.iter().rposition(|s| s.path == landed.path) {
-                    Some(i) => restore(state.set_aside.remove(i).old, &landed.path),
+                    Some(i) => {
+                        let mut aside = state.set_aside.remove(i);
+                        if let Err(e) = aside.old.persist(&landed.path) {
+                            // The link is still there. `clean_up` tries again, and tells.
+                            aside.old = e.path;
+                            state.set_aside.push(aside);
+                            return Err(e.error.into());
+                        }
+                    }
                     None => fs::remove_file(&landed.path)?,
                 }
                 let reason = format!("link to '{}' leads outside the destination", link.target);
@@ -1189,8 +1253,27 @@ fn exists(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// Rename to a name that must be free. Returns the file if it is not.
-fn persist_new(temp: TempPath, path: &Path) -> Result<Option<TempPath>, RustyRarError> {
+fn numbered(path: &Path, number: u64) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    path.with_file_name(format!("{stem} {number}{ext}"))
+}
+
+fn with_left_files(error: RustyRarError, left: &LeftFiles) -> RustyRarError {
+    let files = std::mem::take(&mut *left.lock().unwrap_or_else(|e| e.into_inner()));
+    if files.is_empty() {
+        return error;
+    }
+    RustyRarError::FilesLeft { error: Box::new(error), files }
+}
+
+/// Rename to a name that must be free. Returns the file if it is not. An empty file that may be left
+/// is added to `left`.
+fn persist_new(
+    temp: TempPath,
+    path: &Path,
+    left: &mut Vec<Reserved>,
+) -> Result<Option<TempPath>, RustyRarError> {
     let Err(e) = temp.persist_noclobber(path) else {
         return Ok(None);
     };
@@ -1198,7 +1281,10 @@ fn persist_new(temp: TempPath, path: &Path) -> Result<Option<TempPath>, RustyRar
         return Ok(Some(e.path));
     }
     // Some file systems, such as exFAT, cannot rename without replacing.
-    reserve_and_persist(e.path, path)
+    reserve_and_persist(e.path, path).map_err(|e| {
+        left.extend(e.reserved);
+        e.error
+    })
 }
 
 /// Put a link in the place of the file `agreed` at `path`, which is kept until the end. Returns the
@@ -1216,40 +1302,90 @@ fn replace_with_link(
         put_back(state, slot, old, path);
         return Ok(Some(link));
     }
+    let is_ours =
+        agreed.ours && state.placed.values().any(|p| p.file.identity == agreed.identity);
     // From here on it goes back if the extraction fails.
-    state.set_aside.push(SetAside { path: path.to_path_buf(), link: None, old });
-    let back = persist_new(link, path)?;
+    state.set_aside.push(SetAside { path: path.to_path_buf(), link: None, old, is_ours });
+    let back = persist_new(link, path, &mut state.reserved)?;
     if back.is_some()
-        && let Some(SetAside { old, .. }) = state.set_aside.pop()
+        && let Some(SetAside { old, is_ours: false, .. }) = state.set_aside.pop()
     {
-        // Another file has taken the name just now, so this one was not replaced by the link.
+        // Another file has taken the name just now, so this one was not replaced by the link. An
+        // earlier version from the archive can go.
         put_back(state, slot, old, path);
     }
     Ok(back)
 }
 
-/// Give a file that was moved aside its name again. If that is taken, both stay, and the hidden name
-/// is reported.
-fn put_back(state: &mut State, slot: &Slot, mut old: TempPath, path: &Path) {
-    old.disable_cleanup(true);
+/// Give a file that was moved aside its name again. If that is not possible now, `settle` tries again.
+fn put_back(state: &mut State, slot: &Slot, old: TempPath, path: &Path) {
     let hidden = old.to_path_buf();
-    if !matches!(persist_new(old, path), Ok(None)) {
-        let hidden = hidden.display();
-        state.report(&slot.name, format!("the file that had this name before is now '{hidden}'"));
+    if !matches!(give_name(old, path, &mut state.reserved), Ok(true)) {
+        let entry = slot.name.clone();
+        state.stranded.push(Stranded { entry, path: path.to_path_buf(), hidden });
     }
+}
+
+/// Rename a file of the user, which is never deleted. False if the name is taken.
+fn give_name(
+    mut hidden: TempPath,
+    path: &Path,
+    left: &mut Vec<Reserved>,
+) -> Result<bool, RustyRarError> {
+    hidden.disable_cleanup(true);
+    Ok(persist_new(hidden, path, left)?.is_none())
+}
+
+/// At the end: try once more to give the files of the user their names, or else a number, as a visible
+/// file is better than a hidden one. Returns those that are not back, with the entry that wanted the
+/// name. `is_reached` tells whether a path still leads where it did.
+fn settle(state: &mut State, is_reached: impl Fn(&Path) -> bool) -> Vec<(String, LeftFile)> {
+    /// Enough to find a free one, and it has an end.
+    const NUMBERS: std::ops::Range<u64> = 2..1000;
+
+    let mut files = Vec::new();
+    // They can be in the way of the others.
+    state.reserved.retain(|reserved| reserved.remove().is_err());
+    for Stranded { entry, path, hidden } in std::mem::take(&mut state.stranded) {
+        let mut rename = |path: &Path| {
+            let file = TempPath::try_from_path(&hidden)?;
+            give_name(file, path, &mut state.reserved)
+        };
+        let taken = || "another file has its name".to_owned();
+        let (now, reason) = if !is_reached(&path) {
+            let reason = "its folder was moved or replaced, and it is there with this name";
+            (hidden.clone(), reason.to_owned())
+        } else {
+            match rename(&path) {
+                Ok(true) => continue,
+                Err(e) => (hidden.clone(), e.to_string()),
+                Ok(false) => {
+                    let mut names = NUMBERS.map(|number| numbered(&path, number));
+                    let found = names.find_map(|name| match rename(&name) {
+                        Ok(false) => None,
+                        Ok(true) => Some((name, taken())),
+                        Err(e) => Some((hidden.clone(), format!("{}, and {e}", taken()))),
+                    });
+                    found.unwrap_or_else(|| (hidden.clone(), taken()))
+                }
+            }
+        };
+        files.push((entry, LeftFile { path, now: Some(now), reason }));
+    }
+    for reserved in std::mem::take(&mut state.reserved) {
+        if let Err(e) = reserved.remove() {
+            let path = reserved.path;
+            let entry = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            files.push((entry, LeftFile { path, now: None, reason: e.to_string() }));
+        }
+    }
+    files
 }
 
 /// Rename a file that a link will replace, so that it can be put back.
 fn move_aside(path: &Path) -> io::Result<TempPath> {
     let moved = temp_builder().make_in(parent_of(path), |p| fs::rename(path, p))?;
     Ok(moved.into_temp_path())
-}
-
-fn restore(old: TempPath, path: &Path) {
-    if let Err(e) = old.persist(path) {
-        // Better a file with a strange name than none.
-        let _ = e.path.keep();
-    }
 }
 
 #[cfg(unix)]
@@ -1353,10 +1489,109 @@ mod tests {
         fs::write(&path, "the user's").unwrap();
         let mut state = State::default();
         put_back(&mut state, &slot(&path), old, &path);
-        assert_eq!(fs::read_to_string(&path).unwrap(), "the user's");
         assert_eq!(fs::read_to_string(&hidden).unwrap(), "old");
-        assert_eq!(state.skipped.len(), 1);
-        assert!(state.skipped[0].reason.contains(hidden.to_str().unwrap()));
+        assert_eq!(state.stranded.len(), 1);
+
+        // The name is still taken at the end, and so is the first number.
+        fs::write(tmp.path().join("a 2"), "the user's too").unwrap();
+        let files = settle(&mut state, |_| true);
+        let now = tmp.path().join("a 3");
+        assert_eq!((&files[0].1.path, files[0].1.now.as_ref()), (&path, Some(&now)));
+        assert_eq!(files.len(), 1);
+        assert_eq!(fs::read_to_string(&now).unwrap(), "old");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "the user's");
+        assert!(!hidden.exists() && state.stranded.is_empty());
+    }
+
+    /// The name was taken in the middle, and the extraction ends in one way or the other.
+    #[test]
+    fn a_file_that_was_not_put_back_is_told_however_it_ends() {
+        for (cancels, is_free) in [(false, false), (true, false), (false, true), (true, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("a");
+            fs::write(&path, "old").unwrap();
+            let (tracker, cancel) = (ProgressTracker::noop("extract"), CancelToken::new());
+            let ex = Extractor::new(tmp.path(), true, None, &tracker, &cancel).unwrap();
+            let old = move_aside(&path).unwrap();
+            fs::write(&path, "the user's").unwrap();
+            put_back(&mut ex.lock(), &slot(&path), old, &path);
+            if is_free {
+                fs::remove_file(&path).unwrap();
+            }
+            if cancels {
+                cancel.cancel();
+            }
+            let result = ex.finish(ArchiveFormat::Tar, 1);
+            let now = tmp.path().join(if is_free { "a" } else { "a 2" });
+            assert_eq!(fs::read_to_string(&now).unwrap(), "old");
+            let told = format!("is now '{}'", now.display());
+            match result {
+                Ok(summary) if is_free => assert!(!cancels && summary.skipped.is_empty()),
+                Ok(summary) => {
+                    assert!(!cancels);
+                    assert_eq!(summary.skipped[0].path, "a");
+                    assert!(summary.skipped[0].reason.contains(&told), "{:?}", summary.skipped);
+                }
+                Err(RustyRarError::Cancelled) => assert!(cancels && is_free),
+                Err(e) => {
+                    assert!(cancels && !is_free);
+                    let RustyRarError::FilesLeft { error, files } = &e else { panic!("{e}") };
+                    assert!(matches!(**error, RustyRarError::Cancelled));
+                    assert_eq!((files.len(), files[0].now.as_ref()), (1, Some(&now)));
+                    assert!(e.to_string().contains(&told), "{e}");
+                }
+            }
+        }
+    }
+
+    /// As on disks that cannot rename without replacing, when the rename fails after that.
+    #[test]
+    fn an_empty_file_of_our_own_does_not_keep_a_file_from_going_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a");
+        for is_ours in [true, false] {
+            fs::write(&path, "old").unwrap();
+            let hidden = move_aside(&path).unwrap().keep().unwrap();
+            let mut state = State::default();
+            state.reserved.push(Reserved::new(&path).unwrap());
+            if !is_ours {
+                // Another empty file, and the first one still has its number.
+                fs::rename(&path, tmp.path().join("first")).unwrap();
+                fs::write(&path, "").unwrap();
+            }
+            let entry = "a".to_owned();
+            state.stranded.push(Stranded { entry, path: path.clone(), hidden });
+            let files: Vec<_> = settle(&mut state, |_| true).into_iter().map(|(_, f)| f).collect();
+            if is_ours {
+                assert!(files.is_empty());
+                assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+            } else {
+                assert_eq!(fs::read_to_string(tmp.path().join("a 2")).unwrap(), "old");
+                let now: Vec<_> = files.iter().map(|f| f.now.clone()).collect();
+                assert_eq!(now, [Some(tmp.path().join("a 2")), None]);
+                assert!(files.iter().all(|f| f.path == path));
+            }
+        }
+    }
+
+    #[test]
+    fn many_files_are_named_and_the_rest_is_counted() {
+        let file = |i| LeftFile {
+            path: format!("/d/{i}").into(),
+            now: Some(format!("/d/{i} 2").into()),
+            reason: "taken".to_owned(),
+        };
+        let error = || Box::new(RustyRarError::Cancelled);
+        let few = RustyRarError::FilesLeft { error: error(), files: (1..=2).map(file).collect() };
+        assert_eq!(
+            few.to_string(),
+            "operation cancelled by user (the old '/d/1' is now '/d/1 2': taken; \
+             the old '/d/2' is now '/d/2 2': taken)"
+        );
+        let many = RustyRarError::FilesLeft { error: error(), files: (1..=25).map(file).collect() };
+        let text = many.to_string();
+        assert!(text.contains("'/d/20'") && !text.contains("'/d/21'"), "{text}");
+        assert!(text.ends_with("; and 5 more files)"), "{text}");
     }
 
     /// The answer would be old when the job goes on.

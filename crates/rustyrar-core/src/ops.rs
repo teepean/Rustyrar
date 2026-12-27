@@ -101,6 +101,9 @@ fn cancelled_or<T>(
     cancel: &CancelToken,
 ) -> Result<T, RustyRarError> {
     match result {
+        Err(RustyRarError::FilesLeft { files, .. }) if cancel.is_cancelled() => {
+            Err(RustyRarError::FilesLeft { error: Box::new(RustyRarError::Cancelled), files })
+        }
         Err(_) if cancel.is_cancelled() => Err(RustyRarError::Cancelled),
         other => other,
     }
@@ -169,8 +172,10 @@ pub fn extract_archive_checked(
         .with_replace_check(may_replace);
     let password = opts.password.as_deref();
     let selected = &opts.selected_entries;
-    let result = extract_into(ex, path, &volumes, format, password, selected, threads)
-        .and_then(|ex| ex.finish(format, volumes.volume_count()));
+    let result = ex.run(|ex| {
+        extract_into(ex, path, &volumes, format, password, selected, threads)?
+            .finish(format, volumes.volume_count())
+    });
     cancelled_or(result, cancel)
 }
 
@@ -214,8 +219,10 @@ pub fn extract_entry_to(
     let keep_both = |_: &Path| ConflictChoice::KeepBoth;
     let selected = [name.clone()];
     let ex = Extractor::new(dir, false, Some(&keep_both), tracker, cancel)?.for_entry(name);
-    let result = extract_into(ex, archive, &volumes, format, password, &selected, 0);
-    cancelled_or(result.and_then(Extractor::finish_entry), cancel)
+    let result = ex.run(|ex| {
+        extract_into(ex, archive, &volumes, format, password, &selected, 0)?.finish_entry()
+    });
+    cancelled_or(result, cancel)
 }
 
 /// Give the selected entries, or all, to `ex`, and return it to be finished.

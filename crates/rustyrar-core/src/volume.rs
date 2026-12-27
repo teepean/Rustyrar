@@ -1169,9 +1169,50 @@ fn persist_new(temp: TempPath, path: &Path) -> Result<(), RustyRarError> {
         }
         Err(e) => e.path,
     };
-    match reserve_and_persist(temp, path)? {
+    match reserve_and_persist(temp, path).map_err(|e| e.error)? {
         None => Ok(()),
         Some(_) => Err(already_exists(path)),
+    }
+}
+
+/// An empty file that holds a name until the new file replaces it.
+pub(crate) struct Reserved {
+    pub(crate) path: PathBuf,
+    file: FileId,
+}
+
+impl Reserved {
+    /// Take a name for a test.
+    #[cfg(test)]
+    pub(crate) fn new(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        Ok(Self { path: path.to_owned(), file: Identity::of(&file.metadata()?).file })
+    }
+
+    /// Remove it, if it is certainly this one and still empty. It is an error if it may be left. With
+    /// content it is a file of somebody else, and stays.
+    pub(crate) fn remove(&self) -> Result<(), RustyRarError> {
+        if !is_there(&self.path)? {
+            return Ok(());
+        }
+        match check_placeholder(&self.path, &self.file) {
+            Err(RustyRarError::AlreadyExists(_)) => Ok(()),
+            Err(e) => Err(e),
+            Ok(()) => Ok(fs::remove_file(&self.path)?),
+        }
+    }
+}
+
+/// Why a file did not get its name.
+pub(crate) struct NotPlaced {
+    pub(crate) error: RustyRarError,
+    /// It may still be there.
+    pub(crate) reserved: Option<Reserved>,
+}
+
+impl From<RustyRarError> for NotPlaced {
+    fn from(error: RustyRarError) -> Self {
+        Self { error, reserved: None }
     }
 }
 
@@ -1183,24 +1224,24 @@ fn persist_new(temp: TempPath, path: &Path) -> Result<(), RustyRarError> {
 pub(crate) fn reserve_and_persist(
     temp: TempPath,
     path: &Path,
-) -> Result<Option<TempPath>, RustyRarError> {
-    let reserved = match OpenOptions::new().write(true).create_new(true).open(path) {
+) -> Result<Option<TempPath>, NotPlaced> {
+    let file = match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(Some(temp)),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(RustyRarError::from(e).into()),
     };
-    let ours = Identity::of(&reserved.metadata().map_err(|e| unsure(path, e))?).file;
-    match check_placeholder(path, &ours) {
+    let meta = file.metadata().map_err(|e| unsure(path, e))?;
+    let reserved = Reserved { path: path.to_owned(), file: Identity::of(&meta).file };
+    match check_placeholder(path, &reserved.file) {
         Err(RustyRarError::AlreadyExists(_)) => return Ok(Some(temp)),
-        result => result?,
+        Err(error) => return Err(NotPlaced { error, reserved: Some(reserved) }),
+        Ok(()) => {}
     }
     // Windows does not replace an open file.
-    drop(reserved);
-    temp.persist(path).map_err(|e| {
-        if check_placeholder(path, &ours).is_ok() {
-            let _ = fs::remove_file(path);
-        }
-        e.error
+    drop(file);
+    temp.persist(path).map_err(|e| NotPlaced {
+        error: e.error.into(),
+        reserved: reserved.remove().is_err().then_some(reserved),
     })?;
     Ok(None)
 }
@@ -1379,11 +1420,15 @@ mod tests {
             file.write_all(b"new").unwrap();
             file.into_temp_path()
         };
-        assert!(reserve_and_persist(temp(), &target).unwrap().is_none());
+        let persist = |temp| reserve_and_persist(temp, &target).map_err(|e| {
+            assert!(e.reserved.is_none());
+            e.error
+        });
+        assert!(persist(temp()).unwrap().is_none());
         assert_eq!(fs::read(&target).unwrap(), b"new");
 
         fs::write(&target, "old").unwrap();
-        let back = reserve_and_persist(temp(), &target).unwrap().unwrap();
+        let back = persist(temp()).unwrap().unwrap();
         assert_eq!((fs::read(&target).unwrap(), fs::read(&back).unwrap()), (b"old".into(), b"new".into()));
         drop(back);
 
@@ -1391,9 +1436,35 @@ mod tests {
         fs::remove_file(&target).unwrap();
         let lost = temp();
         fs::remove_file(&lost).unwrap();
-        let result = reserve_and_persist(lost, &target);
+        let result = persist(lost);
         assert!(matches!(result, Err(RustyRarError::Io(_))), "{result:?}");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_reserved_name_is_given_up_only_if_it_is_certainly_ours() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("a.zip");
+        let reserve = || Reserved::new(&path).unwrap();
+        let ours = reserve();
+        ours.remove().unwrap();
+        assert!(!path.exists());
+        ours.remove().unwrap();
+
+        // It has content, so somebody else uses the name now.
+        let ours = reserve();
+        fs::write(&path, "theirs").unwrap();
+        ours.remove().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+
+        // Another empty file. The first one is still there, so they are not the same.
+        fs::remove_file(&path).unwrap();
+        let ours = reserve();
+        fs::rename(&path, dir.path().join("other")).unwrap();
+        fs::write(&path, "").unwrap();
+        if cfg!(unix) {
+            assert!(ours.remove().is_err() && path.exists());
+        }
     }
 
     /// Whoever sees `AlreadyExists` may try again with another name.

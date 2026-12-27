@@ -321,6 +321,28 @@ pub struct SkippedEntry {
     pub reason: String,
 }
 
+/// A file that could not be put back when an extraction ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftFile {
+    /// Where it was before.
+    pub path: PathBuf,
+    /// Where it is now, beside that: with a number, or with a hidden name. Without it, no file of the
+    /// user is meant, but an empty one of this extraction that may be left at `path`.
+    pub now: Option<PathBuf>,
+    pub reason: String,
+}
+
+impl std::fmt::Display for LeftFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (path, reason) = (self.path.display(), &self.reason);
+        match &self.now {
+            Some(now) => write!(f, "the old '{path}' is now '{}': {reason}", now.display()),
+            None => write!(f, "an empty file '{path}' may be left: {reason}"),
+        }
+    }
+}
+
 /// Result summary after an extraction or creation operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

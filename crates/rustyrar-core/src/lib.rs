@@ -17,8 +17,8 @@ pub use extract_out::{ConflictHandler, EntryMeta, Extractor, OutFile, ReplaceChe
 pub use formats::sevenz_plan::sevenz_defaults;
 pub use model::{
     ArchiveEntry, ArchiveFormat, ArchiveListing, CompressionLevel, ConflictChoice,
-    CreateOptions, ExtractOptions, ExtractTarget, ExtractedEntry, LinkKind, OperationSummary,
-    PreviewContent, SevenZAdvanced, SkippedEntry, TestSummary,
+    CreateOptions, ExtractOptions, ExtractTarget, ExtractedEntry, LeftFile, LinkKind,
+    OperationSummary, PreviewContent, SevenZAdvanced, SkippedEntry, TestSummary,
 };
 pub use ops::{
     create_archive, extract_archive, extract_archive_checked, extract_archive_with,
@@ -80,4 +80,17 @@ pub enum RustyRarError {
 
     #[error("{0}")]
     Other(String),
+
+    /// The extraction ended with `error`, and some files are not where they were before.
+    #[error("{error} ({})", left_files_text(files))]
+    FilesLeft { error: Box<RustyRarError>, files: Vec<LeftFile> },
+}
+
+fn left_files_text(files: &[LeftFile]) -> String {
+    const NAMED: usize = 20;
+    let mut texts: Vec<String> = files.iter().take(NAMED).map(ToString::to_string).collect();
+    if files.len() > NAMED {
+        texts.push(format!("and {} more files", files.len() - NAMED));
+    }
+    texts.join("; ")
 }

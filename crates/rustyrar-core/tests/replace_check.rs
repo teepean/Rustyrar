@@ -394,6 +394,25 @@ mod swapped {
         assert_eq!((fx.read("a"), fx.read("a 2")), ("the user's".into(), "new".into()));
     }
 
+    /// The user would be asked for as long as the file changes.
+    #[test]
+    fn a_file_that_keeps_changing_is_asked_about_twice() {
+        let fx = Fixture::new(&["a"]);
+        let questions = AtomicUsize::new(0);
+        let ask = |_: &Path| {
+            let count = questions.fetch_add(1, Ordering::SeqCst) + 1;
+            assert!(count <= 2, "asked again and again");
+            fs::write(fx.dest.join("a"), "change".repeat(count)).unwrap();
+            ConflictChoice::Replace
+        };
+        let ex = fx.open(false, Some(&ask), None);
+        put(&ex, "a", "new");
+        let summary = done(ex);
+        assert_eq!(questions.load(Ordering::SeqCst), 2);
+        assert_eq!((fx.read("a"), fx.read("a 2")), ("changechange".into(), "new".into()));
+        assert!(summary.skipped.is_empty());
+    }
+
     /// Nobody was asked about this file, and it is not the one from the archive.
     #[test]
     fn a_file_swapped_in_for_the_first_of_two_entries_is_a_conflict() {
@@ -477,6 +496,8 @@ mod swapped {
 #[cfg(unix)]
 mod links {
     use super::*;
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
 
     /// Two links, then the large file that they lead to, then a small one.
     fn archive(fx: &Fixture) -> PathBuf {
@@ -636,6 +657,115 @@ mod links {
                 }
                 assert_eq!(fx.names(), ["first", "last"], "{last}, panics {panics}");
                 assert_eq!((fx.read("first"), fx.read("last")), ("old first".into(), "old last".into()));
+            }
+        }
+    }
+
+    /// Only files of the user are worth a number and a word about it.
+    #[test]
+    fn a_replaced_file_of_the_archive_is_not_left_behind() {
+        let fx = Fixture::new(&["z"]);
+        let check = |p: &Path| {
+            if p.ends_with("z") {
+                fx.swap("a");
+                fx.cancel.cancel();
+            }
+            true
+        };
+        let ex = fx.open(true, None, Some(&check));
+        put(&ex, "a", "from the archive");
+        ex.symlink("a", "t").unwrap();
+        ex.symlink("z", "t").unwrap();
+        let error = ex.finish(ArchiveFormat::Tar, 1).unwrap_err();
+        assert!(matches!(error, RustyRarError::Cancelled), "{error}");
+        assert_eq!(fx.names(), ["a", "z"]);
+        assert_eq!((fx.read("a"), fx.read("z")), ("the user's".into(), "old z".into()));
+    }
+
+    /// How the call ends after `b.tar` was replaced and before `c.tar` is.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum End {
+        Fails,
+        Cancelled,
+        Panics,
+    }
+
+    /// Two symbolic links that replace files, and `act` when the second one is asked about.
+    fn end_between(fx: &Fixture, end: End, act: impl Fn() + Sync) -> RustyRarError {
+        let path = fx.parent.join("two.tar");
+        let mut tar = tar::Builder::new(fs::File::create(&path).unwrap());
+        for name in ["b.tar", "c.tar"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_entry_type(tar::EntryType::Symlink);
+            tar.append_link(&mut header, name, "t").unwrap();
+        }
+        tar.finish().unwrap();
+        let opts = ExtractOptions { archive_path: path, ..options(fx, true) };
+        let check = |p: &Path| {
+            if p.ends_with("c.tar") {
+                act();
+                match end {
+                    // It cannot be renamed any more.
+                    End::Fails => fs::set_permissions(&fx.dest, Permissions::from_mode(0o555)).unwrap(),
+                    End::Cancelled => fx.cancel.cancel(),
+                    End::Panics => panic!("a secret of the test"),
+                }
+            }
+            true
+        };
+        extract_archive_checked(&opts, 1, &fx.tracker, &fx.cancel, None, Some(&check)).unwrap_err()
+    }
+
+    fn assert_kind(error: &RustyRarError, end: End) {
+        let text = error.to_string();
+        assert!(!text.contains("secret"), "{text}");
+        let start = match end {
+            End::Fails => "I/O error: ",
+            End::Cancelled => "operation cancelled by user",
+            End::Panics => "something went wrong",
+        };
+        assert!(text.starts_with(start), "{end:?}: {text}");
+    }
+
+    /// The destination cannot be written to any more, so the old file has to stay where it is.
+    #[test]
+    fn a_file_that_cannot_go_back_is_named_with_its_place() {
+        for end in [End::Fails, End::Cancelled, End::Panics] {
+            let fx = Fixture::new(&["b.tar", "c.tar"]);
+            let close = || fs::set_permissions(&fx.dest, Permissions::from_mode(0o555)).unwrap();
+            let error = end_between(&fx, end, close);
+            fs::set_permissions(&fx.dest, Permissions::from_mode(0o755)).unwrap();
+            assert_kind(&error, end);
+            let names = fx.names();
+            // The new link for `c.tar` could not be removed either.
+            let is_old = |name: &&String| {
+                name.starts_with(".rustyrar-") && !fx.dest.join(name).is_symlink()
+            };
+            let hidden = names.iter().find(is_old).unwrap();
+            assert_eq!(fx.read(hidden), "old b.tar");
+            let text = error.to_string();
+            for name in ["b.tar", hidden] {
+                let path = format!("'{}'", fx.dest.join(name).display());
+                assert!(text.contains(&path), "{end:?}: {text}");
+            }
+            assert!(!text.contains("c.tar"), "{text}");
+        }
+    }
+
+    /// The name is taken by another file, so the old one gets a number, and nothing is hidden.
+    #[test]
+    fn a_file_whose_name_is_taken_goes_back_under_a_number() {
+        for end in [End::Cancelled, End::Panics] {
+            let fx = Fixture::new(&["b.tar", "b 2.tar", "c.tar"]);
+            let error = end_between(&fx, end, || fx.swap("b.tar"));
+            assert_kind(&error, end);
+            assert_eq!(fx.names(), ["b 2.tar", "b 3.tar", "b.tar", "c.tar"]);
+            assert_eq!((fx.read("b.tar"), fx.read("b 3.tar")), ("the user's".into(), "old b.tar".into()));
+            let text = error.to_string();
+            for name in ["b.tar", "b 3.tar"] {
+                let path = format!("'{}'", fx.dest.join(name).display());
+                assert!(text.contains(&path), "{end:?}: {text}");
             }
         }
     }

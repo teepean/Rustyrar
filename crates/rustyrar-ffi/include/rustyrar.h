@@ -32,7 +32,8 @@
  *   different jobs, or without one, can run at the same time.
  * - A cancelled job stays cancelled, and every later call with it gives `cancelled`. Make a new
  *   job for each task. A job that is only paused can be used again, and is still paused.
- * - A cancelled or failed extraction removes what it has made. A cancelled or failed creation
+ * - A cancelled or failed extraction removes what it has made, and puts back the files that links had
+ *   replaced. If one cannot go back, the error has `leftFiles`, see below. A cancelled or failed creation
  *   leaves an older archive as it was, also one that is split into volumes.
  * - After a cancelled creation of a ZST, the memory of the encoder is released only when its threads
  *   have finished their current part, so several quick cancels in a row can use more memory for a
@@ -54,6 +55,16 @@
  *
  *   {"ok": <result>}
  *   {"error": {"code": "invalid_password", "message": "incorrect password for encrypted archive"}}
+ *
+ * An error of `extract` or `extract_entry`, whatever its code is, can also have `leftFiles`. It is there
+ * only if files of the user that a link was to replace could not go back to their names, because
+ * another file has the name or the folder cannot be written to. Always tell the user, also if the code
+ * is `cancelled`. `path` is where a file was, and `now` where it is: beside that with a number, or with
+ * a hidden name (.rustyrar-XXXXXX.tmp) if that was not possible either. If `now` is null, an empty file
+ * of the extraction may be left at `path`. The message names the first 20 of them too. After a success
+ * they are in `skipped` instead, and `reason` there tells both names.
+ *
+ *   left files reply: {"error": {"code": "cancelled", "message": "operation cancelled by user (the old '/tmp/out/a' is now '/tmp/out/a 2': another file has its name)", "leftFiles": [{"path": "/tmp/out/a", "now": "/tmp/out/a 2", "reason": "another file has its name"}]}}
  *
  * The message is in English, for the user or a log, and never has a password in it. The codes:
  *
@@ -295,6 +306,9 @@ enum {
  *
  * The extraction waits for the answer. Cancelling does not interrupt the callback, but takes effect
  * as soon as it returns, whatever the answer is.
+ *
+ * If the file changes while the question is open, it is asked once more. If that happens again, both are
+ * kept without a third question.
  */
 typedef int32_t (*RR_SENDABLE rr_conflict_cb)(void *RR_NULLABLE ctx, const char *RR_NONNULL path);
 
@@ -316,8 +330,8 @@ typedef int32_t (*RR_SENDABLE rr_conflict_cb)(void *RR_NULLABLE ctx, const char 
  * 2. Without the lock, look at the disk: is it one of the files that are needed, or a volume of one,
  *    whichever of the two is found from the other?
  * 3. Under the lock again: if the list of needed files has changed since step 2 began, repeat step 2
- *    with the new list. If the file is needed, withdraw the note and answer false. Otherwise keep the note and
- *    answer true.
+ *    with the new list. If the file is needed, withdraw the note and answer false. Otherwise keep
+ *    the note and answer true.
  *
  * What starts to use a file puts it in the list first, and then looks at the notes, for its volumes
  * too. If there is one, it tries again later. It must never wait for the note, or for this callback.

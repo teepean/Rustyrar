@@ -912,6 +912,48 @@ fn a_cancel_during_the_replace_callback_takes_effect_after_it() {
     }
 }
 
+/// A file that a link had replaced cannot go back. Also a cancelled call tells where it is.
+#[test]
+fn a_file_that_cannot_go_back_is_in_the_reply() {
+    for (cancels, code) in [(false, "io"), (true, "cancelled")] {
+        let fx = Fixture::new();
+        let archive = tar_with_links(&fx);
+        fx.write("out/hard", b"old hard");
+        fx.write("out/soft", b"old");
+        let job = Job::new();
+        let close = |mode| fs::set_permissions(fx.path("out"), fs::Permissions::from_mode(mode)).unwrap();
+        // Hard links come first, so this one is replaced already.
+        let on_replace = |path: &Path| {
+            if path.ends_with("soft") {
+                close(0o555);
+                if cancels {
+                    job.cancel();
+                }
+            }
+            true
+        };
+        let watcher = Watcher {
+            on_question: Some(Box::new(|_| 0)),
+            on_replace: Some(Box::new(on_replace)),
+            ..Watcher::default()
+        };
+        let request = fx.extract(&archive).to_string();
+        let reply = call_text("extract", &request, Some(&job), Some(&watcher));
+        close(0o755);
+        assert_code(&reply, code);
+        let left = reply["error"]["leftFiles"].as_array().unwrap_or_else(|| panic!("{reply}"));
+        assert_eq!(left.len(), 1, "{reply}");
+        assert_eq!(left[0]["path"], json!(fx.path("out/hard")));
+        assert!(!left[0]["reason"].as_str().unwrap().is_empty());
+        let now = left[0]["now"].as_str().unwrap();
+        assert_eq!(fs::read(now).unwrap(), b"old hard");
+        assert!(reply["error"]["message"].as_str().unwrap().contains(now), "{reply}");
+    }
+    // Other errors do not have the field.
+    let reply = call("extract", Fixture::new().extract(Path::new("/no/such.zip")));
+    assert!(reply["error"].get("leftFiles").is_none(), "{reply}");
+}
+
 #[test]
 fn a_cancel_during_a_question_takes_effect_after_it() {
     for answer in [0, 1, 2] {
