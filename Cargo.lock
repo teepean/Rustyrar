@@ -2846,6 +2846,7 @@ dependencies = [
  "unrar",
  "unrar_sys",
  "walkdir",
+ "xattr",
  "zip",
  "zstd",
 ]

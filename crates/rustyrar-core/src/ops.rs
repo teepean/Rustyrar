@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::detect::{archive_folder_stem, detect_format};
+#[cfg(target_os = "macos")]
+use crate::extract_out::QUARANTINE;
 use crate::extract_out::{ConflictHandler, Extractor};
 use crate::formats::{rar_fmt, sevenz_fmt, tar_fmt, zip_fmt, zstd_fmt};
 use crate::model::{
@@ -87,11 +89,16 @@ pub fn extract_archive_with(
 ) -> Result<OperationSummary, RustyRarError> {
     let path = opts.archive_path.as_path();
     let format = detect_format(path)?;
-    let volume_count = resolve_volume_set(path)?.volume_count();
+    let volumes = resolve_volume_set(path)?;
+    let volume_count = volumes.volume_count();
     let dest_dir = resolve_extract_destination(path, &opts.target);
     let pw = opts.password.as_deref().filter(|s| !s.is_empty());
     let selected = &opts.selected_entries;
-    let ex = Extractor::new(&dest_dir, opts.overwrite, on_conflict, tracker, cancel)?;
+    let mut ex = Extractor::new(&dest_dir, opts.overwrite, on_conflict, tracker, cancel)?;
+    match quarantine_of(&volumes.first_volume) {
+        Ok(mark) => ex = ex.with_quarantine(mark),
+        Err(_) => ex.quarantine_lost(),
+    }
 
     let result = match format {
         ArchiveFormat::Zip => zip_fmt::extract_zip(path, pw, selected, threads, &ex),
@@ -104,6 +111,21 @@ pub fn extract_archive_with(
     };
     let result = result.and_then(|()| ex.finish(format, volume_count));
     cancelled_or(result, cancel)
+}
+
+/// The "downloaded from the internet" mark of an archive.
+#[cfg(target_os = "macos")]
+fn quarantine_of(archive: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match xattr::get_deref(archive, QUARANTINE) {
+        // A disk that cannot have the mark.
+        Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => Ok(None),
+        result => result,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn quarantine_of(_archive: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    Ok(None)
 }
 
 /// Create an archive (`.zip`, `.7z`, `.tar`, `.tar.gz`, `.tar.zst`, `.gz`, `.zst`) with optional

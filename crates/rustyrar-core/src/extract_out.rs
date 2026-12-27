@@ -6,11 +6,13 @@
 //! - A file is written beside its target under a temporary name and renamed when it is complete.
 //! - A folder is never replaced, and no file is replaced without a decision (see `decide`).
 //! - An extraction that does not succeed removes what it made (see `clean_up`).
+//! - On macOS, new files and folders get the archive's quarantine mark (see `with_quarantine`).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::SystemTime;
 
@@ -20,6 +22,10 @@ use crate::RustyRarError;
 use crate::model::{ArchiveFormat, ConflictChoice, OperationSummary, SkippedEntry};
 use crate::progress::{CancelToken, ProgressTracker, TrackedWriter};
 use crate::security::clean_entry_path;
+
+/// Gatekeeper warns before it runs a downloaded app. This marks one as downloaded.
+#[cfg(target_os = "macos")]
+pub(crate) const QUARANTINE: &str = "com.apple.quarantine";
 
 /// Asked with the path that already exists. Only one question is open at a time.
 pub type ConflictHandler<'a> = &'a (dyn Fn(&Path) -> ConflictChoice + Sync);
@@ -46,6 +52,11 @@ pub struct Extractor<'a> {
     pub(crate) tracker: &'a ProgressTracker,
     pub(crate) cancel: &'a CancelToken,
     state: Mutex<State>,
+    /// The mark for everything that is made.
+    #[cfg(target_os = "macos")]
+    quarantine: Option<Vec<u8>>,
+    /// Set when the mark could not be read or set.
+    quarantine_lost: AtomicBool,
     /// Set when nothing can fail any more, so that the result is kept.
     succeeded: bool,
 }
@@ -235,11 +246,87 @@ impl<'a> Extractor<'a> {
             tracker,
             cancel,
             state: Mutex::default(),
+            #[cfg(target_os = "macos")]
+            quarantine: None,
+            quarantine_lost: AtomicBool::new(false),
             succeeded: false,
         };
         ex.make_dest()?;
         ex.root = fs::canonicalize(dest)?;
         Ok(ex)
+    }
+
+    /// Give every file and folder that this extraction makes the quarantine mark `value`. A mark
+    /// that cannot be set is reported once and fails nothing. Does nothing on other systems.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut, unused_variables))]
+    pub fn with_quarantine(mut self, value: Option<Vec<u8>>) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            self.quarantine = value;
+            // The destination may have been made already.
+            for (path, _) in &self.lock().new_dirs {
+                self.mark_dir(path);
+            }
+        }
+        self
+    }
+
+    /// The archive is marked, or may be, and what is extracted will not be.
+    pub(crate) fn quarantine_lost(&self) {
+        self.quarantine_lost.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mark_file(&self, file: &File) {
+        use xattr::FileExt;
+        if let Some(value) = &self.quarantine
+            && file.set_xattr(QUARANTINE, value).is_err()
+        {
+            self.quarantine_lost();
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn mark_file(&self, _file: &File) {}
+
+    /// Never follows a link.
+    #[cfg(target_os = "macos")]
+    fn mark_dir(&self, path: &Path) {
+        if let Some(value) = &self.quarantine
+            && xattr::set(path, QUARANTINE, value).is_err()
+        {
+            self.quarantine_lost();
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn mark_dir(&self, _path: &Path) {}
+
+    /// On a disk without extended attributes, macOS keeps those of `x` in a file `._x`. Whether
+    /// `path` is such a file with the mark in it, which an entry must not replace.
+    #[cfg(target_os = "macos")]
+    fn holds_mark(&self, path: &Path) -> bool {
+        use std::io::Read;
+        let Some(value) = self.quarantine.as_deref().filter(|v| !v.is_empty()) else {
+            return false;
+        };
+        let is_store_name =
+            path.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b"._"));
+        if !is_store_name || !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+            return false;
+        }
+        // The attributes are at the start of the file.
+        let mut start = Vec::new();
+        let read = File::open(path).and_then(|f| f.take(64 * 1024).read_to_end(&mut start));
+        // The magic number of an AppleDouble file.
+        read.is_ok()
+            && start.starts_with(&[0, 5, 22, 7])
+            && start.windows(value.len()).any(|part| part == value)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn holds_mark(&self, _path: &Path) -> bool {
+        false
     }
 
     /// Like `create_dir_all`, but notes which folders are new.
@@ -362,6 +449,10 @@ impl<'a> Extractor<'a> {
         // Nothing can fail from here on. This changes folder dates, so it comes before those.
         state.set_aside.clear();
         restore_dirs(&mut state);
+        if self.quarantine_lost.load(Ordering::Relaxed) {
+            let dest = self.dest.display().to_string();
+            state.skip(&dest, "the \"downloaded from the internet\" mark could not be kept");
+        }
         let skipped = std::mem::take(&mut state.skipped);
         drop(state);
         self.succeeded = true;
@@ -440,6 +531,7 @@ impl<'a> Extractor<'a> {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     fs::create_dir(&path)?;
                     state.add_dir(&path)?;
+                    self.mark_dir(&path);
                     true
                 }
                 Err(e) => return Err(e.into()),
@@ -458,6 +550,11 @@ impl<'a> Extractor<'a> {
     /// Decide what happens to an entry. Called when it is opened and again when it is put in
     /// place, because another entry or program may have taken the name in between.
     fn decide(&self, state: &mut State, slot: &Slot) -> Result<Decision, RustyRarError> {
+        if self.holds_mark(&slot.path) {
+            let reason = "this disk keeps the \"downloaded from the internet\" mark in this file";
+            state.skip(&slot.name, reason);
+            return Ok(Decision::Skip);
+        }
         // The same name again: the last one wins.
         if let Some(placed) = state.placed.get(&slot.key) {
             return Ok(Decision::Replace(placed.path.clone()));
@@ -822,6 +919,8 @@ impl OutFile<'_> {
         let extractor = self.extractor;
         extractor.cancel.check()?;
         let temp = self.out.into_inner().into_inner().map_err(|e| e.into_error())?;
+        // Before the mode, which may forbid it, and before the file has its name.
+        extractor.mark_file(temp.as_file());
         let details = set_details(temp.as_file(), self.meta);
         // Closes the file: Windows cannot rename an open one.
         let temp = temp.into_temp_path();

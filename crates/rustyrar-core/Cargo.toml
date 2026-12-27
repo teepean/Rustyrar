@@ -26,6 +26,9 @@ tempfile.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+xattr = "1"
+
 # `RUSTFLAGS="--cfg path_ids" cargo test` runs the way files are identified on Windows.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(path_ids)"] }
