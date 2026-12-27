@@ -7,13 +7,13 @@ import SwiftUI
 /// All archive windows. Each archive has one.
 @MainActor final class ArchiveWindows {
     private let queue: JobQueue
-    private let drop: ([URL]) -> Void
-    private let add: () -> Void
+    private let drop: ([URL], NSWindow) -> Void
+    private let add: (NSWindow) -> Void
     private let engine = RustEngine()
     private let temporary = TemporaryFolders()
     private var controllers: [String: ArchiveWindowController] = [:]
 
-    init(queue: JobQueue, drop: @escaping ([URL]) -> Void, add: @escaping () -> Void) {
+    init(queue: JobQueue, drop: @escaping ([URL], NSWindow) -> Void, add: @escaping (NSWindow) -> Void) {
         self.queue = queue
         self.drop = drop
         self.add = add
@@ -63,7 +63,9 @@ import SwiftUI
     var shownPreview = ArchiveBrowser.Preview.none
 
     private let queue: JobQueue
-    private let add: () -> Void
+    private let engine: ArchiveEngine
+    private let defaults: UserDefaults
+    private let add: (NSWindow) -> Void
     private let selected = SelectedCount()
     private var watching: AnyCancellable?
     private var hasNews = false
@@ -76,8 +78,10 @@ import SwiftUI
     private var noticeHeight: NSLayoutConstraint?
 
     init(archive: URL, engine: ArchiveEngine, temporary: TemporaryFolders, queue: JobQueue, defaults: UserDefaults = .standard,
-         drop: @escaping ([URL]) -> Void, add: @escaping () -> Void) {
+         drop: @escaping ([URL], NSWindow) -> Void, add: @escaping (NSWindow) -> Void) {
         self.queue = queue
+        self.engine = engine
+        self.defaults = defaults
         self.add = add
         let settings = ArchiveWindowSettings(from: defaults)
         let asker = Asker()
@@ -103,7 +107,7 @@ import SwiftUI
         toolbar.delegate = self
         toolbar.displayMode = .iconOnly
         window.toolbar = toolbar
-        window.contentView = FileDropView(makeContent(), onDrop: drop)
+        window.contentView = FileDropView(makeContent()) { [unowned window] in drop($0, window) }
         window.initialFirstResponder = list.view
 
         list.view.target = self
@@ -290,7 +294,7 @@ import SwiftUI
 
     @objc func find(_ sender: Any?) { search.beginSearchInteraction() }
     @objc func loadAgain(_ sender: Any?) { browser.load() }
-    @objc func addToArchive(_ sender: Any?) { add() }
+    @objc func addToArchive(_ sender: Any?) { if let window, window.attachedSheet == nil { add(window) } }
     @objc func testArchive(_ sender: Any?) {
         if browser.isUsable { queue.add(browser.test, known: browser.passwords) }
     }
@@ -303,9 +307,22 @@ import SwiftUI
     @objc func extractToFolder(_ sender: Any?) { extractSelected { .toFolder } }
 
     @objc func extractToOther(_ sender: Any?) {
-        extractSelected { [weak self] in
-            guard let window = self?.window else { return nil }
-            return await chooseFolder(L("Choose where to extract to."), over: window).map(ExtractTarget.custom)
+        guard browser.isUsable, let window, window.attachedSheet == nil else { return }
+        let nodes = list.selection
+        Task {
+            let form = await ExtractForm.make(for: [browser.archive], engine: engine, defaults: defaults)
+            guard await runExtractSheet(form, title: extractTitle(nodes), over: window), browser.isUsable,
+                  let work = await browser.extraction(of: nodes, to: .custom(form.folder)) else { return }
+            form.save()
+            queue.add(work.with(password: form.password), known: browser.passwords, existing: form.existing.choice)
+        }
+    }
+
+    private func extractTitle(_ nodes: [EntryNode]) -> String {
+        switch nodes.count {
+        case 0: return fill(L("Extract \"%@\""), displayName(browser.archive.lastPathComponent))
+        case 1: return fill(L("Extract \"%@\""), nodes[0].displayName)
+        default: return fill(L("Extract %@ Selected Items"), nodes.count.formatted())
         }
     }
 

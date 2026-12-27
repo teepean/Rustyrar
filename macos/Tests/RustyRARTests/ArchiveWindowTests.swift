@@ -76,7 +76,7 @@ private final class MemoryDefaults: UserDefaults {
         let engine = ListEngine(listing)
         queue = JobQueue(engine: engine)
         controller = ArchiveWindowController(archive: archive, engine: engine, temporary: TemporaryFolders(in: folder), queue: queue, defaults: defaults,
-                                             drop: { [unowned self] in dropped.append($0) }, add: {})
+                                             drop: { [unowned self] files, _ in dropped.append(files) }, add: { _ in })
         try await settle()
     }
 
@@ -356,6 +356,16 @@ private final class MemoryDefaults: UserDefaults {
         controller.browser.message = nil
         let after = try await height()
         XCTAssertEqual(after, none, accuracy: 1)
+    }
+
+    func testExtractFilesNeedsAnArchive() async throws {
+        let holiday = holiday, listing = listing(holiday)
+        try await open { listing }
+        XCTAssertEqual(extractItems().map(\.title), ["Here", "To New Folder", "Extract Files…"])
+        controller.window?.close()
+        controller.extractToOther(nil)
+        try await settle()
+        XCTAssertTrue(queue.jobs.isEmpty)
     }
 
     // ---- Pictures to look at ----

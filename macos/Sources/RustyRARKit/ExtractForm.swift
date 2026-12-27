@@ -1,0 +1,92 @@
+import Combine
+import FinderShared
+import Foundation
+
+/// What the Extract Files… sheet knows, without its views.
+@MainActor public final class ExtractForm: ObservableObject {
+    public enum Existing: String, CaseIterable, Sendable {
+        case ask, replace, keepBoth, skip
+
+        /// Nil asks for each file.
+        public var choice: ConflictChoice? {
+            switch self {
+            case .ask: return nil
+            case .replace: return .replace
+            case .keepBoth: return .keepBoth
+            case .skip: return .skip
+            }
+        }
+    }
+
+    public struct Extraction: Equatable, Sendable {
+        public let work: JobWork
+        public let existing: ConflictChoice?
+    }
+
+    private static let key = "extractFolders"
+    private static let folderLimit = 5
+
+    public let archives: [URL]
+    /// The last ones that were used and are still there.
+    public let recentFolders: [URL]
+    @Published public var folder: URL
+    @Published public var existing = Existing.ask
+    @Published public var password = ""
+    /// Gives each of several archives a folder with its name.
+    @Published public var usesOwnFolders: Bool
+
+    private let engine: ArchiveEngine
+    private let defaults: UserDefaults
+
+    public static func make(for archives: [URL], engine: ArchiveEngine, defaults: UserDefaults) async -> ExtractForm {
+        let saved = (defaults.stringArray(forKey: key) ?? []).filter { $0.hasPrefix("/") }.map(URL.init(exactPath:))
+        let there = try? await onDisk {
+            saved.filter { folder in
+                var info = stat()
+                return stat(folder.exactPath, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
+            }
+        }
+        return ExtractForm(archives, there ?? [], engine, defaults)
+    }
+
+    private init(_ archives: [URL], _ recent: [URL], _ engine: ArchiveEngine, _ defaults: UserDefaults) {
+        self.archives = archives
+        self.engine = engine
+        self.defaults = defaults
+        let usual = archives.first?.folder ?? URL(exactPath: NSHomeDirectory())
+        folder = usual
+        recentFolders = Array(recent.filter { $0 != usual }.prefix(Self.folderLimit))
+        usesOwnFolders = archives.count > 1
+    }
+
+    /// The folder that the first archive is in.
+    public var usualFolder: URL { archives.first?.folder ?? folder }
+    public var canUseOwnFolders: Bool { archives.count > 1 }
+    /// Then the button to extract is not on the Return key.
+    public var replaces: Bool { existing == .replace }
+
+    /// One for each archive.
+    public func jobs() -> [Extraction] {
+        var used: Set<String> = []
+        return archives.map { archive in
+            var target = folder
+            if canUseOwnFolders, usesOwnFolders, let name = try? engine.destination(of: archive, target: .toFolder).lastPathComponent {
+                // Archives with the same name get folders of their own too.
+                var number = 1
+                repeat {
+                    target = folder.appending(exactName: number == 1 ? name : "\(name) \(number)")
+                    number += 1
+                } while !used.insert(target.exactPath.lowercased()).inserted
+            }
+            return Extraction(work: .extract(ExtractRequest(archivePath: archive, target: .custom(target), password: password.isEmpty ? nil : password)),
+                              existing: existing.choice)
+        }
+    }
+
+    /// The folder for the next time.
+    public func save() {
+        let older = (defaults.stringArray(forKey: Self.key) ?? []).filter { $0 != folder.exactPath }
+        // Some more, as those that are gone are left out later.
+        defaults.set(Array(([folder.exactPath] + older).prefix(2 * Self.folderLimit)), forKey: Self.key)
+    }
+}

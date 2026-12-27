@@ -288,11 +288,12 @@ struct DetailList: View {
 }
 
 /// Asks where to extract to. The panel goes away when the task is cancelled.
-@MainActor func chooseFolder(_ message: String, over host: NSWindow) async -> URL? {
+@MainActor func chooseFolder(_ message: String, over host: NSWindow, startingAt start: URL? = nil) async -> URL? {
     let panel = NSOpenPanel()
     panel.canChooseFiles = false
     panel.canChooseDirectories = true
     panel.canCreateDirectories = true
+    if let start { panel.directoryURL = start }
     panel.prompt = L("Choose")
     panel.message = message
     Front.show(host, needsAnswer: true)
@@ -317,11 +318,10 @@ struct DetailList: View {
         await progress.withSheet(forJob: true) { await ask(question, over: $0) }
     }
 
-    func password(for archive: URL, wrong: Bool) async -> String? {
+    func password(for archive: URL, _ refused: RefusedPasswords) async -> String? {
         await askInSheet(Question(
             title: fill(L("Enter the password for \"%@\"."), singleLine(archive.lastPathComponent)),
-            text: wrong ? L("That password did not work, or the archive is damaged.") : "",
-            asksForPassword: true, buttons: [L("OK")], cancel: L("Cancel")
+            text: refusedText(refused), asksForPassword: true, buttons: [L("OK")], cancel: L("Cancel")
         ))?.password
     }
 
@@ -331,7 +331,7 @@ struct DetailList: View {
             title: fill(L("\"%@\" already exists."), singleLine(file.lastPathComponent)),
             text: fill(L("Do you want to keep both files, or replace the one in \"%@\"?"),
                        singleLine(file.deletingLastPathComponent().lastPathComponent)),
-            checkbox: L("Apply to all"), buttons: [L("Keep Both"), L("Replace"), L("Skip")], cancel: L("Cancel")
+            checkbox: L("Apply to All"), buttons: [L("Keep Both"), L("Replace"), L("Skip")], cancel: L("Cancel")
         )
         let answer = await progress.withSheet(forJob: true) { [progress] host -> Answer? in
             while !Task.isCancelled {
@@ -351,6 +351,15 @@ struct DetailList: View {
     }
 
     func confirmLarge(_ warning: ExtractWarning) async -> Bool { await askInSheet(largeQuestion(warning)) != nil }
+}
+
+func refusedText(_ refused: RefusedPasswords) -> String {
+    let wrong = L("That password did not work, or the archive is damaged.")
+    switch refused {
+    case .none: return ""
+    case .one: return wrong
+    case .several: return wrong + "\n" + L("Some files may have another password. Try selecting fewer files in the window of the archive.")
+    }
 }
 
 /// For jobs, and for a copy that is to be opened.

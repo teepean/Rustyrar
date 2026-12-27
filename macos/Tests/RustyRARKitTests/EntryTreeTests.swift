@@ -8,6 +8,18 @@ func entry(_ path: String, _ size: UInt64 = 1, isDir: Bool = false, modified: St
 }
 
 final class EntryTreeTests: XCTestCase {
+    /// A RAR can call a link a folder too.
+    func testALinkThatIsCalledAFolder() throws {
+        var link = entry("d/link", 0, isDir: true)
+        link.linkKind = .symbolic
+        let tree = EntryTree(entries: [entry("d", 0, isDir: true), link, entry("d/a", 3)])
+        let node = try XCTUnwrap(tree.allNodes.first { $0.name == "link" })
+        XCTAssertEqual(node.kind, .link)
+        XCTAssertFalse(node.isFolder)
+        XCTAssertEqual(tree.path(of: node), "d/link")
+        XCTAssertEqual(tree.size(of: tree.roots[0]).known, 3)
+    }
+
     private func tree(_ paths: String...) -> EntryTree { EntryTree(entries: paths.map { entry($0) }) }
 
     /// Every row, with its depth as spaces.

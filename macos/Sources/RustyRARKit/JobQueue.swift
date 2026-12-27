@@ -29,6 +29,7 @@ import Foundation
 
     private let engine: ArchiveEngine
     private let email: @MainActor (OperationSummary) -> Void
+    private let checksums: @MainActor (ChecksumReport) -> Void
     private let freeSpace: @Sendable (URL) -> UInt64?
     private var running: Running?
     /// For the jobs of archive windows that have not ended.
@@ -44,36 +45,52 @@ import Foundation
         var isCancelled = false
         var dismissQuestion: (() -> Void)?
         var choiceForAll: ConflictChoice?
+        /// How many passwords of the user did not work.
+        var refused = 0
         let known: KnownPasswords?
 
-        init(id: Job.ID, known: KnownPasswords?) {
-            self.id = id
+        init(_ job: Job, known: KnownPasswords?) {
+            id = job.id
+            choiceForAll = job.existing
             self.known = known
         }
     }
 
-    /// `email` gets each new archive that is to be emailed.
-    public convenience init(engine: ArchiveEngine, email: @escaping @MainActor (OperationSummary) -> Void = { _ in }) {
-        self.init(engine: engine, email: email, freeSpace: { RustyRARKit.freeSpace(at: $0) })
+    /// `email` gets each new archive that is to be emailed, and `checksums` those that are ready.
+    public convenience init(engine: ArchiveEngine, email: @escaping @MainActor (OperationSummary) -> Void = { _ in },
+                            checksums: @escaping @MainActor (ChecksumReport) -> Void = { _ in }) {
+        self.init(engine: engine, email: email, checksums: checksums, freeSpace: { RustyRARKit.freeSpace(at: $0) })
     }
 
     init(engine: ArchiveEngine, email: @escaping @MainActor (OperationSummary) -> Void,
+         checksums: @escaping @MainActor (ChecksumReport) -> Void = { _ in },
          freeSpace: @escaping @Sendable (URL) -> UInt64?) {
         self.engine = engine
         self.email = email
+        self.checksums = checksums
         self.freeSpace = freeSpace
     }
 
     // ---- The queue ----
 
-    /// `known` are tried before the user is asked for a password, and learn a new one that works.
+    /// - Parameters:
+    ///   - known: are tried before the user is asked for a password, and learn a new one that works.
+    ///   - existing: what to do with all files that exist already. Without it, the user is asked.
     @discardableResult
-    public func add(_ work: JobWork, known passwords: KnownPasswords? = nil) -> Job.ID {
-        let job = Job(work: work)
+    public func add(_ work: JobWork, known passwords: KnownPasswords? = nil, existing: ConflictChoice? = nil) -> Job.ID {
+        let job = Job(work: work, existing: existing)
         known[job.id] = passwords
         jobs.append(job)
         startNext()
         return job.id
+    }
+
+    /// The paths that new archives will have when their jobs are done.
+    public var plannedArchives: Set<String> {
+        Set(jobs.lazy.filter { !$0.state.isFinished }.compactMap { job in
+            if case .create(let request, _) = job.work { return request.outputPath.exactPath }
+            return nil
+        })
     }
 
     /// Only a job that runs can be paused.
@@ -171,7 +188,7 @@ import Foundation
     private func startNext() {
         guard running == nil, let index = jobs.firstIndex(where: { $0.state == .waiting }) else { return }
         jobs[index].state = .running
-        let next = Running(id: jobs[index].id, known: known[jobs[index].id])
+        let next = Running(jobs[index], known: known[jobs[index].id])
         let work = jobs[index].work
         running = next
         next.task = Task { await run(work, next) }
@@ -182,12 +199,19 @@ import Foundation
             let result = try await perform(work, running)
             finish(running.id, .done(result.userText), result)
             if case .create(_, thenEmail: true) = work, let summary = result.summary { email(summary) }
+            if case .checksums(let report) = result { checksums(report) }
         } catch {
-            let isCancelled = running.isCancelled || error is CancellationError || (error as? EngineError)?.code == "cancelled"
-            finish(running.id, isCancelled ? .cancelled : .failed(error.localizedDescription))
+            finish(running.id, Self.state(after: error, isCancelled: running.isCancelled))
         }
         self.running = nil
         startNext()
+    }
+
+    static func state(after error: Error, isCancelled: Bool) -> State {
+        // The user must know where the file is, also after a cancel.
+        if error is NotPutBack { return .failed(error.localizedDescription) }
+        let isCancelled = isCancelled || error is CancellationError || (error as? EngineError)?.code == "cancelled"
+        return isCancelled ? .cancelled : .failed(error.localizedDescription)
     }
 
     // ---- The work ----
@@ -219,8 +243,8 @@ import Foundation
             guard summary.ok else { throw EngineError(code: "damaged", message: "") }
             return .tested(summary)
         case .checksum(let files, let kinds):
-            try await check(files, running)
-            return .checksums(try await engine.checksum(files, kinds: kinds, job: running.engineJob, progress: progress))
+            // A file that is missing or can't be read is in the report.
+            return .checksums(try await RustyRARKit.checksums(of: files, kinds, engine, running.engineJob, progress))
         }
     }
 
@@ -269,7 +293,8 @@ import Foundation
             answer.given.wait()
             return answer.choice
         }
-        return try await withPassword(&request.password, archive, running) { [engine, request] password in
+        // Files that are not encrypted say nothing about a password.
+        return try await withPassword(&request.password, archive, running, provesFirst: listing.hasEncryptedEntries) { [engine, request] password in
             var request = request
             request.password = password
             return try await engine.extract(request, job: running.engineJob, progress: progress, conflict: conflict)
@@ -339,7 +364,7 @@ import Foundation
         let name = request.outputPath.lastPathComponent
         let folder = try await writableFolder(request.outputPath.deletingLastPathComponent(), running) { $0 }
         let split = request.volumeSize != nil
-        let newFolders = try await onDisk { try NewFolders(folder) }
+        let newFolders = try await onDisk { try NewFolders(folder, isPrivate: thenEmail) }
         do {
             request.overwrite = false
             var taken: Set<String> = []
@@ -348,6 +373,8 @@ import Foundation
                     freeOutput(folder.appending(exactName: name), split: split, taken: taken)
                 }
                 try stopIfCancelled(running)
+                // The name that it really gets.
+                change(running.id) { $0.work = .create(request, thenEmail: thenEmail) }
                 do {
                     let summary = try await engine.create(request, job: running.engineJob, progress: progress)
                     // Too late to stop it, but nobody will send it or look for it in a temporary folder.
@@ -412,14 +439,19 @@ import Foundation
     // ---- Questions ----
 
     /// Does `work`. Tries the known passwords, and then asks until one is right or the user gives up.
-    private func withPassword<Value>(_ password: inout String?, _ archive: URL, _ running: Running,
+    /// - Parameter provesFirst: whether the password that came with the request must be right if `work` succeeds.
+    ///   Most archives can be listed with any.
+    private func withPassword<Value>(_ password: inout String?, _ archive: URL, _ running: Running, provesFirst: Bool = false,
                                      _ work: (String?) async throws -> Value) async throws -> Value {
-        var tried: Set<String> = [], isAnswer = false
+        var tried: Set<String> = []
+        // Entered together with the request, or for an earlier step.
+        var isAnswer = password.map { !(running.known?.all.contains($0) ?? false) } ?? false
+        var isProven = provesFirst
         if password == nil { password = running.known?.all.first }
         while true {
             do {
                 let value = try await work(password)
-                if isAnswer, let password { running.known?.remember(password) }
+                if isAnswer, isProven, let password { running.known?.remember(password) }
                 return value
             } catch let error as EngineError where isAboutPassword(error) {
                 if let password { tried.insert(password) }
@@ -431,10 +463,13 @@ import Foundation
                 // The user did not enter a known one now, so nothing is said about it.
                 let isKnown = !isAnswer && password.map { running.known?.all.contains($0) ?? false } ?? false
                 let wrong = error.code == "invalid_password" && !isKnown
-                guard let answer = try await ask(running, { await $0.password(for: archive, wrong: wrong) })
+                if wrong { running.refused += 1 }
+                let refused: RefusedPasswords = !wrong ? .none : running.refused < 2 ? .one : .several
+                guard let answer = try await ask(running, { await $0.password(for: archive, refused) })
                 else { throw CancellationError() }
                 password = answer
                 isAnswer = true
+                isProven = true
             }
         }
     }
@@ -543,9 +578,15 @@ extension JobResult {
         let text: String
         switch self {
         case .extracted(let summary): text = fill(L("Extracted to \"%@\"."), summary.outputPath.lastPathComponent)
-        case .created(let summary): text = fill(L("Created \"%@\"."), summary.outputPath.lastPathComponent)
+        case .created(let summary):
+            text = summary.volumeCount > 1 ? fill(L("Created \"%@\" and the other files of this archive, %@ in all."),
+                                                  summary.outputPath.lastPathComponent, summary.volumeCount.formatted())
+                : fill(L("Created \"%@\"."), summary.outputPath.lastPathComponent)
         case .tested: text = L("No problems were found.")
-        case .checksums: text = L("The checksums are ready.")
+        case .checksums(let report):
+            let count = report.failures
+            text = count == 0 ? L("The checksums are ready.") : count == 1 ? L("1 item could not be read. The others are ready.")
+                : fill(L("%@ items could not be read. The others are ready."), count.formatted())
         }
         switch summary?.skipped.count ?? 0 {
         case 0: return text

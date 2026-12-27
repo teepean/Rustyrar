@@ -140,7 +140,8 @@ public struct EntryTree: Sendable {
             var parent: Int32 = 0
             for (index, part) in parts.enumerated() {
                 let isLast = index == parts.count - 1
-                guard !isLast || entry.isDir else {
+                // A RAR can call a link a folder. Nothing is in it.
+                guard !isLast || entry.isDir && entry.linkKind == nil else {
                     parents.append(parent)
                     drafts.append(Draft(name: part, isFolder: false, entry: entry))
                     if let earlier = files.updateValue(Int32(drafts.count), forKey: FolderKey(parent: parent, name: part)) {

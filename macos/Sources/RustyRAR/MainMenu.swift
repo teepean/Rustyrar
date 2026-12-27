@@ -43,7 +43,8 @@ import FinderShared
         item(L("Quick Look"), #selector(ArchiveWindowController.togglePreview(_:)), "y"),
         .separator(),
         extract,
-        item(L("Add to Archive…"), #selector(ArchiveWindowController.addToArchive(_:))),
+        // The window takes it, or the app if there is none.
+        item(L("Add to Archive…"), #selector(ArchiveWindowController.addToArchive(_:)), "n"),
         item(L("Test Archive"), #selector(ArchiveWindowController.testArchive(_:)), "t"),
         item(L("Load Again"), #selector(ArchiveWindowController.loadAgain(_:)), "r"),
     ])
@@ -88,5 +89,5 @@ import FinderShared
 @MainActor func extractItems() -> [NSMenuItem] {
     [NSMenuItem(title: L("Here"), action: #selector(ArchiveWindowController.extractHere(_:)), keyEquivalent: ""),
      NSMenuItem(title: L("To New Folder"), action: #selector(ArchiveWindowController.extractToFolder(_:)), keyEquivalent: ""),
-     NSMenuItem(title: L("Choose Folder…"), action: #selector(ArchiveWindowController.extractToOther(_:)), keyEquivalent: "")]
+     NSMenuItem(title: L("Extract Files…"), action: #selector(ArchiveWindowController.extractToOther(_:)), keyEquivalent: "")]
 }

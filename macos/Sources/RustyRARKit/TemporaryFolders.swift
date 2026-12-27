@@ -87,33 +87,11 @@ public final class TemporaryFolders: @unchecked Sendable {
         }
     }
 
-    /// The newest of all that is in it. Nil if a part can't be read. A file has the date of the archive, so this is
-    /// about when the system last changed it.
-    private func lastChange(in folder: URL) -> Date? {
-        guard let path = strdup(folder.exactPath) else { return nil }
-        defer { free(path) }
-        var paths: [UnsafeMutablePointer<CChar>?] = [path, nil]
-        guard let files = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else { return nil }
-        defer { fts_close(files) }
-        var newest: Double?
-        while let file = fts_read(files) {
-            if [FTS_DNR, FTS_ERR, FTS_NS].contains(Int32(file.pointee.fts_info)) { return nil }
-            guard let time = file.pointee.fts_statp?.pointee.st_ctimespec else { return nil }
-            newest = max(newest ?? 0, Double(time.tv_sec))
-        }
-        return newest.map(Date.init(timeIntervalSince1970:))
-    }
-
     private func isRunning(_ pid: pid_t, since start: Int64) -> Bool {
         if kill(pid, 0) != 0, errno == ESRCH { return false }
         // If the time can't be read, it may well be the one.
         guard start != 0, let now = startTime(of: pid) else { return true }
         return now == start
-    }
-
-    private func isFolderOfUser(_ folder: URL) -> Bool {
-        var info = stat()
-        return lstat(folder.exactPath, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR && info.st_uid == getuid()
     }
 }
 
@@ -125,4 +103,27 @@ func startTime(of pid: pid_t) -> Int64? {
     guard sysctl(&name, UInt32(name.count), &info, &size, nil, 0) == 0, size > 0, info.kp_proc.p_pid == pid else { return nil }
     let time = info.kp_proc.p_starttime
     return Int64(time.tv_sec) * 1_000_000 + Int64(time.tv_usec)
+}
+
+/// The newest of all that is in it. Nil if a part can't be read. A file has the date of the archive, so this is
+/// about when the system last changed it.
+func lastChange(in folder: URL) -> Date? {
+    guard let path = strdup(folder.exactPath) else { return nil }
+    defer { free(path) }
+    var paths: [UnsafeMutablePointer<CChar>?] = [path, nil]
+    guard let files = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else { return nil }
+    defer { fts_close(files) }
+    var newest: Double?
+    while let file = fts_read(files) {
+        if [FTS_DNR, FTS_ERR, FTS_NS].contains(Int32(file.pointee.fts_info)) { return nil }
+        guard let time = file.pointee.fts_statp?.pointee.st_ctimespec else { return nil }
+        newest = max(newest ?? 0, Double(time.tv_sec))
+    }
+    return newest.map(Date.init(timeIntervalSince1970:))
+}
+
+/// A link to one does not count.
+func isFolderOfUser(_ folder: URL) -> Bool {
+    var info = stat()
+    return lstat(folder.exactPath, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR && info.st_uid == getuid()
 }

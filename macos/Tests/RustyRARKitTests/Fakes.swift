@@ -102,13 +102,17 @@ let cancelled = EngineError(code: "cancelled", message: "")
 /// Notes the questions and gives the answers of the closures.
 @MainActor final class FakePrompter: JobPrompter {
     var asked: [String] = []
+    /// The question had the hint about several passwords.
+    var hints: [Bool] = []
     var onPassword: (Bool) async -> String? = { _ in nil }
     var onConflict: (URL) async -> (ConflictChoice, Bool) = { _ in (.skip, false) }
     var onDestination: () async -> URL? = { nil }
     var onLarge: () async -> Bool = { false }
     var warnings: [ExtractWarning] = []
 
-    func password(for archive: URL, wrong: Bool) async -> String? {
+    func password(for archive: URL, _ refused: RefusedPasswords) async -> String? {
+        let wrong = refused != .none
+        hints.append(refused == .several)
         asked.append(wrong ? "wrong password" : "password")
         return await onPassword(wrong)
     }

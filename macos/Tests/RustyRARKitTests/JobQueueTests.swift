@@ -239,7 +239,6 @@ final class JobQueueTests: XCTestCase {
         let gone = folder.url.appending(exactName: "gone.zip")
         queue.add(.test(gone))
         queue.add(extraction(gone))
-        queue.add(.checksum([gone], [.md5]))
         queue.add(.create(CreateRequest(inputs: [gone], outputPath: folder.url.appending(exactName: "x.zip"), format: .zip),
                           thenEmail: false))
         await queue.waitUntilFinished()
@@ -263,6 +262,34 @@ final class JobQueueTests: XCTestCase {
         XCTAssertEqual(engine.extracted.value.map(\.password), ["right"])
         guard case .done = queue.jobs[0].state else { return XCTFail() }
         XCTAssertFalse("\(queue.jobs)".contains("right"))
+    }
+
+    /// After the second one, it can be that the files have different passwords.
+    func testTheHintAfterTwoWrongPasswords() async throws {
+        engine.onList = { path, password in
+            guard let password else { throw passwordRequired }
+            guard password.hasSuffix("right") else { throw invalidPassword }
+            return listing(path)
+        }
+        engine.onExtract = { request, _ in
+            guard request.password == "really right" else { throw invalidPassword }
+            return summary(request.archivePath)
+        }
+        let answers = Shared(["bad", "right", "worse", "really right"])
+        prompter.onPassword = { _ in answers.change { $0.removeFirst() } }
+        let archive = try folder.file("a.zip")
+        queue.add(extraction(archive))
+        await queue.waitUntilFinished()
+        XCTAssertEqual(prompter.asked, ["password", "wrong password", "wrong password", "wrong password"])
+        XCTAssertEqual(prompter.hints, [false, false, true, true])
+        // One from the sheet counts too, and the next archive starts anew.
+        prompter.hints = []
+        prompter.asked = []
+        answers.change { $0 = ["really right"] }
+        queue.add(.extract(ExtractRequest(archivePath: archive, target: .here, password: "from the sheet")))
+        await queue.waitUntilFinished()
+        XCTAssertEqual(prompter.asked, ["wrong password"])
+        XCTAssertEqual(prompter.hints, [false])
     }
 
     /// Many archives can be listed without a password, but not extracted or tested.
@@ -346,6 +373,79 @@ final class JobQueueTests: XCTestCase {
         await queue.waitUntilFinished()
         XCTAssertEqual(prompter.asked, ["conflict 1", "conflict 2", "conflict 1", "conflict 2"])
         XCTAssertEqual(choices.value, [.replace, .keepBoth, .keepBoth, .replace, .keepBoth, .keepBoth])
+    }
+
+    func testAPasswordFromTheSheetIsOnlyRememberedIfItWorked() async throws {
+        let archive = try folder.file("a.zip"), known = KnownPasswords()
+        func request(_ password: String) -> JobWork { .extract(ExtractRequest(archivePath: archive, target: .here, password: password)) }
+        // It can be listed with any password.
+        engine.onList = { path, _ in
+            var listing = listing(path)
+            listing.hasEncryptedEntries = true
+            return listing
+        }
+        engine.onExtract = { request, _ in
+            guard request.password == "right" else { throw invalidPassword }
+            return summary(request.archivePath)
+        }
+        prompter.onPassword = { _ in nil }
+        queue.add(request("wrong"), known: known)
+        await queue.waitUntilFinished()
+        XCTAssertEqual(prompter.asked, ["wrong password"])
+        XCTAssertEqual(known.all, [])
+        queue.add(request("right"), known: known)
+        await queue.waitUntilFinished()
+        XCTAssertEqual(known.all, ["right"])
+        XCTAssertEqual(prompter.asked, ["wrong password"])
+    }
+
+    func testAFileThatCouldNotBePutBackIsToldAfterACancel() {
+        let file = URL(exactPath: "/x/.hidden/a")
+        let error = NotPutBack(files: [(name: "a", place: file)])
+        XCTAssertEqual(JobQueue.state(after: error, isCancelled: true), .failed(error.localizedDescription))
+        XCTAssertEqual(JobQueue.state(after: EngineError(code: "io", message: "x"), isCancelled: true), .cancelled)
+        XCTAssertEqual(JobQueue.state(after: CancellationError(), isCancelled: false), .cancelled)
+    }
+
+    /// Others on this Mac can't look into it.
+    func testTheFolderForAnEmailIsPrivate() async throws {
+        let output = folder.url.appending(exactName: "mail/x/a.zip")
+        engine.onCreate = { request, _ in
+            for path in ["mail", "mail/x"] {
+                var info = stat()
+                XCTAssertEqual(lstat(request.outputPath.exactPath.components(separatedBy: "/mail/")[0] + "/" + path, &info), 0)
+                XCTAssertEqual(info.st_mode & 0o777, 0o700)
+            }
+            return summary(request.outputPath)
+        }
+        queue.add(.create(CreateRequest(inputs: [try folder.file("a")], outputPath: output, format: .zip), thenEmail: true))
+        await queue.waitUntilFinished()
+        XCTAssertTrue(queue.jobs[0].state.isFinished)
+        guard case .done = queue.jobs[0].state else { return XCTFail("\(queue.jobs[0].state)") }
+    }
+
+    /// The choice of the Extract Files… sheet.
+    func testAChoiceForAllExistingFiles() async throws {
+        let archive = try folder.file("a.zip"), choices = Shared<[ConflictChoice]>([])
+        engine.onExtract = { request, call in
+            XCTAssertFalse(request.overwrite)
+            for name in ["1", "2"] {
+                let choice = call.conflict(URL(exactPath: "/x/\(name)"))
+                choices.change { $0.append(choice) }
+            }
+            return summary(request.archivePath)
+        }
+        for choice in [ConflictChoice.keepBoth, .skip, .replace] {
+            queue.add(extraction(archive), existing: choice)
+            await queue.waitUntilFinished()
+            XCTAssertEqual(choices.value, [choice, choice])
+            choices.change { $0 = [] }
+        }
+        XCTAssertEqual(prompter.asked, [])
+        prompter.onConflict = { _ in (.skip, false) }
+        queue.add(extraction(archive))
+        await queue.waitUntilFinished()
+        XCTAssertEqual(prompter.asked, ["conflict 1", "conflict 2"])
     }
 
     func testOverwriteDoesNotAsk() async throws {
@@ -597,7 +697,7 @@ final class JobQueueTests: XCTestCase {
         await queue.waitUntilFinished()
         XCTAssertEqual(folder.names, ["big", "old 2.7z.001", "old 2.7z.002", "old 2.7z.003", "old.7z.001", "old.7z.002"])
         for name in ["old.7z.001", "old.7z.002"] { XCTAssertEqual(read(folder.url.appending(exactName: name)), "hello") }
-        XCTAssertEqual(queue.jobs[0].state, .done("Created \"old 2.7z.001\"."))
+        XCTAssertEqual(queue.jobs[0].state, .done("Created \"old 2.7z.001\" and the other files of this archive, 3 in all."))
         guard case .created(let made)? = queue.jobs[0].result else { return XCTFail() }
         XCTAssertEqual(made.outputPath, folder.url.appending(exactName: "old 2.7z.001"))
     }
@@ -726,11 +826,12 @@ final class JobQueueTests: XCTestCase {
 
     func testChecksumsAreKept() async throws {
         let file = try folder.file("a")
-        let sums = [FileChecksums(path: file, size: 5, values: [.init(kind: .md5, value: "00")])]
-        engine.onChecksum = { _, _ in sums }
+        let values = [FileChecksums.Value(kind: .md5, value: "00")]
+        engine.onChecksum = { files, _ in files.map { FileChecksums(path: $0, size: 5, values: values) } }
         queue.add(.checksum([file], [.md5]))
         await queue.waitUntilFinished()
-        XCTAssertEqual(queue.jobs[0].result, .checksums(sums))
+        guard case .checksums(let report) = queue.jobs[0].result else { return XCTFail() }
+        XCTAssertEqual(report.files, [.init(file: file, outcome: .values(values))])
     }
 
     func testFreeSpaceIsKnown() throws {

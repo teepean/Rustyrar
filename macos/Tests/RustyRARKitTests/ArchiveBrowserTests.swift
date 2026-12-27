@@ -661,14 +661,6 @@ private func event(percent: Double) -> ProgressEvent {
     }
 }
 
-/// Settings that are never written to the disk.
-final class MemoryDefaults: UserDefaults {
-    private var values: [String: Any] = [:]
-    override func object(forKey key: String) -> Any? { values[key] }
-    override func data(forKey key: String) -> Data? { values[key] as? Data }
-    override func set(_ value: Any?, forKey key: String) { values[key] = value }
-}
-
 final class ArchiveWindowSettingsTests: XCTestCase {
     func testAreRemembered() throws {
         let defaults = MemoryDefaults()

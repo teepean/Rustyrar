@@ -137,7 +137,8 @@ struct NewFolders: Sendable {
 
     /// Makes this folder and those above it that are missing. Not with `FileManager`, which would
     /// change the bytes of the names.
-    init(_ folder: URL) throws {
+    /// - Parameter isPrivate: only this user can look into them.
+    init(_ folder: URL, isPrivate: Bool = false) throws {
         var missing: [URL] = []
         let existing = closestExisting(folder)
         var next = folder
@@ -146,7 +147,7 @@ struct NewFolders: Sendable {
             next.deleteLastPathComponent()
         }
         for folder in missing.reversed() {
-            if mkdir(folder.exactPath, 0o777) == 0 {
+            if mkdir(folder.exactPath, isPrivate ? 0o700 : 0o777) == 0 {
                 made.append(folder)
             } else if errno != EEXIST {
                 let reason = String(cString: strerror(errno))

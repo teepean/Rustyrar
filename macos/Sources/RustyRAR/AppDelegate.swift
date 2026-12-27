@@ -3,13 +3,20 @@ import FinderShared
 import RustyRARKit
 
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let queue = JobQueue(engine: RustEngine())
+    private let engine = RustEngine()
+    private lazy var queue = JobQueue(
+        engine: engine,
+        email: { [unowned self] archive in handle { [self] in await mailer.compose(archive.outputPath) } },
+        checksums: { ChecksumWindow.show($0) })
+    private lazy var mailer = Mailer(
+        reveal: { NSWorkspace.shared.activateFileViewerSelecting([$0]) },
+        tell: { _ = await ask(Question(title: L("RustyRAR can't open a message with the archive."), text: $0, buttons: [L("OK")])) })
     private lazy var progress = ProgressWindow(queue: queue)
     private lazy var prompter = Prompter(progress: progress)
     private lazy var requests = RequestHandler(
         token: Self.token, queue: queue,
         confirm: { [unowned self] in await confirm($0, $1) },
-        openWindow: { [unowned self] in openWindow(for: $0, $1) },
+        openWindow: { [unowned self] command, files in command == .open ? openArchives(files) : extract(files) },
         showCompress: { [unowned self] in showCompress($0, thenEmail: $1) },
         showError: { [unowned self] in notify($0, isTrusted: $1) }
     )
@@ -17,8 +24,8 @@ import RustyRARKit
         finderToken(in: .standard, domain: Bundle.main.bundleIdentifier ?? "dev.rustyrar.native")
     }
     private lazy var welcome = WelcomeWindow(open: { [unowned self] in chooseArchives(nil) }, drop: { [unowned self] in take($0) })
-    private lazy var archives = ArchiveWindows(queue: queue, drop: { [unowned self] in take($0) },
-                                               add: { [unowned self] in showCompress([], thenEmail: false) })
+    private lazy var archives = ArchiveWindows(queue: queue, drop: { [unowned self] in take($0, over: $1) },
+                                               add: { [unowned self] in showCompress([], thenEmail: false, over: $0) })
     private let notice = Notice()
 
     private var hasLaunched = false
@@ -40,6 +47,7 @@ import RustyRARKit
         // Makes the token for the Finder extension, if this is the first time.
         _ = Self.token
         archives.removeOldCopies()
+        DispatchQueue.global(qos: .utility).async { Mailer.removeOld() }
         NotificationCenter.default.addObserver(
             self, selector: #selector(windowWillClose), name: NSWindow.willCloseNotification, object: nil)
     }
@@ -142,15 +150,11 @@ import RustyRARKit
                 // The request itself comes in a moment.
                 handle { try? await Task.sleep(for: .seconds(10)) }
             }
-            guard let request = FinderRequest(url: url) else { continue }
-            if request.command.isAvailable {
-                handle { [self] in await requests.handle(url) }
-            } else if requests.isTrusted(request), request.part?.number ?? 1 == 1 {
-                // Others get no answer: nothing would be done for them anyway.
-                tellNotReady()
-            }
+            guard FinderRequest(url: url) != nil else { continue }
+            handle { [self] in await requests.handle(url) }
         }
-        if !files.isEmpty { openArchives(files) }
+        // Archives that were opened, and whatever was dropped on the icon in the Dock.
+        if !files.isEmpty { take(files) }
     }
 
     /// Each in its own window. The start window has done its job then.
@@ -162,11 +166,43 @@ import RustyRARKit
     }
 
     /// For files that were dropped.
-    private func take(_ files: [URL]) {
+    private func take(_ files: [URL], over window: NSWindow? = nil) {
         handle { [self] in
             let files = await IncomingFiles(files)
             if !files.archives.isEmpty { openArchives(files.archives) }
-            if !files.others.isEmpty { showCompress(files.others, thenEmail: false) }
+            if !files.others.isEmpty { showCompress(files.others, thenEmail: false, over: window) }
+        }
+    }
+
+    /// Without files, the user chooses them first. In a window of its own if there is no `window` for it.
+    private func showCompress(_ files: [URL], thenEmail: Bool, over window: NSWindow? = nil) {
+        handle { [self] in
+            var files = files
+            if files.isEmpty {
+                guard let chosen = await chooseFilesToCompress(over: window) else { return }
+                files = chosen
+            }
+            let form = await CompressForm.make(for: files, emailFolder: thenEmail ? RequestHandler.emailFolder : nil, engine: engine,
+                                               defaults: .standard, taken: { [queue] in queue.plannedArchives })
+            let isAgreed = await runCompressSheet(form, over: window)
+            form.close()
+            guard isAgreed else { return }
+            form.save()
+            queue.add(form.work)
+        }
+    }
+
+    /// If no archive window takes the command.
+    @objc func addToArchive(_ sender: Any?) { showCompress([], thenEmail: false) }
+
+    /// For Extract Files… in Finder.
+    private func extract(_ files: [URL]) {
+        handle { [self] in
+            let form = await ExtractForm.make(for: files, engine: engine, defaults: .standard)
+            let title = files.count == 1 ? fill(L("Extract \"%@\""), displayName(files[0].lastPathComponent)) : fill(L("Extract %@ Archives"), files.count.formatted())
+            guard await runExtractSheet(form, title: title, over: nil) else { return }
+            form.save()
+            form.jobs().forEach { queue.add($0.work, existing: $0.existing) }
         }
     }
 
@@ -214,11 +250,6 @@ import RustyRARKit
     /// For what the user chose in this app.
     private func tell(_ title: String, _ text: String = "") {
         handle { _ = await ask(Question(title: title, text: text, buttons: [L("OK")])) }
-    }
-
-    func tellNotReady() {
-        // Only trusted requests get here.
-        notify(L("This is not available yet. It comes in a later version of RustyRAR."), isTrusted: true)
     }
 
     @objc func showSettings(_ sender: Any?) {
