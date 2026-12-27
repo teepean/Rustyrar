@@ -92,13 +92,15 @@ struct Caption: View {
     var symbol: String?
     /// Names can be very long. Nil for a text without any.
     var lines: Int? = 4
+    /// For what the user needs to know before going on. The grey of the others has less contrast.
+    var isImportant = false
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 5) {
             if let symbol { Image(systemName: symbol).accessibilityHidden(true) }
             Text(verbatim: text).lineLimit(lines).truncationMode(.middle).fixedSize(horizontal: false, vertical: true)
         }
-        .font(.callout).foregroundColor(.secondary)
+        .font(.callout).foregroundColor(isImportant ? .primary : .secondary)
         .accessibilityElement(children: .combine)
     }
 }

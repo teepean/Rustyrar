@@ -34,6 +34,12 @@ VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$REPO_ROOT/crates/rustyrar-na
 HOST="$(uname -m)"
 export MACOSX_DEPLOYMENT_TARGET=13.0
 
+# Before anything is removed or compiled.
+LANGUAGES="$(/usr/bin/python3 -I "$REPO_ROOT/scripts/export-strings.py" --check 2>&1)" || {
+  printf '%s\n' "$LANGUAGES" "Run scripts/export-strings.py, and build again." >&2
+  exit 1
+}
+
 remove_output "$APP"
 remove_output "$WORK"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" \
@@ -90,7 +96,8 @@ sed "s/__VERSION__/$VERSION/g" "$MACOS_DIR/FinderSync/Info.plist" > "$APPEX/Cont
 if [[ -f "$MACOS_DIR/App/RustyRAR.icns" ]]; then
   cp "$MACOS_DIR/App/RustyRAR.icns" "$APP/Contents/Resources/RustyRAR.icns"
 else
-  # The old logo, in the only size that suits.
+  # In the only size that suits.
+  echo "==> There is no macos/App/RustyRAR.icns, so the app gets the old logo"
   mkdir "$WORK/RustyRAR.iconset"
   cp "$REPO_ROOT/desktop/src-tauri/icons/128x128.png" "$WORK/RustyRAR.iconset/icon_128x128.png"
   iconutil -c icns "$WORK/RustyRAR.iconset" -o "$APP/Contents/Resources/RustyRAR.icns"
@@ -98,7 +105,6 @@ fi
 cp "$MACOS_DIR/FinderSync/MenuIcon.png" "$APPEX/Contents/Resources/MenuIcon.png"
 
 # The app and its extension each look for texts in their own Resources.
-/usr/bin/python3 -I "$REPO_ROOT/scripts/export-strings.py" --check > "$WORK/languages" || { cat "$WORK/languages" >&2; exit 1; }
 for language in "$MACOS_DIR/Resources/"*.lproj; do
   cp -R "$language" "$APP/Contents/Resources/"
   cp -R "$language" "$APPEX/Contents/Resources/"

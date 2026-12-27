@@ -69,6 +69,38 @@ import XCTest
         XCTAssertEqual(recent.items.last?.action, #selector(AppDelegate.clearRecent(_:)))
     }
 
+    /// As if it was on the screen.
+    private final class ShownWindow: NSWindow {
+        var isShown = true, isSmall = false, attached: NSWindow?, isASheet = false
+        override var isVisible: Bool { isShown }
+        override var isMiniaturized: Bool { isSmall }
+        override var attachedSheet: NSWindow? { attached }
+        override var isSheet: Bool { isASheet }
+    }
+
+    func testCloseAll() throws {
+        func window(_ style: NSWindow.StyleMask = [.titled, .closable], _ change: (ShownWindow) -> Void = { _ in }) -> ShownWindow {
+            let window = ShownWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100), styleMask: style, backing: .buffered, defer: true)
+            window.isReleasedWhenClosed = false
+            change(window)
+            return window
+        }
+        let usual = window(), small = window { $0.isShown = false; $0.isSmall = true }
+        let others = [window { $0.isShown = false }, window { $0.attached = NSWindow() }, window { $0.isASheet = true }, window([.titled]),
+                      window { $0.standardWindowButton(.closeButton)?.isEnabled = false }]
+        XCTAssertEqual(AppDelegate.closable(others + [usual, small]), [usual, small])
+        XCTAssertEqual(AppDelegate.closable(others), [])
+
+        let app = AppDelegate(), item = try XCTUnwrap(all(menu()).first { $0.action == #selector(AppDelegate.closeAll(_:)) })
+        app.windows = { others }
+        XCTAssertFalse(app.validateMenuItem(item))
+        app.windows = { others + [usual] }
+        XCTAssertTrue(app.validateMenuItem(item))
+        app.windows = { [] }
+        XCTAssertFalse(app.validateMenuItem(item))
+        XCTAssertTrue(app.validateMenuItem(try XCTUnwrap(all(menu()).first { $0.action == #selector(AppDelegate.chooseArchives(_:)) })))
+    }
+
     /// What a window has written into the menu bar goes away with it.
     func testTitlesWithoutAWindow() throws {
         let bar = menu(), file = try XCTUnwrap(bar.items[1].submenu), columns = try XCTUnwrap(bar.items[3].submenu?.items[0].submenu)

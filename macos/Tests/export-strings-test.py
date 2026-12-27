@@ -91,6 +91,14 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(self.export(), 1)
         self.assertTrue(any("de.lproj" in line for line in self.lines if "any more" in line))
 
+    def test_check_knows_the_chosen_languages(self):
+        # As the build does it after somebody has added a language in the script.
+        self.addCleanup(setattr, script, "INCLUDED", script.INCLUDED)
+        script.INCLUDED = ("de",)
+        self.assertEqual(self.export(), 0)
+        self.assertEqual(self.languages(), ["de.lproj", "en.lproj"])
+        self.assertEqual(self.export(check=True), 0)
+
     def test_an_unknown_language(self):
         with self.assertRaises(script.Problem):
             self.export(include=["fi"])

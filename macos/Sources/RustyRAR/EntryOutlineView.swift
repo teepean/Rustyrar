@@ -319,7 +319,8 @@ private final class EntryCell: NSTableCellView {
             note.lineBreakMode = .byTruncatingMiddle
             note.usesSingleLineMode = true
             note.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-            note.textColor = .secondaryLabelColor
+            // Of two items with the same name, only this tells which is which.
+            note.textColor = .labelColor
             // It gives up its width first, and then the name is cut.
             note.setContentCompressionResistancePriority(.init(100), for: .horizontal)
             note.setContentHuggingPriority(.init(100), for: .horizontal)

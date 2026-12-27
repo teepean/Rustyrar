@@ -17,7 +17,7 @@ struct GeneralPane: View {
                 }
                 FormRow(label: L("Level")) {
                     if model.levels.isEmpty {
-                        Text(L("A TAR is not compressed.")).foregroundColor(.secondary)
+                        Text(L("A TAR is not compressed."))
                     } else {
                         // Side by side as in the sheet, if the words are short enough.
                         ViewThatFits(in: .horizontal) {

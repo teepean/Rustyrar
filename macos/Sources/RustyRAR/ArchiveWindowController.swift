@@ -31,8 +31,8 @@ import SwiftUI
     func open(_ archives: [URL]) async {
         for archive in archives {
             let identity = await fileIdentity(archive)
-            if await RecentArchives.isKept(archive) { remember(archive) }
             if let known = controllers[identity] {
+                if known.hasOpened { rememberIfKept(archive) }
                 if let window = known.window { Front.open(window) }
                 known.browser.look()
                 continue
@@ -40,8 +40,13 @@ import SwiftUI
             let controller = ArchiveWindowController(archive: archive, engine: engine, temporary: temporary, queue: queue, drop: drop, add: add)
             controllers[identity] = controller
             controller.onClose = { [weak self] in self?.controllers[identity] = nil }
+            controller.onOpened = { [weak self] in self?.rememberIfKept(archive) }
             controller.show(after: NSApp.mainWindow?.windowController as? ArchiveWindowController)
         }
+    }
+
+    private func rememberIfKept(_ archive: URL) {
+        Task { if await RecentArchives.isKept(archive) { remember(archive) } }
     }
 
     @objc private func disksChanged() { controllers.values.forEach { $0.browser.look() } }
@@ -64,6 +69,12 @@ import SwiftUI
     private(set) var browser: ArchiveBrowser!
     let list: EntryList
     var onClose: () -> Void = {}
+    /// Once, when the archive has been read or its password is asked. Not for a file that is damaged or no archive.
+    var onOpened: () -> Void = {}
+    private(set) var hasOpened = false
+    // Only tests set these two.
+    var askUser: @MainActor (Question, NSWindow) async -> Answer? = { await ask($0, over: $1) }
+    var currentEvent: () -> NSEvent? = { NSApp.currentEvent }
     var shownPreview = ArchiveBrowser.Preview.none
 
     private let queue: JobQueue
@@ -75,8 +86,10 @@ import SwiftUI
     private let selected = SelectedCount()
     private var watching: AnyCancellable?
     private var hasNews = false
-    /// Also an open panel.
-    private var hasSheet = false
+    /// Between the notifications about a sheet, or an open panel.
+    private var isShowingSheet = false
+    /// The second of two sheets can begin before the end of the first is told.
+    private var hasSheet: Bool { isShowingSheet || window?.attachedSheet != nil }
     private lazy var contextMenu = makeContextMenu()
     private lazy var navigation = makeNavigation()
     private lazy var extract = makeExtract()
@@ -191,6 +204,7 @@ import SwiftUI
 
     private func update() {
         hasNews = false
+        if browser.state == .open { noteOpened() }
         list.reloadIfNeeded()
         list.scroll.isHidden = browser.state != .open
         // It would take the clicks of the list.
@@ -202,6 +216,12 @@ import SwiftUI
         if browser.query.isEmpty, !field.stringValue.isEmpty { field.stringValue = "" }
         updateButtons()
         showPreview()
+    }
+
+    private func noteOpened() {
+        guard !hasOpened else { return }
+        hasOpened = true
+        onOpened()
     }
 
     /// Reads new messages aloud, as they do not get the keyboard.
@@ -218,13 +238,15 @@ import SwiftUI
     func windowDidBecomeKey(_ notification: Notification) { browser.look() }
 
     func windowWillBeginSheet(_ notification: Notification) {
-        hasSheet = true
+        isShowingSheet = true
         updateButtons()
     }
 
     func windowDidEndSheet(_ notification: Notification) {
-        hasSheet = false
+        isShowingSheet = false
         updateButtons()
+        // The window may let go of the sheet only after this.
+        DispatchQueue.main.async { [weak self] in self?.updateButtons() }
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
@@ -244,14 +266,15 @@ import SwiftUI
 
     private func askPassword(_ question: ArchiveBrowser.PasswordQuestion) async -> String? {
         guard let window else { return nil }
+        noteOpened()
         if window.isMiniaturized { window.deminiaturize(nil) }
         // The panel is above the window, and would hide its sheet.
         closePreviewForQuestion()
-        return await ask(Question(
+        return await askUser(Question(
             title: fill(L("Enter the password for \"%@\"."), displayName(question.entry ?? browser.archive.lastPathComponent)),
             text: question.wrong ? L("That password did not work, or the archive is damaged.")
                 : question.entry == nil ? "" : L("It can have another password than the other items."),
-            asksForPassword: true, buttons: [L("OK")], cancel: L("Cancel")), over: window)?.password
+            asksForPassword: true, buttons: [L("OK")], cancel: L("Cancel")), window)?.password
     }
 
     private func confirmLarge(_ warning: ExtractWarning) async -> Bool {
@@ -284,7 +307,18 @@ import SwiftUI
         }
     }
 
+    /// The text that is being edited, if one of these commands was called with its key. Command-Up and Command-Down
+    /// move the cursor there. A dimmed command would keep the key from the text, so the commands pass it on.
+    private var textWithTheKey: NSTextView? {
+        guard let event = currentEvent(), event.type == .keyDown, event.modifierFlags.contains(.command),
+              [.upArrow, .downArrow].contains(event.specialKey),
+              let text = (NSApp.keyWindow ?? window)?.firstResponder as? NSTextView, text.isEditable
+        else { return nil }
+        return text
+    }
+
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if [#selector(goUp(_:)), #selector(openSelected(_:))].contains(item.action), textWithTheKey != nil { return true }
         if item.action == #selector(extractToFolder(_:)) {
             item.title = fill(L("Extract to \"%@/\""), displayName(browser.folderName))
         } else if item.action == #selector(togglePreview(_:)) {
@@ -301,6 +335,7 @@ import SwiftUI
     @objc func goForward(_ sender: Any?) { browser.goForward() }
 
     @objc func goUp(_ sender: Any?) {
+        if let text = textWithTheKey { return text.moveToBeginningOfDocument(sender) }
         guard let left = browser.goUp() else { return }
         list.reloadIfNeeded()
         list.select([left])
@@ -313,6 +348,7 @@ import SwiftUI
     }
 
     @objc func openSelected(_ sender: Any?) {
+        if let text = textWithTheKey { return text.moveToEndOfDocument(sender) }
         guard list.selectedCount == 1, let node = list.focused else { return }
         if node.isFolder { browser.enter(node) } else { browser.open(node) }
     }
@@ -492,7 +528,8 @@ import SwiftUI
         navigation.subitems[0].isEnabled = canDo(#selector(goBack(_:)))
         navigation.subitems[1].isEnabled = canDo(#selector(goForward(_:)))
         extract.isEnabled = canDo(#selector(extractHere(_:)))
-        search.searchField.isEnabled = canDo(#selector(find(_:)))
+        // Not with a sheet, as it would lose the keyboard. The sheet takes all clicks and keys anyway.
+        search.searchField.isEnabled = browser.state == .open
         buttons.forEach { $0.isEnabled = canDo($0.action) }
     }
 

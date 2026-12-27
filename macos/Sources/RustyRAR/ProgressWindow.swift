@@ -266,19 +266,29 @@ struct ProgressContent: View {
             Button(L("Cancel All")) { model.cancelAll() }
         }
         ScrollView {
-            LazyVStack(spacing: 4) {
+            LazyVStack(spacing: Self.rowSpacing) {
                 ForEach(jobs) { job in
                     HStack {
                         Text(verbatim: job.work.title).lineLimit(1).truncationMode(.middle)
                         Spacer()
                         CancelButton(label: fill(L("Cancel \"%@\""), job.work.name)) { model.cancel(job) }
                     }
+                    .frame(height: Self.rowHeight)
                 }
             }
             .font(.callout)
             .padding(.trailing, 8)
         }
-        .frame(height: min(CGFloat(jobs.count) * 22, 132))
+        .frame(height: Self.waitingHeight(jobs.count))
+    }
+
+    /// That of `CancelButton`.
+    private static let rowHeight: CGFloat = 20, rowSpacing: CGFloat = 4
+
+    /// Not more than six rows. Then it scrolls.
+    static func waitingHeight(_ count: Int) -> CGFloat {
+        let rows = CGFloat(min(count, 6))
+        return rows * rowHeight + (rows - 1) * rowSpacing
     }
 
     // ---- Afterwards ----

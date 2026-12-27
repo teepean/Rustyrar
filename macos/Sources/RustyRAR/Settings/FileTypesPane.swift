@@ -20,7 +20,7 @@ struct FileTypesPane: View {
                 ForEach(apps.rows) { line($0) }
             }
             Divider()
-            Caption(text: L("To deselect a type, choose another app in Finder: select such a file, choose File > Get Info, choose the app under \"Open with\", and click Change All."), lines: nil)
+            Caption(text: L("To deselect a type, choose another app in Finder: select such a file, choose File > Get Info, choose the app under \"Open with\", and click Change All."), lines: nil, isImportant: true)
         }
     }
 
@@ -30,10 +30,10 @@ struct FileTypesPane: View {
                 Checkbox(title: row.title, isOn: Binding { row.isTicked } set: { tick(row, $0) })
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityLabel(row.title + ", " + row.appText)
-                Text(verbatim: row.appText).foregroundColor(.secondary).lineLimit(2).truncationMode(.middle)
+                Text(verbatim: row.appText).lineLimit(2).truncationMode(.middle)
                     .frame(maxWidth: .infinity, alignment: .leading).accessibilityHidden(true)
             }
-            if let note = row.note { Caption(text: note.text, symbol: "info.circle", lines: nil).padding(.leading, 20) }
+            if let note = row.note { Caption(text: note.text, symbol: "info.circle", lines: nil, isImportant: true).padding(.leading, 20) }
         }
     }
 }

@@ -91,6 +91,17 @@ func pictureFolder() throws -> URL {
         try await save(ProgressContent(model: model([skipped, failed])) {}, "Progress", "progress-problems")
     }
 
+    /// The list of waiting jobs is as high as its rows, and scrolls if there are many.
+    func testTheHeightOfTheWaitingList() throws {
+        XCTAssertEqual([1, 2, 6, 7, 5000].map(ProgressContent.waitingHeight), [20, 44, 140, 140, 140])
+        func height(_ waiting: Int) -> CGFloat {
+            let jobs = [job("a.zip", .running)] + (0..<waiting).map { job("\($0).7z", .waiting) }
+            return NSHostingView(rootView: ProgressContent(model: model(jobs)) {}).fittingSize.height
+        }
+        XCTAssertEqual(height(2) - height(1), 24)
+        XCTAssertEqual(height(7), height(6))
+    }
+
     func testQuestions() async throws {
         let file = URL(exactPath: "/x/holiday/notes.txt")
         let questions: [(String, Question)] = [

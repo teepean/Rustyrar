@@ -180,6 +180,126 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
         XCTAssertEqual(buttons(), [true, true, true])
     }
 
+    private func searchField() throws -> NSSearchField {
+        try XCTUnwrap(controller.window?.toolbar?.items.compactMap { $0 as? NSSearchToolbarItem }.first?.searchField)
+    }
+
+    func testASheetLeavesTheKeyboardInTheSearchField() async throws {
+        let holiday = holiday, listing = listing(holiday)
+        try await open { listing }
+        let window = try XCTUnwrap(controller.window), field = try searchField()
+        XCTAssertTrue(window.makeFirstResponder(field))
+        XCTAssertNotNil(field.currentEditor())
+        controller.windowWillBeginSheet(Notification(name: NSWindow.willBeginSheetNotification))
+        XCTAssertNotNil(field.currentEditor())
+        XCTAssertTrue(window.firstResponder === field.currentEditor())
+        XCTAssertFalse(controller.canDo(#selector(ArchiveWindowController.find(_:))))
+        controller.windowDidEndSheet(Notification(name: NSWindow.didEndSheetNotification))
+        XCTAssertNotNil(field.currentEditor())
+        XCTAssertTrue(window.firstResponder === field.currentEditor())
+    }
+
+    /// A window with a sheet, without showing one.
+    private final class WindowWithSheet: NSWindow {
+        static let sheet = NSWindow()
+        override var attachedSheet: NSWindow? { Self.sheet }
+    }
+
+    /// The second one can begin before the end of the first is told.
+    func testASecondSheet() async throws {
+        let holiday = holiday, listing = listing(holiday)
+        try await open { listing }
+        let window = try XCTUnwrap(controller.window)
+        controller.windowWillBeginSheet(Notification(name: NSWindow.willBeginSheetNotification))
+        controller.windowWillBeginSheet(Notification(name: NSWindow.willBeginSheetNotification))
+        let usual: AnyClass = try XCTUnwrap(object_getClass(window))
+        object_setClass(window, WindowWithSheet.self)
+        controller.windowDidEndSheet(Notification(name: NSWindow.didEndSheetNotification))
+        XCTAssertFalse(controller.canDo(#selector(ArchiveWindowController.testArchive(_:))))
+        object_setClass(window, usual)
+        controller.windowDidEndSheet(Notification(name: NSWindow.didEndSheetNotification))
+        XCTAssertTrue(controller.canDo(#selector(ArchiveWindowController.testArchive(_:))))
+    }
+
+    /// Command-Up and Command-Down are in the menu bar, but also move the cursor in a text.
+    func testKeysOfTheTextWhileSearching() async throws {
+        let holiday = holiday, listing = listing(holiday)
+        try await open { listing }
+        let window = try XCTUnwrap(controller.window), field = try searchField(), go = #selector(ArchiveWindowController.goUp(_:))
+        let photos = try XCTUnwrap(list.item(atRow: 0) as? EntryNode)
+        controller.browser.enter(photos)
+        try await settle()
+        list.selectRowIndexes([0], byExtendingSelection: false)
+        let folder = controller.browser.folder
+        XCTAssertTrue(folder === photos)
+        let bar = makeMainMenu(recent: RecentMenu { [] })
+        func item(_ action: Selector) throws -> NSMenuItem { try XCTUnwrap(bar.items.compactMap { $0.submenu }.flatMap(\.items).first { $0.action == action }) }
+        func key(_ item: NSMenuItem) -> NSEvent? {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .function, .numericPad], timestamp: 0, windowNumber: 0, context: nil,
+                             characters: item.keyEquivalent, charactersIgnoringModifiers: item.keyEquivalent, isARepeat: false, keyCode: 0)
+        }
+        let up = try item(go), down = try item(#selector(ArchiveWindowController.openSelected(_:)))
+        field.stringValue = "photo"
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let text = try XCTUnwrap(field.currentEditor())
+        text.selectedRange = NSRange(location: 2, length: 0)
+        controller.currentEvent = { key(up) }
+        XCTAssertTrue(controller.validateMenuItem(up))
+        controller.goUp(up)
+        XCTAssertEqual(text.selectedRange.location, 0)
+        controller.currentEvent = { key(down) }
+        XCTAssertTrue(controller.validateMenuItem(down))
+        controller.openSelected(down)
+        XCTAssertEqual(text.selectedRange.location, 5)
+        // Also if the command could not be used, as a dimmed one would keep the key.
+        list.deselectAll(nil)
+        XCTAssertTrue(controller.validateMenuItem(down))
+        XCTAssertTrue(controller.browser.folder === folder)
+        // With the mouse it is the command, and so is the key in the list.
+        controller.currentEvent = { nil }
+        XCTAssertFalse(controller.validateMenuItem(down))
+        XCTAssertTrue(window.makeFirstResponder(list))
+        controller.currentEvent = { key(up) }
+        controller.goUp(up)
+        XCTAssertNil(controller.browser.folder)
+    }
+
+    /// For Open Recent.
+    func testWhenAnArchiveHasOpened() async throws {
+        final class Counter { var count = 0 }
+        let opened = Counter()
+        final class Archive: @unchecked Sendable { var error: EngineError? }
+        let holiday = holiday, listing = listing(holiday), archive = Archive()
+        archive.error = EngineError(code: "damaged", message: "")
+        try await open { if let error = archive.error { throw error } else { return listing } }
+        controller.onOpened = { opened.count += 1 }
+        XCTAssertFalse(controller.hasOpened)
+        controller.browser.load()
+        try await settle()
+        XCTAssertEqual(opened.count, 0)
+        archive.error = nil
+        controller.browser.load()
+        try await settle()
+        XCTAssertEqual(opened.count, 1)
+        XCTAssertTrue(controller.hasOpened)
+        controller.browser.load()
+        try await settle()
+        XCTAssertEqual(opened.count, 1)
+        controller.window?.close()
+
+        // The question for its password is enough, whatever the answer is.
+        archive.error = EngineError(code: "invalid_password", message: "")
+        var asked = 0
+        controller = ArchiveWindowController(archive: self.archive, engine: ListEngine { throw archive.error! }, temporary: TemporaryFolders(in: folder), queue: queue,
+                                             defaults: defaults, drop: { _, _ in }, add: { _ in })
+        controller.askUser = { _, _ in asked += 1; return nil }
+        controller.onOpened = { opened.count += 1 }
+        try await settle()
+        XCTAssertEqual(asked, 1)
+        XCTAssertEqual(controller.browser.state, .locked)
+        XCTAssertEqual(opened.count, 2)
+    }
+
     func testTheContextMenuOnlyHasWhatCanBeDone() async throws {
         let holiday = holiday, listing = listing(holiday)
         try await open { listing }
@@ -204,16 +324,42 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
     }
 
     /// With the keyboard alone, and also for a message that came later.
-    func testTabReachesTheButtonsOfAMessage() async throws {
+    /// Follows the key loop from the list. The Mac's setting for Tab to buttons can't be turned on here, so that they also get the
+    /// keyboard has to be tried by hand.
+    func testTheKeyLoopHasTheButtonsOfAMessage() async throws {
         let holiday = holiday, listing = listing(holiday)
         try await open { listing }
         let window = try XCTUnwrap(controller.window)
         XCTAssertTrue(window.initialFirstResponder === list)
+        // Then macOS makes the loop again after changes, but only for a window on the screen. So it is asked to below.
         XCTAssertTrue(window.autorecalculatesKeyViewLoop)
+        /// How many views inside of the messages are in the loop.
+        func stops() async throws -> Int {
+            for _ in 1...5 {
+                try await Task.sleep(for: .milliseconds(20))
+                window.layoutIfNeeded()
+            }
+            window.recalculateKeyViewLoop()
+            var view = list.nextKeyView, seen = 0, count = 0
+            while let next = view, next !== list {
+                seen += 1
+                guard seen < 1000 else { XCTFail("it does not come back to the list"); break }
+                var above = next.superview
+                while let here = above, !(here is NSHostingView<ArchiveNotices>) { above = here.superview }
+                if above != nil { count += 1 }
+                view = next.nextKeyView
+            }
+            XCTAssertTrue(view === list)
+            return count
+        }
+        let none = try await stops()
+        XCTAssertEqual(none, 0)
         controller.browser.message = "short"
-        try await settle()
-        window.recalculateKeyViewLoop()
-        XCTAssertNotNil(list.nextKeyView)
+        let one = try await stops()
+        XCTAssertGreaterThan(one, none)
+        controller.browser.showsCopyNote = true
+        let two = try await stops()
+        XCTAssertGreaterThan(two, one)
     }
 
     func testEachControlHasALabel() async throws {

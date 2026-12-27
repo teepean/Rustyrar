@@ -3,7 +3,7 @@ import FinderShared
 import FinderSync
 import RustyRARKit
 
-@MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private let engine = RustEngine()
     private lazy var queue: JobQueue = JobQueue(
         engine: engine,
@@ -228,12 +228,19 @@ import RustyRARKit
 
     @objc func clearRecent(_ sender: Any?) { NSDocumentController.shared.clearRecentDocuments(sender) }
 
-    /// All that have a close button that works. The progress window has none while a job runs.
-    @objc func closeAll(_ sender: Any?) {
-        for window in NSApp.windows where (window.isVisible || window.isMiniaturized) && window.standardWindowButton(.closeButton)?.isEnabled ?? false {
-            window.performClose(sender)
+    /// Only tests set it.
+    var windows: () -> [NSWindow] = { NSApp.windows }
+
+    /// All that have a close button that works, and no question to answer first. The progress window has none while a job runs.
+    static func closable(_ windows: [NSWindow]) -> [NSWindow] {
+        windows.filter {
+            ($0.isVisible || $0.isMiniaturized) && !$0.isSheet && $0.attachedSheet == nil && $0.standardWindowButton(.closeButton)?.isEnabled ?? false
         }
     }
+
+    @objc func closeAll(_ sender: Any?) { Self.closable(windows()).forEach { $0.performClose(sender) } }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool { item.action != #selector(closeAll(_:)) || !Self.closable(windows()).isEmpty }
 
     private let archiveFilter = ArchiveFilter()
 
