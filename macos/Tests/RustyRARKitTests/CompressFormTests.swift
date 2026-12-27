@@ -482,4 +482,46 @@ private let mib: UInt32 = 1 << 20
             }
         }
     }
+
+    /// All that the sheet offers is something that the engine takes.
+    func testEveryChoiceMakesAnArchive() async throws {
+        let folder = try TestFolder(), file = try folder.file("a.txt", noise(300_000)), queue = JobQueue(engine: RustEngine())
+        let form = await CompressForm.make(for: [file], engine: RustEngine(), defaults: MemoryDefaults(), cores: 4)
+        await form.settle()
+        var archives: [URL] = []
+        func make(_ name: String) async throws {
+            form.name = "\(archives.count) \(name)"
+            await form.settle()
+            XCTAssertEqual(form.problems, [])
+            queue.add(form.work)
+            await queue.waitUntilFinished()
+            let job = try XCTUnwrap(queue.jobs.last)
+            guard let output = job.result?.summary?.outputPath else { return XCTFail("\(name): \(job.state)") }
+            XCTAssertEqual(output.lastPathComponent, form.shownName)
+            archives.append(output)
+        }
+        for format in form.formats {
+            form.format = format
+            for level in format.levels.isEmpty ? [form.level] : format.levels {
+                form.level = level
+                try await make("\(format) \(level)")
+            }
+        }
+        form.format = .sevenZ
+        form.level = .ultra
+        for (dictionary, word, block) in [(form.dictionaryChoices[0], form.wordChoices[0], form.solidBlockChoices[0]),
+                                          (form.dictionaryChoices.last!, form.wordChoices.last!, form.solidBlockChoices.last!)] {
+            form.advanced.dictionarySize = dictionary
+            form.advanced.wordSize = word
+            form.advanced.solidBlockSize = block
+            form.threads = 4
+            try await make("changed")
+        }
+        XCTAssertEqual(archives.count, 5 + 4 + 1 + 4 * 4 + 2)
+        guard FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/7z") else { return }
+        for archive in archives where !archive.lastPathComponent.hasSuffix("zst") {
+            let result = try sevenZip(["t", archive.exactPath])
+            XCTAssertEqual(result.status, 0, result.text)
+        }
+    }
 }

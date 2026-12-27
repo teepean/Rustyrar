@@ -26,7 +26,6 @@ final class FormWindow: NSWindow, NSWindowDelegate {
             self.continuation = continuation
             // A window can have only one sheet at a time.
             if let host, host.isVisible, host.attachedSheet == nil {
-                if host.isMiniaturized { host.deminiaturize(nil) }
                 host.beginSheet(self)
             } else {
                 center()
