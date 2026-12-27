@@ -1,0 +1,760 @@
+//! The one place that writes extracted entries to disk.
+//!
+//! Archives are untrusted, so these rules hold for every format:
+//! - A path never leaves the destination, and nothing is written through a link from the archive:
+//!   links are created in `finish()`, after every file.
+//! - A file is written beside its target under a temporary name and renamed when it is complete.
+//! - A folder is never replaced, and no file is replaced without a decision (see `decide`).
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::SystemTime;
+
+use tempfile::{NamedTempFile, TempPath};
+
+use crate::RustyRarError;
+use crate::model::{ArchiveFormat, ConflictChoice, OperationSummary, SkippedEntry};
+use crate::progress::{CancelToken, ProgressTracker, TrackedWriter};
+use crate::security::clean_entry_path;
+
+/// Asked with the path that already exists. Only one question is open at a time.
+pub type ConflictHandler<'a> = &'a (dyn Fn(&Path) -> ConflictChoice + Sync);
+
+/// File details stored in the archive. They are restored on macOS and Linux only.
+#[derive(Default, Clone, Copy)]
+pub struct EntryMeta {
+    pub mode: Option<u32>,
+    pub modified: Option<SystemTime>,
+}
+
+/// Writes the entries of one archive below one destination folder. Can be shared by threads.
+///
+/// When one name occurs several times, the last one to be opened wins, whatever the order of the
+/// commits. So entries must be opened in archive order where that matters.
+pub struct Extractor<'a> {
+    dest: PathBuf,
+    /// `dest` with all links resolved.
+    root: PathBuf,
+    overwrite: bool,
+    on_conflict: Option<ConflictHandler<'a>>,
+    tracker: &'a ProgressTracker,
+    cancel: &'a CancelToken,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    next_seq: u64,
+    /// Where each entry was written, by `Slot::key`.
+    placed: HashMap<String, Placed>,
+    /// Every file and folder made by this extraction. Tells them from what was there before.
+    written: HashSet<FileId>,
+    /// Folders made by this extraction, with the details to set at the end.
+    dirs: HashMap<FileId, (PathBuf, EntryMeta)>,
+    /// Decisions already made, by `Slot::key`, so nobody is asked twice.
+    choices: HashMap<String, (Existing, ConflictChoice)>,
+    links: Vec<Link>,
+    skipped: Vec<SkippedEntry>,
+}
+
+struct Placed {
+    path: PathBuf,
+    id: FileId,
+    seq: u64,
+}
+
+/// One entry and the place it asks for.
+struct Slot {
+    /// The name as the archive spells it, without `.` and empty parts. `a\b` and `a/b` are
+    /// different names that land on one path, so the cleaned path cannot be used for this.
+    key: String,
+    /// The cleaned path, for reports.
+    name: String,
+    /// The target. No part of its folder below the destination is a link.
+    path: PathBuf,
+    seq: u64,
+    is_link: bool,
+}
+
+struct Link {
+    slot: Slot,
+    target: String,
+    hard: bool,
+}
+
+/// Something that already has the name an entry asks for.
+#[derive(Clone, PartialEq)]
+struct Existing {
+    id: FileId,
+    ours: bool,
+    is_dir: bool,
+}
+
+enum Decision {
+    /// The name is free.
+    Place,
+    Replace(PathBuf),
+    KeepBoth,
+    Skip,
+}
+
+/// Where an entry ended up, and for a link, the file it replaced.
+struct Landed {
+    path: PathBuf,
+    old: Option<TempPath>,
+}
+
+/// Identifies a file whatever the case or accents of the name used to reach it.
+#[cfg(unix)]
+type FileId = (u64, u64);
+#[cfg(not(unix))]
+type FileId = PathBuf;
+
+#[cfg(unix)]
+fn file_id(_path: &Path, meta: &fs::Metadata) -> io::Result<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// The resolved path has the name as it is on disk.
+#[cfg(not(unix))]
+fn file_id(path: &Path, _meta: &fs::Metadata) -> io::Result<FileId> {
+    fs::canonicalize(path)
+}
+
+fn id_of(path: &Path) -> io::Result<FileId> {
+    file_id(path, &fs::symlink_metadata(path)?)
+}
+
+fn entry_key(raw: &str) -> String {
+    let parts: Vec<&str> = raw.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    parts.join("/")
+}
+
+impl State {
+    fn skip(&mut self, name: &str, reason: impl Into<String>) {
+        self.skipped.push(SkippedEntry {
+            path: name.to_owned(),
+            reason: reason.into(),
+        });
+    }
+
+    fn existing(&self, path: &Path) -> io::Result<Option<Existing>> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let id = file_id(path, &meta)?;
+        Ok(Some(Existing {
+            ours: self.written.contains(&id),
+            is_dir: meta.is_dir(),
+            id,
+        }))
+    }
+}
+
+impl<'a> Extractor<'a> {
+    pub fn new(
+        dest: &Path,
+        overwrite: bool,
+        on_conflict: Option<ConflictHandler<'a>>,
+        tracker: &'a ProgressTracker,
+        cancel: &'a CancelToken,
+    ) -> Result<Self, RustyRarError> {
+        fs::create_dir_all(dest)?;
+        Ok(Self {
+            dest: dest.to_path_buf(),
+            root: fs::canonicalize(dest)?,
+            overwrite,
+            on_conflict,
+            tracker,
+            cancel,
+            state: Mutex::default(),
+        })
+    }
+
+    /// Create a folder. Its details are set in `finish()`, and only if this extraction made it.
+    pub fn dir(&self, raw: &str, meta: EntryMeta) -> Result<(), RustyRarError> {
+        self.cancel.check()?;
+        let name = clean_entry_path(raw)?;
+        let mut state = self.lock();
+        if let Some(path) = self.enter(&mut state, &name, &name)?
+            && let Some(dir) = state.dirs.get_mut(&id_of(&path)?)
+        {
+            dir.1 = meta;
+        }
+        Ok(())
+    }
+
+    /// Open a file for writing. `None` means that the entry is skipped, and already reported.
+    pub fn file(&self, raw: &str, meta: EntryMeta) -> Result<Option<OutFile<'_>>, RustyRarError> {
+        self.cancel.check()?;
+        let name = clean_entry_path(raw)?;
+        self.tracker.set_current_file(name.as_str());
+        let Some(slot) = self.reserve(&mut self.lock(), raw, name, false)? else {
+            return Ok(None);
+        };
+
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = temp_builder();
+        // Temporary files are private by default. A file that gets a mode of its own stays so
+        // until then.
+        #[cfg(unix)]
+        if meta.mode.is_none() {
+            builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+        }
+        let temp = builder.tempfile_in(parent_of(&slot.path))?;
+        Ok(Some(OutFile {
+            extractor: self,
+            slot,
+            meta,
+            out: TrackedWriter::new(BufWriter::new(temp), self.tracker, self.cancel),
+        }))
+    }
+
+    /// Add a symbolic link, which is created in `finish()` if it stays inside the destination.
+    pub fn symlink(&self, raw: &str, target: &str) -> Result<(), RustyRarError> {
+        self.link(raw, target, false)
+    }
+
+    /// Add a second name for the extracted entry `target`. It is created in `finish()`.
+    pub fn hardlink(&self, raw: &str, target: &str) -> Result<(), RustyRarError> {
+        self.link(raw, target, true)
+    }
+
+    fn link(&self, raw: &str, target: &str, hard: bool) -> Result<(), RustyRarError> {
+        self.cancel.check()?;
+        let name = clean_entry_path(raw)?;
+        let mut state = self.lock();
+        if cfg!(not(unix)) {
+            state.skip(&name, "links are not created on this system");
+            return Ok(());
+        }
+        if hard && clean_entry_path(target).is_err() {
+            state.skip(&name, format!("link to '{target}' leads outside the destination"));
+            return Ok(());
+        }
+        let Some(slot) = self.reserve(&mut state, raw, name, true)? else {
+            return Ok(());
+        };
+        if !hard && (target.is_empty() || !self.stays_inside(parent_of(&slot.path), target)) {
+            state.skip(&slot.name, format!("link to '{target}' leads outside the destination"));
+            return Ok(());
+        }
+        state.links.push(Link {
+            slot,
+            target: target.to_owned(),
+            hard,
+        });
+        Ok(())
+    }
+
+    /// Create the links, set the folder details and report the result.
+    pub fn finish(
+        self,
+        format: ArchiveFormat,
+        volume_count: usize,
+    ) -> Result<OperationSummary, RustyRarError> {
+        self.cancel.check()?;
+        let mut state = self.lock();
+        self.create_links(&mut state)?;
+        restore_dirs(&mut state);
+        let skipped = std::mem::take(&mut state.skipped);
+        drop(state);
+
+        self.tracker.finish();
+        let snap = self.tracker.snapshot();
+        Ok(OperationSummary {
+            output_path: self.dest,
+            format,
+            files_processed: snap.files_done,
+            bytes_processed: snap.bytes_done,
+            elapsed_ms: snap.elapsed_ms,
+            average_speed_mb_s: snap.speed_mb_s,
+            volume_count,
+            skipped,
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Make the folder of an entry and decide about a conflict before anything is written.
+    fn reserve(
+        &self,
+        state: &mut State,
+        raw: &str,
+        name: String,
+        is_link: bool,
+    ) -> Result<Option<Slot>, RustyRarError> {
+        let (folder, leaf) = name.rsplit_once('/').unwrap_or(("", &name));
+        let Some(folder) = self.enter(state, folder, &name)? else {
+            return Ok(None);
+        };
+        let slot = Slot {
+            key: entry_key(raw),
+            path: folder.join(leaf),
+            seq: state.next_seq,
+            is_link,
+            name,
+        };
+        state.next_seq += 1;
+        match self.decide(state, &slot)? {
+            Decision::Skip => Ok(None),
+            _ => Ok(Some(slot)),
+        }
+    }
+
+    /// Go into `folder` below the destination, making what is missing, and return its path with
+    /// links resolved. A link that was there before may be followed if it stays inside.
+    /// `None` means that something else has the name of a folder; then `entry` is reported.
+    fn enter(
+        &self,
+        state: &mut State,
+        folder: &str,
+        entry: &str,
+    ) -> Result<Option<PathBuf>, RustyRarError> {
+        let mut path = self.dest.clone();
+        for part in folder.split('/').filter(|p| !p.is_empty()) {
+            path.push(part);
+            let is_dir = match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_symlink() => match fs::canonicalize(&path) {
+                    Ok(real) if !real.starts_with(&self.root) => {
+                        return Err(RustyRarError::UnsafePath {
+                            entry: entry.to_owned(),
+                            reason: format!("'{}' leads outside the destination", path.display()),
+                        });
+                    }
+                    Ok(real) => {
+                        path = real;
+                        path.is_dir()
+                    }
+                    Err(_) => false,
+                },
+                Ok(meta) => meta.is_dir(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(&path)?;
+                    let id = id_of(&path)?;
+                    state.written.insert(id.clone());
+                    state.dirs.insert(id, (path.clone(), EntryMeta::default()));
+                    true
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if !is_dir {
+                if !self.overwrite && self.on_conflict.is_none() {
+                    return Err(RustyRarError::AlreadyExists(path.display().to_string()));
+                }
+                state.skip(entry, format!("'{}' exists and is not a folder", path.display()));
+                return Ok(None);
+            }
+        }
+        Ok(Some(path))
+    }
+
+    /// Decide what happens to an entry. Called when it is opened and again when it is put in
+    /// place, because another entry or program may have taken the name in between.
+    fn decide(&self, state: &mut State, slot: &Slot) -> Result<Decision, RustyRarError> {
+        // The same name again: the last one wins.
+        if let Some(placed) = state.placed.get(&slot.key) {
+            return Ok(Decision::Replace(placed.path.clone()));
+        }
+        let earlier = state.choices.get(&slot.key);
+        match earlier {
+            Some((_, ConflictChoice::KeepBoth)) => return Ok(Decision::KeepBoth),
+            Some((_, ConflictChoice::Skip)) => return Ok(Decision::Skip),
+            _ => {}
+        }
+        let Some(existing) = state.existing(&slot.path)? else {
+            return Ok(Decision::Place);
+        };
+        // Permission to replace one file does not cover another one that took its place.
+        if earlier.is_some_and(|(agreed, _)| *agreed == existing) {
+            return Ok(Decision::Replace(slot.path.clone()));
+        }
+
+        let (mut choice, reason) = if slot.is_link && existing.ours && existing.is_dir {
+            (ConflictChoice::Skip, "the archive also has a folder with this name")
+        } else if let Some(ask) = self.on_conflict {
+            let choice = ask(&slot.path);
+            self.cancel.check()?;
+            (choice, "a file with this name already exists")
+        } else if !self.overwrite {
+            return Err(RustyRarError::AlreadyExists(slot.path.display().to_string()));
+        } else if existing.ours {
+            (ConflictChoice::KeepBoth, "")
+        } else {
+            (ConflictChoice::Replace, "")
+        };
+        if existing.is_dir && choice == ConflictChoice::Replace {
+            choice = ConflictChoice::KeepBoth;
+        }
+        state.choices.insert(slot.key.clone(), (existing, choice));
+        Ok(match choice {
+            ConflictChoice::Replace => Decision::Replace(slot.path.clone()),
+            ConflictChoice::KeepBoth => Decision::KeepBoth,
+            ConflictChoice::Skip => {
+                state.skip(&slot.name, reason);
+                Decision::Skip
+            }
+        })
+    }
+
+    /// Give a finished temporary file its real name. `None` means that it was not needed.
+    fn place(
+        &self,
+        state: &mut State,
+        slot: &Slot,
+        mut temp: TempPath,
+    ) -> Result<Option<Landed>, RustyRarError> {
+        if state.placed.get(&slot.key).is_some_and(|p| p.seq > slot.seq) {
+            return Ok(None);
+        }
+        let mut old = None;
+        let path = loop {
+            let path = match self.decide(state, slot)? {
+                Decision::Skip => return Ok(None),
+                Decision::Replace(path) => {
+                    if let Some(existing) = state.existing(&path)? {
+                        if existing.ours && !state.placed.contains_key(&slot.key) {
+                            // The entry with the other name has lost its file.
+                            state.placed.retain(|_, p| p.id != existing.id);
+                        }
+                        if slot.is_link {
+                            old = Some(move_aside(&path)?);
+                        }
+                    }
+                    if let Err(e) = temp.persist(&path) {
+                        restore(old, &path);
+                        return Err(e.error.into());
+                    }
+                    break path;
+                }
+                Decision::Place => slot.path.clone(),
+                Decision::KeepBoth => self.free_name(&slot.path)?,
+            };
+            match persist_new(temp, &path)? {
+                None => break path,
+                Some(back) => temp = back,
+            }
+        };
+        let id = id_of(&path)?;
+        state.written.insert(id.clone());
+        let placed = Placed {
+            path: path.clone(),
+            id,
+            seq: slot.seq,
+        };
+        state.placed.insert(slot.key.clone(), placed);
+        Ok(Some(Landed { path, old }))
+    }
+
+    /// "name 2.ext", "name 3.ext" and so on.
+    fn free_name(&self, path: &Path) -> Result<PathBuf, RustyRarError> {
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let ext = path
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy()))
+            .unwrap_or_default();
+        let mut number = 2u64;
+        loop {
+            self.cancel.check()?;
+            let candidate = path.with_file_name(format!("{stem} {number}{ext}"));
+            if !exists(&candidate)? {
+                return Ok(candidate);
+            }
+            number += 1;
+        }
+    }
+
+    /// Create the hard links, then the symbolic links, then check where the latter really lead.
+    fn create_links(&self, state: &mut State) -> Result<(), RustyRarError> {
+        let links = std::mem::take(&mut state.links);
+        let last: HashMap<&str, u64> =
+            links.iter().map(|l| (l.slot.key.as_str(), l.slot.seq)).collect();
+        let (hard, soft): (Vec<&Link>, Vec<&Link>) = links
+            .iter()
+            .filter(|l| last[l.slot.key.as_str()] == l.slot.seq)
+            .partition(|l| l.hard);
+
+        for link in hard {
+            self.cancel.check()?;
+            self.create_hardlink(state, link)?;
+        }
+
+        let mut created = Vec::new();
+        let mut result = Ok(());
+        for link in soft {
+            let landed = self.cancel.check().and_then(|()| self.create_symlink(state, link));
+            match landed {
+                Ok(landed) => created.extend(landed.map(|l| (link, l))),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+
+        // A link can lead out through another one that was created after it, so check them all
+        // at the end, also after an error. Every step of a link must stay inside, so a link that
+        // passes does not depend on one that is removed.
+        let escapes: Vec<bool> = created
+            .iter()
+            .map(|(_, landed)| {
+                !fs::read_link(&landed.path).is_ok_and(|target| {
+                    self.stays_inside(parent_of(&landed.path), target)
+                })
+            })
+            .collect();
+        for ((link, landed), escapes) in created.into_iter().zip(escapes).rev() {
+            if !escapes {
+                self.tracker.inc_files(1);
+                continue;
+            }
+            if landed.old.is_some() {
+                restore(landed.old, &landed.path);
+            } else if let Err(e) = fs::remove_file(&landed.path) {
+                result = result.and(Err(e.into()));
+                continue;
+            }
+            let reason = format!("link to '{}' leads outside the destination", link.target);
+            state.skip(&link.slot.name, reason);
+        }
+        result
+    }
+
+    fn create_hardlink(&self, state: &mut State, link: &Link) -> Result<(), RustyRarError> {
+        let slot = &link.slot;
+        // Only files from this archive: never one that was here before.
+        let Some(source) = state.placed.get(&entry_key(&link.target)) else {
+            let reason = format!("link to '{}', which was not extracted", link.target);
+            state.skip(&slot.name, reason);
+            return Ok(());
+        };
+        // Already the same file. Renaming one name of a file over another does nothing.
+        let (source, id) = (source.path.clone(), source.id.clone());
+        let current = state.placed.get(&slot.key).map_or(&slot.path, |p| &p.path);
+        if state.existing(current)?.is_some_and(|e| e.id == id) {
+            return Ok(());
+        }
+        let temp = temp_builder().make_in(parent_of(&slot.path), |p| fs::hard_link(&source, p));
+        match temp {
+            Ok(temp) => {
+                if self.place(state, slot, temp.into_temp_path())?.is_some() {
+                    self.tracker.inc_files(1);
+                }
+            }
+            Err(e) => state.skip(&slot.name, format!("the link could not be created: {e}")),
+        }
+        Ok(())
+    }
+
+    fn create_symlink(
+        &self,
+        state: &mut State,
+        link: &Link,
+    ) -> Result<Option<Landed>, RustyRarError> {
+        let folder = parent_of(&link.slot.path);
+        match temp_builder().make_in(folder, |p| make_symlink(&link.target, p)) {
+            Ok(temp) => self.place(state, &link.slot, temp.into_temp_path()),
+            Err(e) => {
+                let reason = format!("the link could not be created: {e}");
+                state.skip(&link.slot.name, reason);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Follow a link in `folder` step by step, as the system would. Unlike `fs::canonicalize`
+    /// this also works when the end does not exist yet. False if any step leaves the destination.
+    fn stays_inside(&self, folder: &Path, target: impl AsRef<Path>) -> bool {
+        // More links than any system follows.
+        const MAX_LINKS: usize = 40;
+
+        /// The parts of a relative path, last one first.
+        fn steps(path: &Path) -> Option<Vec<PathBuf>> {
+            path.components()
+                .rev()
+                .map(|c| match c {
+                    Component::RootDir | Component::Prefix(_) => None,
+                    _ => Some(PathBuf::from(c.as_os_str())),
+                })
+                .collect()
+        }
+
+        let Ok(mut at) = fs::canonicalize(folder) else {
+            return false;
+        };
+        let Some(mut todo) = steps(target.as_ref()) else {
+            return false;
+        };
+        let mut links = 0;
+        while let Some(step) = todo.pop() {
+            if step == Path::new("..") {
+                at.pop();
+            } else if step != Path::new(".") {
+                at.push(step);
+                if let Ok(next) = fs::read_link(&at) {
+                    links += 1;
+                    let Some(next) = steps(&next).filter(|_| links <= MAX_LINKS) else {
+                        return false;
+                    };
+                    at.pop();
+                    todo.extend(next);
+                }
+            }
+            if !at.starts_with(&self.root) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// A file being extracted. Dropping it without `commit()` leaves the target as it was.
+pub struct OutFile<'a> {
+    extractor: &'a Extractor<'a>,
+    slot: Slot,
+    meta: EntryMeta,
+    out: TrackedWriter<'a, BufWriter<NamedTempFile>>,
+}
+
+impl Write for OutFile<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.out.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+impl OutFile<'_> {
+    /// Set the file's details and give it its real name.
+    pub fn commit(self) -> Result<(), RustyRarError> {
+        let extractor = self.extractor;
+        extractor.cancel.check()?;
+        let temp = self.out.into_inner().into_inner().map_err(|e| e.into_error())?;
+        let details = set_details(temp.as_file(), self.meta);
+        // Closes the file: Windows cannot rename an open one.
+        let temp = temp.into_temp_path();
+
+        let mut state = extractor.lock();
+        if extractor.place(&mut state, &self.slot, temp)?.is_some()
+            && let Err(e) = details
+        {
+            report_details(&mut state, &self.slot.name, &e);
+        }
+        drop(state);
+        extractor.tracker.inc_files(1);
+        Ok(())
+    }
+}
+
+fn parent_of(path: &Path) -> &Path {
+    path.parent().unwrap_or(path)
+}
+
+fn temp_builder() -> tempfile::Builder<'static, 'static> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".rustyrar-").suffix(".tmp");
+    builder
+}
+
+fn exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Rename to a name that must be free. Returns the file if it is not.
+fn persist_new(temp: TempPath, path: &Path) -> io::Result<Option<TempPath>> {
+    let Err(e) = temp.persist_noclobber(path) else {
+        return Ok(None);
+    };
+    if exists(path)? {
+        return Ok(Some(e.path));
+    }
+    // Some file systems, such as exFAT, cannot rename without replacing. The name is free, and
+    // the caller holds the lock.
+    e.path.persist(path).map_err(|e| e.error)?;
+    Ok(None)
+}
+
+/// Rename a file that a link will replace, so that it can be put back.
+fn move_aside(path: &Path) -> io::Result<TempPath> {
+    let moved = temp_builder().make_in(parent_of(path), |p| fs::rename(path, p))?;
+    Ok(moved.into_temp_path())
+}
+
+fn restore(old: Option<TempPath>, path: &Path) {
+    if let Some(old) = old
+        && let Err(e) = old.persist(path)
+    {
+        // Better a file with a strange name than none.
+        let _ = e.path.keep();
+    }
+}
+
+#[cfg(unix)]
+fn make_symlink(target: &str, path: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, path)
+}
+
+#[cfg(not(unix))]
+fn make_symlink(_target: &str, _path: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Set the modes and dates of the new folders, the deepest first: a mode may close a folder.
+fn restore_dirs(state: &mut State) {
+    let mut dirs: Vec<_> = std::mem::take(&mut state.dirs).into_values().collect();
+    dirs.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+    for (path, meta) in dirs {
+        if meta.mode.is_none() && meta.modified.is_none() {
+            continue;
+        }
+        if let Err(e) = set_dir_details(&path, meta) {
+            report_details(state, &path.to_string_lossy(), &e);
+        }
+    }
+}
+
+fn report_details(state: &mut State, name: &str, error: &io::Error) {
+    state.skip(name, format!("extracted, but its permissions or date were not set: {error}"));
+}
+
+#[cfg(unix)]
+fn set_dir_details(path: &Path, meta: EntryMeta) -> io::Result<()> {
+    set_details(&File::open(path)?, meta)
+}
+
+#[cfg(not(unix))]
+fn set_dir_details(_path: &Path, _meta: EntryMeta) -> io::Result<()> {
+    Ok(())
+}
+
+/// Never restores the set-user-ID, set-group-ID and sticky bits.
+#[cfg(unix)]
+fn set_details(file: &File, meta: EntryMeta) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(mode) = meta.mode {
+        file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+    }
+    if let Some(modified) = meta.modified {
+        file.set_modified(modified)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_details(_file: &File, _meta: EntryMeta) -> io::Result<()> {
+    Ok(())
+}

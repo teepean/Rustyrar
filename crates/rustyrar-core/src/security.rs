@@ -12,6 +12,14 @@ use crate::RustyRarError;
 /// - Ensures every existing parent directory along the resolved path does not escape
 ///   `dest_root` via symlinks/junctions.
 pub fn sanitize_extract_path(dest_root: &Path, raw_entry_path: &str) -> Result<PathBuf, RustyRarError> {
+    let mut out = dest_root.to_path_buf();
+    out.extend(clean_entry_path(raw_entry_path)?.split('/'));
+    verify_contained_path(dest_root, &out, raw_entry_path)?;
+    Ok(out)
+}
+
+/// The checks of `sanitize_extract_path` that need no disk access. Returns the relative path.
+pub(crate) fn clean_entry_path(raw_entry_path: &str) -> Result<String, RustyRarError> {
     let rel = normalize_archive_entry_path(raw_entry_path)?;
     if rel.is_empty() {
         return Err(RustyRarError::UnsafePath {
@@ -20,7 +28,6 @@ pub fn sanitize_extract_path(dest_root: &Path, raw_entry_path: &str) -> Result<P
         });
     }
 
-    let mut out = dest_root.to_path_buf();
     for segment in rel.split('/') {
         if is_windows_reserved_name(segment) {
             return Err(RustyRarError::UnsafePath {
@@ -28,11 +35,8 @@ pub fn sanitize_extract_path(dest_root: &Path, raw_entry_path: &str) -> Result<P
                 reason: format!("reserved Windows device name '{segment}'"),
             });
         }
-        out.push(segment);
     }
-
-    verify_contained_path(dest_root, &out, raw_entry_path)?;
-    Ok(out)
+    Ok(rel)
 }
 
 /// Normalize an archive entry path into clean forward-slash relative segments.

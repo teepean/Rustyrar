@@ -195,6 +195,24 @@ pub struct ExtractOptions {
     pub overwrite: bool,
 }
 
+/// What to do with an entry whose target already exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictChoice {
+    Replace,
+    /// Keep the old file and number the new one: "name 2.ext".
+    KeepBoth,
+    Skip,
+}
+
+/// An entry that was not extracted, or not completely.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedEntry {
+    pub path: String,
+    pub reason: String,
+}
+
 /// Result summary after an extraction or creation operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -207,6 +225,8 @@ pub struct OperationSummary {
     pub average_speed_mb_s: f64,
     #[serde(default = "default_volume_count")]
     pub volume_count: usize,
+    #[serde(default)]
+    pub skipped: Vec<SkippedEntry>,
 }
 
 /// Result of archive integrity testing.

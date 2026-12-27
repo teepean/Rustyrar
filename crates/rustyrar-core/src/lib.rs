@@ -1,4 +1,5 @@
 pub mod detect;
+pub mod extract_out;
 pub mod formats;
 pub mod model;
 pub mod ops;
@@ -10,13 +11,15 @@ pub mod volume;
 use thiserror::Error;
 
 pub use detect::{archive_folder_stem, detect_by_extension, detect_format};
+pub use extract_out::{ConflictHandler, EntryMeta, Extractor, OutFile};
 pub use model::{
-    ArchiveEntry, ArchiveFormat, ArchiveListing, CompressionLevel, CreateOptions, ExtractOptions,
-    ExtractTarget, OperationSummary, PreviewContent, TestSummary,
+    ArchiveEntry, ArchiveFormat, ArchiveListing, CompressionLevel, ConflictChoice,
+    CreateOptions, ExtractOptions, ExtractTarget, OperationSummary, PreviewContent, SkippedEntry,
+    TestSummary,
 };
 pub use ops::{
-    create_archive, extract_archive, list_archive, preview_entry, resolve_extract_destination,
-    test_archive, zip_bomb_ratio,
+    create_archive, extract_archive, extract_archive_with, list_archive, preview_entry,
+    resolve_extract_destination, test_archive, zip_bomb_ratio,
 };
 pub use progress::{CancelToken, ProgressEvent, ProgressTracker};
 pub use security::{normalize_archive_entry_path, sanitize_extract_path};

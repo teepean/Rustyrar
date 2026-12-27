@@ -86,6 +86,7 @@ pub fn create_zst(
             elapsed_ms: snap.elapsed_ms,
             average_speed_mb_s: snap.speed_mb_s,
             volume_count,
+            skipped: Vec::new(),
         });
     }
 
@@ -113,6 +114,7 @@ pub fn create_zst(
         elapsed_ms: snap.elapsed_ms,
         average_speed_mb_s: snap.speed_mb_s,
         volume_count,
+        skipped: Vec::new(),
     })
 }
 
@@ -161,6 +163,7 @@ pub fn extract_zst(
         elapsed_ms: snap.elapsed_ms,
         average_speed_mb_s: snap.speed_mb_s,
         volume_count: vol_set.volume_count(),
+        skipped: Vec::new(),
     })
 }
 

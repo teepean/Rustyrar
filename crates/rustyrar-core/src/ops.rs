@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::detect::{archive_folder_stem, detect_format};
+use crate::extract_out::ConflictHandler;
 use crate::formats::{rar_fmt, sevenz_fmt, tar_fmt, zip_fmt, zstd_fmt};
 use crate::model::{
     ArchiveFormat, ArchiveListing, CreateOptions, ExtractOptions, ExtractTarget, OperationSummary,
@@ -71,6 +72,21 @@ pub fn extract_archive(
     tracker: &ProgressTracker,
     cancel: &CancelToken,
 ) -> Result<OperationSummary, RustyRarError> {
+    extract_archive_with(opts, threads, tracker, cancel, None)
+}
+
+/// Like `extract_archive`, but `on_conflict` decides about each file that already exists.
+///
+/// The formats do not use the output layer (`extract_out`) yet, so nobody is asked: with a
+/// handler, a file that exists is an `AlreadyExists` error, even if `overwrite` is set.
+pub fn extract_archive_with(
+    opts: &ExtractOptions,
+    threads: usize,
+    tracker: &ProgressTracker,
+    cancel: &CancelToken,
+    on_conflict: Option<ConflictHandler<'_>>,
+) -> Result<OperationSummary, RustyRarError> {
+    let overwrite = opts.overwrite && on_conflict.is_none();
     let format = detect_format(&opts.archive_path)?;
     let dest_dir = resolve_extract_destination(&opts.archive_path, &opts.target);
     let pw = opts.password.as_deref().filter(|s| !s.is_empty());
@@ -81,7 +97,7 @@ pub fn extract_archive(
             &dest_dir,
             pw,
             &opts.selected_entries,
-            opts.overwrite,
+            overwrite,
             threads,
             tracker,
             cancel,
@@ -91,7 +107,7 @@ pub fn extract_archive(
             &dest_dir,
             pw,
             &opts.selected_entries,
-            opts.overwrite,
+            overwrite,
             tracker,
             cancel,
         ),
@@ -100,7 +116,7 @@ pub fn extract_archive(
             &dest_dir,
             pw,
             &opts.selected_entries,
-            opts.overwrite,
+            overwrite,
             tracker,
             cancel,
         ),
@@ -110,7 +126,7 @@ pub fn extract_archive(
                 &dest_dir,
                 format,
                 &opts.selected_entries,
-                opts.overwrite,
+                overwrite,
                 tracker,
                 cancel,
             )
@@ -118,7 +134,7 @@ pub fn extract_archive(
         ArchiveFormat::Zst => zstd_fmt::extract_zst(
             &opts.archive_path,
             &dest_dir,
-            opts.overwrite,
+            overwrite,
             tracker,
             cancel,
         ),

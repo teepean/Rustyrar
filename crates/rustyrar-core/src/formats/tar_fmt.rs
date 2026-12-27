@@ -130,6 +130,7 @@ pub fn create_tar_or_gz(
                 elapsed_ms: snap.elapsed_ms,
                 average_speed_mb_s: snap.speed_mb_s,
                 volume_count,
+                skipped: Vec::new(),
             })
         }
         ArchiveFormat::Tar | ArchiveFormat::TarGz => {
@@ -162,6 +163,7 @@ pub fn create_tar_or_gz(
                 elapsed_ms: snap.elapsed_ms,
                 average_speed_mb_s: snap.speed_mb_s,
                 volume_count,
+                skipped: Vec::new(),
             })
         }
         _ => Err(RustyRarError::UnsupportedFormat(output_path.display().to_string())),
@@ -239,6 +241,7 @@ pub fn extract_tar(
                 elapsed_ms: snap.elapsed_ms,
                 average_speed_mb_s: snap.speed_mb_s,
                 volume_count: vol_count,
+                skipped: Vec::new(),
             })
         }
         ArchiveFormat::Tar => extract_tar_stream(
@@ -349,6 +352,7 @@ fn extract_tar_stream<R: Read>(
         elapsed_ms: snap.elapsed_ms,
         average_speed_mb_s: snap.speed_mb_s,
         volume_count,
+        skipped: Vec::new(),
     })
 }
 

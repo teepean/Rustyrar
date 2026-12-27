@@ -1539,6 +1539,7 @@ impl RustyRarApp {
             elapsed_ms,
             average_speed_mb_s: (bytes as f64 / (1024.0 * 1024.0)) / secs,
             volume_count,
+            skipped: Vec::new(),
         })
     }
 
