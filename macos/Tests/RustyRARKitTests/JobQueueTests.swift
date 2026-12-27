@@ -561,6 +561,16 @@ final class JobQueueTests: XCTestCase {
         XCTAssertEqual(queue.jobs[0].state, .done("Created \"new 3.7z\"."))
     }
 
+    /// An engine that always says so must not keep the job going for ever.
+    func testAlreadyExistsGivesUpInTheEnd() async throws {
+        engine.onCreate = { _, _ in throw EngineError(code: "already_exists", message: "") }
+        queue.add(try creation("deep/new.7z"))
+        await queue.waitUntilFinished()
+        XCTAssertEqual(engine.created.value.count, 100)
+        XCTAssertEqual(queue.jobs[0].state, .failed("A file with the same name is in the way."))
+        XCTAssertEqual(folder.names, ["input"])
+    }
+
     func testAFailedOrCancelledCreationLeavesNothing() async throws {
         let work = try creation("\u{E4}/deep/new.7z")
         let before = folder.names

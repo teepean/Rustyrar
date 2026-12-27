@@ -20,6 +20,8 @@ import Foundation
 
     /// Older finished jobs are forgotten.
     static let finishedLimit = 100
+    /// So many names are tried for a new archive when the engine says that they are taken.
+    private static let nameTries = 100
     /// Extracting more than this is confirmed first.
     private static let large: UInt64 = 10_000_000_000
 
@@ -261,6 +263,7 @@ import Foundation
                 } catch let error as EngineError where error.code == "already_exists" {
                     // Taken in the meantime.
                     taken.insert(request.outputPath.exactPath)
+                    if taken.count >= Self.nameTries { throw error }
                 }
             }
         } catch {
