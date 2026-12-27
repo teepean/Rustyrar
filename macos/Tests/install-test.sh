@@ -5,24 +5,23 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 ROOT="$(mktemp -d "${TMPDIR:-/tmp}/install-test.XXXXXX")" || exit 1
 FAILED=0
 
-# Runs in a shell of its own with the stand-ins. $1 is a new folder; the rest are commands.
+# Runs in a process of its own with the stand-ins, so that it can get signals.
 run() { # case folder, code
-  (
-    source "$HERE/../install.sh"
-    CASE="$1"
+  CASE="$1" CODE="$2" INSTALL="$HERE/../install.sh" /bin/bash -c '
+    source "$INSTALL"
     APPLICATIONS="$CASE/Applications"
     BUILT="$CASE/build/RustyRAR.app"
     QUIT_SECONDS=3
-    note() { printf '%s\n' "$*" >> "$CASE/calls"; }
+    note() { printf "%s\n" "$*" >> "$CASE/calls"; }
     build_app() { note "build $*"; }
     launch_services() { note "launch_services $*"; }
-    plugins() { note "plugins $*"; [[ "$1" != -m ]] || printf '+    dev.rustyrar.native.FinderSync(1)\tID\tdate\t%s\n' "$PLUGIN"; }
+    plugins() { note "plugins $*"; [[ "$1" != -m ]] || printf "+    dev.rustyrar.native.FinderSync(1)\tID\tdate\t%s\n" "$PLUGIN"; }
     PLUGIN="$APPLICATIONS/RustyRAR.app/Contents/PlugIns/RustyRARFinderSync.appex"
     pause() { note pause; }
     running_app() { note "running_app $*"; echo 0; }
-    registered_apps() { printf '%s\n' "$APPLICATIONS/RustyRAR.app" "/old copy/RustyRAR.app"; }
-    eval "$2"
-  ) > "$1/output" 2>&1
+    registered_apps() { printf "%s\n" "$APPLICATIONS/RustyRAR.app" "/old copy/RustyRAR.app"; }
+    eval "$CODE"
+  ' > "$1/output" 2>&1
 }
 
 app() { # path, identifier, text
@@ -99,6 +98,37 @@ for broken in 'ditto() { mkdir "$2"; return 1; }' 'codesign() { return 1; }' \
   check "cleans up" holds "Other.app RustyRAR.app"
   check "registers nothing" not called launch_services
 done
+
+# Ctrl-C and the like, at each point of the swap.
+for signal in INT TERM HUP; do
+  for point in 'ditto() { command ditto "$@"; kill -SIGNAL $$; }' \
+    'mv() { command mv "$@"; [[ "$2" != *.old.* ]] || kill -SIGNAL $$; }'; do
+    new_case "$signal-${#point}"
+    app "$CASE/Applications/RustyRAR.app" dev.rustyrar.native old
+    run "$CASE" "${point/SIGNAL/$signal}; main"; code=$?
+    check "stops: ${point/SIGNAL/$signal}" [ "$code" -ne 0 ]
+    check "the old app is there" installed old
+    check "cleans up" holds "Other.app RustyRAR.app"
+    check "registers nothing" not called launch_services
+  done
+  new_case "$signal-late"
+  app "$CASE/Applications/RustyRAR.app" dev.rustyrar.native old
+  run "$CASE" "mv() { command mv \"\$@\"; [[ \"\$1\" != *.new.* ]] || kill -$signal \$\$; }; main"; code=$?
+  check "$signal after the swap: the new app is there" installed new
+  check "cleans up" holds "Other.app RustyRAR.app"
+  new_case "$signal-uninstall"
+  app "$CASE/Applications/RustyRAR.app" dev.rustyrar.native old
+  run "$CASE" "mv() { command mv \"\$@\"; kill -$signal \$\$; }; main uninstall"; code=$?
+  check "$signal while it uninstalls: no half app is left" holds "Other.app"
+done
+
+new_case leftovers
+mkdir "$CASE/Applications/.RustyRAR.old.1" "$CASE/Applications/.RustyRAR.new.2"
+run "$CASE" 'main'
+check "names an old leftover" said "$CASE/Applications/.RustyRAR.old.1"
+check "names a new leftover" said "$CASE/Applications/.RustyRAR.new.2"
+check "does not delete them" holds ".RustyRAR.new.2 .RustyRAR.old.1 Other.app RustyRAR.app"
+check "installs all the same" installed new
 
 new_case busy
 app "$CASE/Applications/RustyRAR.app" dev.rustyrar.native old

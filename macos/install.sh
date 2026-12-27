@@ -74,6 +74,31 @@ remove_own() {
   if [[ -e "$1" ]]; then rm -rf "$1"; fi
 }
 
+# For Ctrl-C and the like: the old app comes back, or, once the new one is in place, goes away.
+UNINSTALLING=0
+interrupted() {
+  trap '' INT TERM HUP
+  local target="$APPLICATIONS/RustyRAR.app" new="$APPLICATIONS/.RustyRAR.new.$$" old="$APPLICATIONS/.RustyRAR.old.$$"
+  if exists "$old"; then
+    if [[ "$UNINSTALLING" == 1 ]] || exists "$target"; then
+      remove_own "$old"
+    else
+      mv "$old" "$target" || say "The old app is at $old."
+    fi
+  fi
+  remove_own "$new"
+  say "Interrupted."
+  exit 130
+}
+
+# What an earlier run could not clean up. It may hold the only copy of an app, so it stays.
+print_leftovers() {
+  local item
+  for item in "$APPLICATIONS"/.RustyRAR.old.* "$APPLICATIONS"/.RustyRAR.new.*; do
+    if exists "$item"; then say "Left over from an earlier run, and not touched: $item"; fi
+  done
+}
+
 quit_app() { # path
   local count waited=0
   count="$(running_app "$1" quit)" || fail "could not find out whether RustyRAR is running. Nothing was changed."
@@ -190,6 +215,7 @@ uninstall_app() {
   say ""
   quit_app "$target"
   if exists "$old"; then fail "$old is in the way. Nothing was changed."; fi
+  UNINSTALLING=1
   # While it is still there, because both look at the path.
   plugins -e default -i "$EXTENSION_ID" || true
   plugins -r "$target/Contents/PlugIns/RustyRARFinderSync.appex" || true
@@ -204,9 +230,10 @@ uninstall_app() {
 }
 
 main() {
+  trap interrupted INT TERM HUP
   case "${1:-}" in
-    "" | --universal) [[ $# -le 1 ]] || fail "too many options"; install_app "$@" ;;
-    uninstall) [[ $# -eq 1 ]] || fail "too many options"; uninstall_app ;;
+    "" | --universal) [[ $# -le 1 ]] || fail "too many options"; print_leftovers; install_app "$@" ;;
+    uninstall) [[ $# -eq 1 ]] || fail "too many options"; print_leftovers; uninstall_app ;;
     *) say "Usage: $0 [--universal | uninstall]" >&2; exit 1 ;;
   esac
 }
