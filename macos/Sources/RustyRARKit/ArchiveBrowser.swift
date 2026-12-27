@@ -98,8 +98,11 @@ import Foundation
 
     private var reading: Task<Void, Never>?
     private var updating: Task<Void, Never>?
-    private var checking: Task<Trouble?, Never>?
+    private var isLooking = false
     private var looksAgain = false
+    /// Checks are counted, as a later one can be done first.
+    private var lastCheck = 0
+    private var newestAnswer = 0
     private var previewing: (activity: Activity.ID, task: Task<Void, Never>)?
     private var previewFolder: URL?
     private var openings: [Activity.ID: (node: EntryNode, task: Task<Void, Never>)] = [:]
@@ -205,9 +208,12 @@ import Foundation
     /// Looks whether the archive is still the one that was read. Safe to call often.
     public func look() {
         guard state == .open, !isClosed else { return }
-        guard checking == nil else { return looksAgain = true }
+        // One at a time, as a disk that does not answer would collect them.
+        guard !isLooking else { return looksAgain = true }
+        isLooking = true
         Task {
             await findTrouble()
+            isLooking = false
             // The answer may be from just before the last change.
             if looksAgain {
                 looksAgain = false
@@ -216,19 +222,17 @@ import Foundation
         }
     }
 
+    /// Always looks at the disk after the call. One that is under way may have looked before the change.
     @discardableResult
     private func findTrouble() async -> Trouble? {
         let known = stamp
-        let task = checking ?? Task { [archive] in
-            let now = (try? await onDisk { try FileStamp(archive) }) ?? nil
-            guard let now else { return .missing }
-            return now == known ? nil : .changed
-        }
-        checking = task
-        let found = await task.value
-        checking = nil
-        // Read again in the meantime, so this was about the old one.
-        guard state == .open, stamp == known else { return trouble }
+        lastCheck += 1
+        let check = lastCheck
+        let now = (try? await onDisk { [archive] in try FileStamp(archive) }) ?? nil
+        // Read again in the meantime, so this was about the old one. Or a later check knows better.
+        guard state == .open, stamp == known, check > newestAnswer else { return trouble }
+        newestAnswer = check
+        let found: Trouble? = now == nil ? .missing : now == known ? nil : .changed
         if trouble != found { trouble = found }
         return found
     }

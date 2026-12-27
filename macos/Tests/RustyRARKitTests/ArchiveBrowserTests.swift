@@ -399,6 +399,25 @@ import XCTest
         XCTAssertNil(browser.message)
     }
 
+    /// A check that is under way may have looked before the archive went away, so its answer does not count.
+    func testACheckFromBeforeDoesNotCount() async throws {
+        for round in 0..<200 {
+            if round > 0 { FileManager.default.createFile(atPath: archive.exactPath, contents: Data("x".utf8)) }
+            await load()
+            engine.onEntry = { [archive, browser] _, _, _, _ in
+                DispatchQueue.main.async { MainActor.assumeIsolated { browser!.look() } }
+                usleep(UInt32(round % 20) * 10)
+                unlink(archive!.exactPath)
+                throw EngineError(code: "io", message: "gone")
+            }
+            browser.open(try node("c.txt"))
+            await wait(browser.$activities) { $0.isEmpty }
+            XCTAssertNil(browser.message, "round \(round)")
+            XCTAssertEqual(browser.trouble, .missing, "round \(round)")
+            if browser.message != nil { return }
+        }
+    }
+
     // ---- Jobs ----
 
     func testJobs() async throws {
