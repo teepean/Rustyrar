@@ -1049,12 +1049,16 @@ fn a_7z_password_error_comes_before_any_change() {
     let fx = Fixture::new();
     for (a, b) in [("", "some data"), ("", "x"), ("1", "2"), ("some data", "x")] {
         let inputs = [fx.write("a", a.as_bytes()), fx.write("b", b.as_bytes())];
-        for level in [CompressionLevel::Store, CompressionLevel::Normal] {
+        for (level, encrypt_names) in [
+            (CompressionLevel::Store, false),
+            (CompressionLevel::Normal, false),
+            (CompressionLevel::Normal, true),
+        ] {
             let archive = fx.path("own.7z");
             let mut opts = create_opts(&archive, ArchiveFormat::SevenZ, &inputs, Some("right"));
             opts.level = level;
             let mut advanced = rustyrar_core::sevenz_defaults(level, u64::MAX);
-            advanced.encrypt_names = false;
+            advanced.encrypt_names = encrypt_names;
             opts.advanced = Some(advanced);
             let tracker = ProgressTracker::noop("create");
             create_archive(&opts, &tracker, &CancelToken::new()).unwrap();
@@ -1333,11 +1337,13 @@ struct RarEntry<'a> {
     host: u64,
     /// Kind and target: 1 is a symbolic link, 4 a hard link, 5 a copy of another file.
     redirect: Option<(u64, &'a str)>,
+    /// Encrypted. Then `data` has to be `LOCKED`.
+    locked: bool,
 }
 
 impl<'a> RarEntry<'a> {
     fn file(name: &'a str, data: &'a [u8]) -> Self {
-        Self { name, data, attr: 0o100755, host: UNIX, redirect: None }
+        Self { name, data, attr: 0o100755, host: UNIX, redirect: None, locked: false }
     }
 
     fn redirect(name: &'a str, kind: u64, target: &'a str) -> Self {
@@ -1364,16 +1370,23 @@ fn rar5(entries: &[RarEntry<'_>]) -> Vec<u8> {
     let mut out = b"Rar!\x1a\x07\x01\x00".to_vec();
     out.extend(rar5_block(&[1, 0, 0]));
     for e in entries {
-        let extra = e.redirect.map_or(Vec::new(), |(kind, target)| {
+        let extra = if let Some((kind, target)) = e.redirect {
             let len = vint(target.len() as u64);
             let record = [vec![5], vint(kind), vec![0], len, target.as_bytes().to_vec()].concat();
             [vint(record.len() as u64), record].concat()
-        });
+        } else if e.locked {
+            let salt_and_start: Vec<u8> = (1..=32).collect();
+            let record = [vec![1, 0, 1, 5], salt_and_start, RAR5_CHECK.to_vec()].concat();
+            [vint(record.len() as u64), record].concat()
+        } else {
+            Vec::new()
+        };
+        let stored = if e.locked { &LOCKED_RAR5 } else { e.data };
         let is_dir = e.attr & 0o170000 == 0o040000;
         let header = [
             vec![2, 1 | 2],
             vint(extra.len() as u64),
-            vint(e.data.len() as u64),
+            vint(stored.len() as u64),
             // The date and the checksum are present.
             vec![2 | 4 | u8::from(is_dir)],
             vint(e.data.len() as u64),
@@ -1388,41 +1401,135 @@ fn rar5(entries: &[RarEntry<'_>]) -> Vec<u8> {
         ]
         .concat();
         out.extend(rar5_block(&header));
-        out.extend(e.data);
+        out.extend(stored);
     }
     out.extend(rar5_block(&[5, 0, 0]));
     out
 }
 
-/// The older format, with one symbolic link: there the target is the content of the entry.
-fn rar4_symlink(name: &str, target: &str) -> Vec<u8> {
+/// A file of the older format.
+struct Rar4File<'a> {
+    name: &'a str,
+    flags: u16,
+    /// The content as it is stored, which can be encrypted or a part of the whole.
+    stored: &'a [u8],
+    size: usize,
+    crc: u32,
+    mode: u32,
+}
+
+impl<'a> Rar4File<'a> {
+    fn open(name: &'a str, data: &'a [u8]) -> Self {
+        let crc = crc32fast::hash(data);
+        Self { name, flags: 0, stored: data, size: data.len(), crc, mode: 0o100755 }
+    }
+
+    /// Holds `LOCKED`.
+    fn locked(name: &'a str) -> Self {
+        // Encrypted, with a salt.
+        Self { flags: 0x0404, stored: &LOCKED_RAR4, ..Self::open(name, LOCKED) }
+    }
+}
+
+/// The content of the encrypted entries. The password is "right".
+const LOCKED: &[u8] = b"some data";
+/// `LOCKED` with the encryption of RAR 3 and 4, and the salt 1, 2, ... 8.
+const LOCKED_RAR4: [u8; 16] = 0x585dd11ba74d5bb2edd158e03a22d0a1u128.to_be_bytes();
+/// `LOCKED` with the encryption of RAR 5, the salt 1, 2, ... 16, the start value 17, 18, ... 32 and
+/// 2^5 rounds.
+const LOCKED_RAR5: [u8; 16] = 0x5d1eb5418c472f31e7755afee905d473u128.to_be_bytes();
+/// Tells whether the password is right, with a checksum.
+const RAR5_CHECK: [u8; 12] = [0x66, 0xd0, 0x41, 0x46, 2, 0x34, 0xc8, 0x8c, 0xb9, 0x54, 0x97, 0x5b];
+
+/// An archive of the older format, or one volume of it. The files are stored without compression.
+fn rar4(flags: u16, files: &[Rar4File<'_>], end_flags: u16) -> Vec<u8> {
     let block = |body: Vec<u8>| {
         let crc = crc32fast::hash(&body) as u16;
         [crc.to_le_bytes().to_vec(), body].concat()
     };
-    let size = (target.len() as u32).to_le_bytes();
-    let file = [
-        &[0x74, 0x00, 0x80][..],
-        &(32 + name.len() as u16).to_le_bytes(),
-        &size,
-        &size,
-        &[3],
-        &crc32fast::hash(target.as_bytes()).to_le_bytes(),
-        &0x5021_0000u32.to_le_bytes(),
-        &[29, 0x30],
-        &(name.len() as u16).to_le_bytes(),
-        &0o120777u32.to_le_bytes(),
-        name.as_bytes(),
-    ]
-    .concat();
-    [
-        b"Rar!\x1a\x07\x00".to_vec(),
-        block(vec![0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0]),
-        block(file),
-        target.as_bytes().to_vec(),
-        block(vec![0x7b, 0x00, 0x40, 7, 0]),
-    ]
-    .concat()
+    let main = [&[0x73][..], &flags.to_le_bytes(), &[13, 0, 0, 0, 0, 0, 0, 0]].concat();
+    let mut out = [b"Rar!\x1a\x07\x00".to_vec(), block(main)].concat();
+    for file in files {
+        let salt: &[u8] = if file.flags & 0x0400 != 0 { &[1, 2, 3, 4, 5, 6, 7, 8] } else { &[] };
+        let header = [
+            &[0x74][..],
+            &(0x8000 | file.flags).to_le_bytes(),
+            &((32 + file.name.len() + salt.len()) as u16).to_le_bytes(),
+            &(file.stored.len() as u32).to_le_bytes(),
+            &(file.size as u32).to_le_bytes(),
+            &[3],
+            &file.crc.to_le_bytes(),
+            &0x5021_0000u32.to_le_bytes(),
+            &[29, 0x30],
+            &(file.name.len() as u16).to_le_bytes(),
+            &file.mode.to_le_bytes(),
+            file.name.as_bytes(),
+            salt,
+        ]
+        .concat();
+        out.extend(block(header));
+        out.extend(file.stored);
+    }
+    out.extend(block([&[0x7b][..], &(0x4000 | end_flags).to_le_bytes(), &[7, 0]].concat()));
+    out
+}
+
+/// One symbolic link: in the older format the target is the content of the entry.
+fn rar4_symlink(name: &str, target: &str) -> Vec<u8> {
+    let link = Rar4File { mode: 0o120777, ..Rar4File::open(name, target.as_bytes()) };
+    rar4(0, &[link], 0)
+}
+
+#[test]
+fn a_rar_password_error_comes_before_any_change() {
+    const SOLID: u16 = 8;
+    let fx = Fixture::new();
+    let files = || [Rar4File::open("a", b"open"), Rar4File::locked("b")];
+    let old = rar4(0, &files(), 0);
+    assert_password_comes_first(&fx.write("old.rar", &old), 2);
+    assert_password_comes_first(&fx.write("solid.rar", &rar4(SOLID, &files(), 0)), 2);
+    let both = [Rar4File::locked("a"), Rar4File::locked("b")];
+    assert_password_comes_first(&fx.write("both.rar", &rar4(0, &both, 0)), 2);
+    let new = rar5(&[
+        RarEntry::file("a", b"open"),
+        RarEntry { locked: true, ..RarEntry::file("b", LOCKED) },
+    ]);
+    assert_password_comes_first(&fx.write("new.rar", &new), 2);
+
+    // Volumes: `a` is split, and `b` is in the second one.
+    let start = Rar4File {
+        flags: 2,
+        stored: b"op",
+        crc: crc32fast::hash(b"op"),
+        ..Rar4File::open("a", b"open")
+    };
+    let end = Rar4File { flags: 1, stored: b"en", ..Rar4File::open("a", b"open") };
+    let first = fx.write("v.part1.rar", &rar4(0x0111, &[start], 1));
+    fx.write("v.part2.rar", &rar4(0x0011, &[end, Rar4File::locked("b")], 0));
+    assert_password_comes_first(&first, 2);
+
+    // An archive that was cut into pieces.
+    let first = fx.write("cut.rar.001", &old[..60]);
+    fx.write("cut.rar.002", &old[60..]);
+    assert_password_comes_first(&first, 2);
+}
+
+#[test]
+fn a_rar_password_is_only_needed_for_wanted_entries() {
+    let fx = Fixture::new();
+    let files = || [Rar4File::open("a", b"open"), Rar4File::locked("b")];
+    let mut opts = fx.opts(&fx.write("t.rar", &rar4(0, &files(), 0)), None);
+    opts.selected_entries = vec!["a".to_owned()];
+    let tracker = ProgressTracker::noop("extract");
+    extract_archive_with(&opts, 1, &tracker, &CancelToken::new(), None).unwrap();
+    assert_eq!(fx.names(), ["a"]);
+
+    // The library unpacks all of a solid archive, also what is skipped.
+    opts.archive_path = fx.write("solid.rar", &rar4(8, &files(), 0));
+    fs::write(fx.out().join("a"), "my newer notes").unwrap();
+    let res = extract_archive_with(&opts, 1, &tracker, &CancelToken::new(), None);
+    assert!(matches!(res, Err(RustyRarError::PasswordRequired)), "{res:?}");
+    assert_eq!(fx.read("a"), "my newer notes");
 }
 
 #[test]

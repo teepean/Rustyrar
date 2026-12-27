@@ -38,6 +38,8 @@ struct Reader<R> {
     archive: Archive,
     source: R,
     password: Password,
+    /// The limit for the memory of the library.
+    limit_kb: usize,
 }
 
 fn open(
@@ -58,20 +60,17 @@ impl<R: Read + Seek> Reader<R> {
     ) -> Result<Self, RustyRarError> {
         let limit_kb = usize::try_from(memory_limit / 1024).unwrap_or(usize::MAX);
         let password = password.map(Password::from).unwrap_or_else(Password::empty);
-        let mut read =
-            |password: &Password| Archive::read_with_memory_limit(&mut source, password, limit_kb);
-        let archive = read(&password).map_err(|e| {
-            // With a password, the library reports any damage as a wrong one. Without, it tells
-            // whether one is needed.
-            let encrypted = !password.is_empty()
-                && matches!(read(&Password::empty()), Err(LibError::PasswordRequired));
+        let archive = Archive::read_with_memory_limit(&mut source, &password, limit_kb);
+        let archive = archive.map_err(|e| {
+            // With a password, the library reports any damage as a wrong one.
+            let encrypted = !password.is_empty() && has_encrypted_header(&mut source, limit_kb);
             if encrypted && is_damage(&e) {
                 RustyRarError::InvalidPassword
             } else {
                 reading_error(&e, None)
             }
         })?;
-        Ok(Self { archive, source, password })
+        Ok(Self { archive, source, password, limit_kb })
     }
 
     /// Give the entries that `wanted` accepts to `each`, which returns whether to go on. What it
@@ -155,7 +154,7 @@ impl<R: Read + Seek> Reader<R> {
         first_wanted: usize,
         mut each: impl FnMut(usize, &Entry, &mut dyn Read) -> Result<bool, EachError>,
     ) -> Result<(), RustyRarError> {
-        let Self { archive, source, password } = self;
+        let Self { archive, source, password, .. } = self;
         let block = BlockDecoder::new(1, index, archive, password, source);
         // The library takes only its own error type, and with a password it reports every I/O
         // error as a wrong password. So errors that do not come from reading the archive are kept
@@ -189,43 +188,50 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Find a missing or wrong password without giving out any entry. This reads the start of the
     /// encrypted block with a wanted entry where the least has to be read to be sure, or of
-    /// several if each holds only a few bytes.
+    /// several if each holds only a few bytes. Nothing after the last wanted entry is read.
     fn check_password(
         &mut self,
         cancel: &CancelToken,
         wanted: impl Fn(&Entry) -> bool,
     ) -> Result<(), RustyRarError> {
-        // Whether the block is too short, how much to read, and its index.
-        let mut checks: Vec<(bool, u64, usize)> = Vec::new();
+        // Whether the block is too short, how much to read, its index, and its last wanted entry.
+        let mut checks: Vec<(bool, u64, usize, usize)> = Vec::new();
         for (index, block) in self.archive.blocks.iter().enumerate() {
             let entries = self.block_entries(index);
-            if !is_encrypted(block) || !entries.iter().any(&wanted) {
+            let Some(last) = entries.iter().rposition(&wanted) else {
+                continue;
+            };
+            if !is_encrypted(block) {
                 continue;
             }
             if self.password.is_empty() {
                 return Err(RustyRarError::PasswordRequired);
             }
             let (mut checked, mut read) = (0u64, 0u64);
-            for entry in entries {
+            for entry in &entries[..=last] {
                 if checked >= PASSWORD_CHECK_LEN {
                     break;
                 }
                 read = read.saturating_add(entry.size);
                 checked = checked.saturating_add(checked_len(entry));
             }
-            checks.push((checked < PASSWORD_CHECK_LEN, read, index));
+            checks.push((checked < PASSWORD_CHECK_LEN, read, index, last));
+        }
+        // Then opening the archive has already proved the password.
+        if checks.is_empty() || has_encrypted_header(&mut self.source, self.limit_kb) {
+            return Ok(());
         }
         checks.sort_unstable();
 
         let mut checked = 0u64;
-        for (_, _, index) in checks {
+        for (_, _, index, last) in checks {
             if checked >= PASSWORD_CHECK_LEN {
                 break;
             }
-            self.read_block(index, 0, |_, entry, data| {
+            self.read_block(index, 0, |position, entry, data| {
                 skip(data, cancel)?;
                 checked = checked.saturating_add(checked_len(entry));
-                Ok(checked < PASSWORD_CHECK_LEN)
+                Ok(checked < PASSWORD_CHECK_LEN && position < last)
             })?;
         }
         Ok(())
@@ -238,6 +244,12 @@ impl<R: Read + Seek> Reader<R> {
         }
         Ok(())
     }
+}
+
+/// Whether the list of files needs a password. The library tells that only without one.
+fn has_encrypted_header<R: Read + Seek>(source: &mut R, limit_kb: usize) -> bool {
+    let result = Archive::read_with_memory_limit(source, &Password::empty(), limit_kb);
+    matches!(result, Err(LibError::PasswordRequired))
 }
 
 /// Why the work on an entry failed.
@@ -314,7 +326,7 @@ pub fn list_7z(path: &Path, password: Option<&str>) -> Result<ArchiveListing, Ru
         let Ok(norm) = normalize_archive_entry_path(f.name()) else {
             continue;
         };
-        if norm.is_empty() {
+        if norm.is_empty() || is_delete_mark(f) {
             continue;
         }
         entries.push(make_entry(
@@ -917,6 +929,43 @@ mod tests {
         cancel.cancel();
         let result = reader.check_password(&cancel, |_| true);
         assert!(matches!(result, Err(RustyRarError::Cancelled)), "{result:?}");
+    }
+
+    /// Counts the bytes that are read.
+    struct Counted {
+        inner: Cursor<Vec<u8>>,
+        read: u64,
+    }
+
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl Seek for Counted {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn an_encrypted_header_proves_the_password() {
+        for encrypt_names in [true, false] {
+            let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+            let aes = AesEncoderOptions::new("pw".into());
+            writer.set_content_methods(vec![aes.into(), EncoderMethod::COPY.into()]);
+            writer.set_encrypt_header(encrypt_names);
+            let data = vec![7u8; 1 << 20];
+            writer.push_archive_entry(Entry::new_file("a"), Some(&data[..])).unwrap();
+            let source = Counted { inner: writer.finish().unwrap(), read: 0 };
+            let mut reader = Reader::new(source, Some("pw"), 1 << 30).unwrap();
+            reader.check_password(&CancelToken::new(), |_| true).unwrap();
+            let read = reader.source.read;
+            assert_eq!(read < 10_000, encrypt_names, "{read}");
+        }
     }
 
     #[test]

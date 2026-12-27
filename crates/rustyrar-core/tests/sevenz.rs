@@ -533,6 +533,9 @@ fn a_mark_to_delete_a_file_is_skipped_and_reported() {
     assert_eq!(skipped, ["src/folder", "src/folder/x", "src/gone"]);
     let reason = "it only marks something to delete, and nothing is deleted";
     assert!(summary.skipped.iter().all(|s| s.reason == reason), "{:?}", summary.skipped);
+    let listing = list_archive(&update, None).unwrap();
+    assert!(listing.entries.iter().all(|e| !e.path.contains("gone")), "{:?}", listing.entries);
+    assert!(listing.entries.iter().all(|e| !e.path.contains("folder")), "{:?}", listing.entries);
     let res = preview_entry(&update, "src/gone", None);
     assert!(matches!(res, Err(RustyRarError::EntryNotFound(_))), "{res:?}");
 }
@@ -550,10 +553,30 @@ fn archives_of_older_versions_can_be_read() {
         assert!(read("old/sub/b.txt").ends_with("line 200 of a longer text\n"));
         assert_eq!(read("old/none"), "");
         assert!(fx.out().join("old/empty").is_dir());
+        let listing = list_archive(&data.join(name), password).unwrap();
+        assert!(listing.entries.iter().any(|e| e.path == "old/empty" && e.is_dir));
     }
 }
 
 // ---- Passwords ----
+
+#[test]
+fn the_password_check_ignores_entries_that_are_not_wanted() {
+    let fx = Fixture::new();
+    fx.write("src/a", b"abc");
+    fx.write("src/b", &noise(800_000, 3));
+    let mut opts = with_password(fx.options(CompressionLevel::Normal), Some("pw"));
+    let defaults = sevenz_defaults(opts.level, u64::MAX);
+    opts.advanced = Some(SevenZAdvanced { encrypt_names: false, ..defaults });
+    let archive = create(&opts);
+    assert_eq!(blocks(&header(&archive)), [["src/a", "src/b"]]);
+    let mut bytes = fs::read(&archive).unwrap();
+    bytes[600_000] ^= 0x55;
+    fs::write(&archive, bytes).unwrap();
+    fx.extract(&archive, Some("pw"), &["src/a"]).unwrap();
+    assert_eq!(fs::read(fx.out().join("src/a")).unwrap(), b"abc");
+    assert!(fx.extract(&archive, Some("pw"), &[]).is_err());
+}
 
 #[test]
 fn encrypted_names_need_the_password_to_list() {

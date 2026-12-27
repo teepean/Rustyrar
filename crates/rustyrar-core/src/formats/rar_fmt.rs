@@ -12,7 +12,8 @@ use unrar_sys as sys;
 
 use crate::extract_out::{EntryMeta, Extractor, OutFile};
 use crate::formats::{
-    build_listing_from_volumes, from_windows_time, make_entry, matches_selection,
+    PASSWORD_CHECK_LEN, build_listing_from_volumes, from_windows_time, make_entry,
+    matches_selection,
 };
 use crate::model::{ArchiveFormat, ArchiveListing, PreviewContent, TestSummary};
 use crate::preview::build_preview;
@@ -159,6 +160,14 @@ struct RarEntryMeta {
     is_dir: bool,
     details: EntryMeta,
     redirect: Option<Redirect>,
+    size: u64,
+    encrypted: bool,
+    /// The rest of an entry that starts in an earlier volume, and was given there already.
+    is_rest: bool,
+    /// The version of RAR that can unpack it, such as 29 for the older format and 50 for RAR 5.
+    version: c_uint,
+    /// `ROADF_*`, about the whole archive.
+    archive_flags: c_uint,
 }
 
 /// What an entry has instead of data. The numbers are those of the RAR 5 format.
@@ -239,6 +248,17 @@ fn receive(
 /// Test mode verifies the CRC and hands every block to the callback, so no buffer is built and the
 /// library writes no file.
 fn process_entry(handle: *const sys::Handle, sink: &mut StreamSink<'_>) -> Result<(), RustyRarError> {
+    match unpack_entry(handle, sink)? {
+        sys::ERAR_SUCCESS => Ok(()),
+        code => Err(map_code(code)),
+    }
+}
+
+/// Like `process_entry`, but gives the result code of the library.
+fn unpack_entry(
+    handle: *const sys::Handle,
+    sink: &mut StreamSink<'_>,
+) -> Result<c_int, RustyRarError> {
     let user = sink as *mut StreamSink<'_> as sys::LPARAM;
     let code = unsafe {
         sys::RARSetCallback(handle, Some(stream_callback), user);
@@ -259,10 +279,7 @@ fn process_entry(handle: *const sys::Handle, sink: &mut StreamSink<'_>) -> Resul
     if sink.cancel.is_cancelled() {
         return Err(RustyRarError::Cancelled);
     }
-    if code != sys::ERAR_SUCCESS {
-        return Err(map_code(code));
-    }
-    Ok(())
+    Ok(code)
 }
 
 /// Steps over the current entry without unpacking it.
@@ -294,11 +311,14 @@ impl Drop for RarHandle {
     }
 }
 
-/// Opens the archive and calls `on_entry` for each header, in archive order.
+/// Opens the archive and calls `on_entry` for each header, in archive order, until it returns
+/// `false`. With the mode `RAR_OM_LIST` entries can only be skipped, but that never unpacks them,
+/// as `RAR_OM_EXTRACT` does in a solid archive.
 fn walk_rar_archive(
     archive_path: &Path,
     password: Option<&str>,
-    mut on_entry: impl FnMut(*const sys::Handle, &RarEntryMeta) -> Result<(), RustyRarError>,
+    mode: c_uint,
+    mut on_entry: impl FnMut(*const sys::Handle, &RarEntryMeta) -> Result<bool, RustyRarError>,
 ) -> Result<(), RustyRarError> {
     #[cfg(windows)]
     let wide: Vec<u16> = archive_path
@@ -312,7 +332,7 @@ fn walk_rar_archive(
         .map_err(|_| RustyRarError::InvalidInput("archive path has a null byte".to_owned()))?;
 
     let mut open: sys::OpenArchiveDataEx = unsafe { std::mem::zeroed() };
-    open.open_mode = sys::RAR_OM_EXTRACT;
+    open.open_mode = mode;
     #[cfg(windows)]
     {
         open.archive_name_w = wide.as_ptr();
@@ -362,8 +382,15 @@ fn walk_rar_archive(
                 kind: header.redir_type,
                 target: link_target(&target, is_unix(&header)),
             }),
+            size: u64::from(header.unp_size) | (u64::from(header.unp_size_high) << 32),
+            encrypted: header.flags & sys::RHDF_ENCRYPTED != 0,
+            is_rest: header.flags & sys::RHDF_SPLITBEFORE != 0,
+            version: header.unp_ver,
+            archive_flags: open.flags,
         };
-        on_entry(handle.0, &meta)?;
+        if !on_entry(handle.0, &meta)? {
+            break;
+        }
     }
     Ok(())
 }
@@ -434,26 +461,30 @@ pub fn extract_rar(
     let _cleanup = TempCleanup(tmp);
 
     // Header-only pass for the totals. It reads no file data, so it is cheap.
-    if let Ok(listing) = list_rar(&effective_path, password) {
+    let listing = list_rar(&effective_path, password);
+    if let Ok(listing) = &listing {
         ex.tracker.set_totals(listing.entry_count as u64, listing.total_uncompressed);
     }
+    if listing.map_or(true, |listing| listing.entries.iter().any(|e| e.encrypted)) {
+        check_password(&effective_path, password, selected, ex.cancel)?;
+    }
 
-    walk_rar_archive(&effective_path, password, |handle, meta| {
+    walk_rar_archive(&effective_path, password, sys::RAR_OM_EXTRACT, |handle, meta| {
         ex.cancel.check()?;
         let norm = normalize_archive_entry_path(&meta.raw_name)?;
         if norm.is_empty() || !matches_selection(&norm, selected) {
-            return skip_entry(handle);
+            return skip_entry(handle).map(|()| true);
         }
         if let Some(redirect) = &meta.redirect {
             add_redirect(ex, &meta.raw_name, redirect)?;
-            return skip_entry(handle);
+            return skip_entry(handle).map(|()| true);
         }
         if meta.is_dir {
             ex.dir(&meta.raw_name, meta.details)?;
-            return skip_entry(handle);
+            return skip_entry(handle).map(|()| true);
         }
         let Some(out) = ex.file(&meta.raw_name, meta.details)? else {
-            return skip_entry(handle);
+            return skip_entry(handle).map(|()| true);
         };
         let mut sink = StreamSink {
             tracker: ex.tracker,
@@ -464,7 +495,106 @@ pub fn extract_rar(
             panicked: None,
         };
         process_entry(handle, &mut sink)?;
-        sink.writer.map_or(Ok(()), OutFile::commit)
+        sink.writer.map_or(Ok(()), OutFile::commit)?;
+        Ok(true)
+    })
+}
+
+/// Find a missing or wrong password before anything is written, replaced or asked.
+fn check_password(
+    archive_path: &Path,
+    password: Option<&str>,
+    selected: &[String],
+    cancel: &CancelToken,
+) -> Result<(), RustyRarError> {
+    let mut encrypted: Vec<(u64, usize)> = Vec::new();
+    let mut solid = false;
+    let mut index = 0;
+    walk_rar_archive(archive_path, password, sys::RAR_OM_LIST, |handle, meta| {
+        cancel.check()?;
+        // Then the password was needed to get here.
+        if meta.archive_flags & sys::ROADF_ENCHEADERS != 0 {
+            return Ok(false);
+        }
+        solid = meta.archive_flags & sys::ROADF_SOLID != 0;
+        if !meta.is_rest {
+            let norm = normalize_archive_entry_path(&meta.raw_name)?;
+            let is_wanted = !norm.is_empty() && matches_selection(&norm, selected);
+            // The library unpacks all of a solid archive, also what is skipped.
+            let is_read = solid || (is_wanted && meta.redirect.is_none());
+            if meta.encrypted && !meta.is_dir && is_read {
+                encrypted.push((meta.size, index));
+            }
+            index += 1;
+        }
+        skip_entry(handle).map(|()| true)
+    })?;
+    if encrypted.is_empty() {
+        return Ok(());
+    }
+    if password.is_none() {
+        return Err(RustyRarError::PasswordRequired);
+    }
+    test_entries(archive_path, password, &cheapest_to_check(encrypted, solid), solid, cancel)
+}
+
+/// Choose which of the encrypted entries, given as size and index, to read to be sure of the
+/// password.
+fn cheapest_to_check(mut encrypted: Vec<(u64, usize)>, solid: bool) -> Vec<usize> {
+    // In a solid archive everything before an entry has to be read, so the first ones are cheapest.
+    if !solid {
+        encrypted.sort_by_key(|(size, _)| (*size < PASSWORD_CHECK_LEN, *size));
+    }
+    let mut checked = 0u64;
+    let enough = |(size, _): &(u64, usize)| {
+        let go_on = checked < PASSWORD_CHECK_LEN;
+        checked = checked.saturating_add(*size);
+        go_on
+    };
+    encrypted.into_iter().take_while(enough).map(|(_, index)| index).collect()
+}
+
+/// Unpack the entries with these indexes to nowhere, to check the password.
+fn test_entries(
+    archive_path: &Path,
+    password: Option<&str>,
+    chosen: &[usize],
+    solid: bool,
+    cancel: &CancelToken,
+) -> Result<(), RustyRarError> {
+    let last = chosen.iter().max();
+    // The progress is that of the extraction, which has not started.
+    let tracker = ProgressTracker::noop("check");
+    let mut index = 0;
+    walk_rar_archive(archive_path, password, sys::RAR_OM_EXTRACT, |handle, meta| {
+        cancel.check()?;
+        if meta.is_rest {
+            return skip_entry(handle).map(|()| true);
+        }
+        let is_last = Some(&index) >= last;
+        // In a solid archive, skipping would unpack it too, but without a way to cancel.
+        if meta.is_dir || !(solid || chosen.contains(&index)) {
+            skip_entry(handle)?;
+        } else {
+            let mut sink = StreamSink {
+                tracker: &tracker,
+                cancel,
+                writer: None,
+                written: 0,
+                failed: None,
+                panicked: None,
+            };
+            match unpack_entry(handle, &mut sink)? {
+                sys::ERAR_SUCCESS => {}
+                // The older format cannot tell a wrong password from damage. RAR 5 can.
+                sys::ERAR_BAD_DATA if meta.encrypted && meta.version < 50 => {
+                    return Err(RustyRarError::InvalidPassword);
+                }
+                code => return Err(map_code(code)),
+            }
+        }
+        index += 1;
+        Ok(!is_last)
     })
 }
 
@@ -502,12 +632,12 @@ pub fn test_rar(
     let mut tested = 0u64;
     let mut bytes = 0u64;
 
-    walk_rar_archive(&effective_path, password, |handle, meta| {
+    walk_rar_archive(&effective_path, password, sys::RAR_OM_EXTRACT, |handle, meta| {
         cancel.check()?;
         let norm = normalize_archive_entry_path(&meta.raw_name)?;
         tracker.set_current_file(&norm);
         if meta.is_dir {
-            return skip_entry(handle);
+            return skip_entry(handle).map(|()| true);
         }
         let mut sink = StreamSink {
             tracker,
@@ -521,7 +651,7 @@ pub fn test_rar(
         bytes = bytes.saturating_add(sink.written);
         tested += 1;
         tracker.inc_files(1);
-        Ok(())
+        Ok(true)
     })?;
 
     tracker.finish();
@@ -607,7 +737,62 @@ fn map_rar_error(err: unrar::error::UnrarError) -> RustyRarError {
 
 #[cfg(test)]
 mod tests {
-    use super::format_dos_time;
+    use super::*;
+
+    #[test]
+    fn the_cheapest_entries_check_the_password() {
+        let entries = || vec![(500, 1), (3, 2), (9, 4), (0, 5), (20, 7)];
+        assert_eq!(cheapest_to_check(entries(), false), [4]);
+        // Everything before an entry has to be read.
+        assert_eq!(cheapest_to_check(entries(), true), [1]);
+        // A few bytes are not enough to be sure.
+        assert_eq!(cheapest_to_check(vec![(3, 0), (100, 1), (200, 2)], true), [0, 1]);
+        assert_eq!(cheapest_to_check(vec![(3, 0), (6, 1), (7, 2)], false), [0, 1]);
+        assert_eq!(cheapest_to_check(vec![(3, 0)], false), [0]);
+    }
+
+    #[test]
+    fn checking_the_password_stops_on_cancel() {
+        // The older format with the file `a`, stored without compression and not encrypted.
+        let data = [7u8; 100];
+        let block = |body: Vec<u8>| {
+            let crc = crc32fast::hash(&body) as u16;
+            [crc.to_le_bytes().to_vec(), body].concat()
+        };
+        let mut file = vec![0x74, 0, 0x80, 33, 0, 100, 0, 0, 0, 100, 0, 0, 0, 3];
+        file.extend(crc32fast::hash(&data).to_le_bytes());
+        file.extend([0, 0, 0x21, 0x50, 29, 0x30, 1, 0, 0xed, 0x81, 0, 0, b'a']);
+        let archive = [
+            b"Rar!\x1a\x07\x00".to_vec(),
+            block(vec![0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0]),
+            block(file),
+            data.to_vec(),
+        ]
+        .concat();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("t.rar");
+        fs::write(&path, archive).unwrap();
+
+        test_entries(&path, None, &[0], false, &CancelToken::new()).unwrap();
+        // The first time, only the callback for the data can notice it.
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let result = walk_rar_archive(&path, None, sys::RAR_OM_EXTRACT, |handle, _| {
+            let tracker = ProgressTracker::noop("check");
+            let mut sink = StreamSink {
+                tracker: &tracker,
+                cancel: &cancel,
+                writer: None,
+                written: 0,
+                failed: None,
+                panicked: None,
+            };
+            unpack_entry(handle, &mut sink).map(|_| true)
+        });
+        assert!(matches!(result, Err(RustyRarError::Cancelled)), "{result:?}");
+        let result = test_entries(&path, None, &[0], false, &cancel);
+        assert!(matches!(result, Err(RustyRarError::Cancelled)), "{result:?}");
+    }
 
     #[test]
     fn dos_time_is_decoded() {
