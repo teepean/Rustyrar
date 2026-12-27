@@ -3,7 +3,7 @@
 
 use rustyrar_core::{
     ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, ExtractOptions, ExtractTarget,
-    ProgressTracker, RustyRarError, SevenZAdvanced, create_archive, extract_archive,
+    ExtractedEntry, ProgressTracker, RustyRarError, SevenZAdvanced, create_archive, extract_archive,
     extract_entry_to, list_archive, sevenz_defaults,
 };
 use std::collections::BTreeMap;
@@ -96,13 +96,22 @@ impl Fixture {
         create_archive(&opts, &tracker, &CancelToken::new()).unwrap().output_path
     }
 
-    /// Extract one entry into the folder `out`.
+    /// Extract one entry into the folder `out`, and return where it is.
     fn one(
         &self,
         archive: &Path,
         entry: &str,
         password: Option<&str>,
     ) -> Result<PathBuf, RustyRarError> {
+        self.one_with_report(archive, entry, password).map(|found| found.path)
+    }
+
+    fn one_with_report(
+        &self,
+        archive: &Path,
+        entry: &str,
+        password: Option<&str>,
+    ) -> Result<ExtractedEntry, RustyRarError> {
         let tracker = ProgressTracker::noop("extract");
         extract_entry_to(archive, entry, password, &self.path("out"), &tracker, &CancelToken::new())
     }
@@ -173,7 +182,8 @@ fn check(archive: &Path, password: Option<&str>, has_dates: bool) -> BTreeMap<St
         selected_entries: Vec::new(),
         overwrite: true,
     };
-    extract_archive(&opts, 0, &ProgressTracker::noop("extract"), &CancelToken::new()).unwrap();
+    let tracker = ProgressTracker::noop("extract");
+    let summary = extract_archive(&opts, 0, &tracker, &CancelToken::new()).unwrap();
     let whole = tree(&full);
     let undated = |mut found: Found| {
         if !has_dates {
@@ -199,11 +209,17 @@ fn check(archive: &Path, password: Option<&str>, has_dates: bool) -> BTreeMap<St
         let dir = tmp.path().join(i.to_string());
         let tracker = ProgressTracker::noop("extract");
         let cancel = CancelToken::new();
-        let path = extract_entry_to(archive, name, password, &dir, &tracker, &cancel)
-            .unwrap_or_else(|e| panic!("{context}: {e}"));
+        let found = extract_entry_to(archive, name, password, &dir, &tracker, &cancel);
+        let ExtractedEntry { path, skipped } =
+            found.unwrap_or_else(|e| panic!("{context}: {e}"));
         assert_eq!(path, dir.join(name), "{context}");
         // The entry itself and what is in it, and the folders on the way, which have no details.
         let is_in = |path: &str| path == name || path.starts_with(&format!("{name}/"));
+        // What a full extraction reports, without the other entries.
+        let is_other = |path: &str| !is_in(path) && listing.entries.iter().any(|e| e.path == path);
+        let reported: Vec<_> =
+            summary.skipped.iter().filter(|s| !is_other(&s.path)).cloned().collect();
+        assert_eq!(skipped, reported, "{context}");
         let is_above = |path: &str| name.starts_with(&format!("{path}/"));
         let mut got = tree(&dir);
         got.retain(|path, found| {
@@ -657,6 +673,57 @@ fn an_entry_that_is_skipped_is_an_error() {
     let archive = fx.write("t.rar", &rar(false, &copy));
     fx.assert_refused(&archive, "copy", "stored only as a reference");
     fx.assert_refused(&archive, "out", "leads outside");
+}
+
+#[test]
+fn what_is_left_out_of_a_folder_is_reported() {
+    let fx = Fixture::new();
+    let mut data = fs::read(tar_of(
+        &fx.path("t.tar"),
+        &[
+            ("other", Symlink, "/etc"),
+            ("d/a", Regular, "text"),
+            ("d/out", Symlink, "/etc"),
+            ("d/pipe", Fifo, ""),
+            ("dd/pipe", Fifo, ""),
+        ],
+    ))
+    .unwrap();
+    // Something after the end is noted for the whole archive.
+    data.extend(b"more");
+    let archive = fx.write("t.tar", &data);
+    let found = fx.one_with_report(&archive, "d", None).unwrap();
+    assert_eq!(found.path, fx.path("out/d"));
+    assert_eq!(fx.out(), ["d", "d/a"]);
+    let mut skipped: Vec<_> =
+        found.skipped.iter().map(|s| (s.path.as_str(), s.reason.as_str())).collect();
+    skipped.sort();
+    assert_eq!(
+        skipped,
+        [
+            ("d/out", "link to '/etc' leads outside the destination"),
+            ("d/pipe", "devices and pipes are not extracted"),
+            ("t.tar", "extra data after the end of the archive was ignored"),
+        ]
+    );
+    let found = fx.one_with_report(&archive, "d/a", None).unwrap();
+    assert_eq!(found.skipped.len(), 1);
+    assert_eq!(found.skipped[0].path, "t.tar");
+}
+
+#[test]
+fn a_lost_mark_is_reported() {
+    let fx = Fixture::new();
+    let archive = tar_of(&fx.path("t.tar"), &[("a", Regular, "text")]);
+    mark(&archive);
+    // The mark of the archive cannot be read.
+    let mut chmod = Command::new("chmod");
+    chmod.args(["+a", "everyone deny readextattr"]).arg(&archive);
+    assert!(chmod.status().unwrap().success());
+    let found = fx.one_with_report(&archive, "a", None).unwrap();
+    assert_eq!(fs::read(found.path).unwrap(), b"text");
+    assert_eq!(found.skipped.len(), 1);
+    assert!(found.skipped[0].reason.contains("mark could not be kept"), "{:?}", found.skipped);
 }
 
 /// A link without what it leads to is a path to nothing.

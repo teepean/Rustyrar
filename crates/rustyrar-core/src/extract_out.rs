@@ -19,7 +19,9 @@ use std::time::SystemTime;
 use tempfile::{NamedTempFile, TempPath};
 
 use crate::RustyRarError;
-use crate::model::{ArchiveFormat, ConflictChoice, OperationSummary, SkippedEntry};
+use crate::model::{
+    ArchiveFormat, ConflictChoice, ExtractedEntry, OperationSummary, SkippedEntry,
+};
 use crate::progress::{CancelToken, ProgressTracker, TrackedWriter};
 use crate::security::{clean_entry_path, normalize_archive_entry_path};
 
@@ -541,11 +543,12 @@ impl<'a> Extractor<'a> {
         })
     }
 
-    /// Like `finish()`, for the entry given to `for_entry()`. Returns where it is. It is an error
-    /// if it was skipped or not found.
-    pub(crate) fn finish_entry(self) -> Result<PathBuf, RustyRarError> {
-        let (_, path) = self.complete()?;
-        path.ok_or_else(|| RustyRarError::Other("no entry was chosen".to_owned()))
+    /// Like `finish()`, for the entry given to `for_entry()`. It is an error if it was
+    /// skipped or not found.
+    pub(crate) fn finish_entry(self) -> Result<ExtractedEntry, RustyRarError> {
+        let (skipped, path) = self.complete()?;
+        let path = path.ok_or_else(|| RustyRarError::Other("no entry was chosen".to_owned()))?;
+        Ok(ExtractedEntry { path, skipped })
     }
 
     fn complete(mut self) -> Result<(Vec<SkippedEntry>, Option<PathBuf>), RustyRarError> {

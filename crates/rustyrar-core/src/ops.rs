@@ -7,7 +7,7 @@ use crate::extract_out::{ConflictHandler, Extractor};
 use crate::formats::{libarchive_fmt, rar_fmt, sevenz_fmt, tar_fmt, zip_fmt, zstd_fmt};
 use crate::model::{
     ArchiveFormat, ArchiveListing, ConflictChoice, CreateOptions, ExtractOptions, ExtractTarget,
-    OperationSummary, PreviewContent, TestSummary,
+    ExtractedEntry, OperationSummary, PreviewContent, TestSummary,
 };
 use crate::progress::{CancelToken, ProgressTracker};
 use crate::security::normalize_archive_entry_path;
@@ -107,16 +107,16 @@ pub fn extract_archive_with(
     cancelled_or(result, cancel)
 }
 
-/// Extract one entry into `dir`, with the quarantine mark of the archive, and return its path. That
-/// is below `dir` as in the archive.
+/// Extract one entry into `dir`, with the quarantine mark of the archive. Its path is below `dir`
+/// as in the archive.
 ///
 /// `entry` is the path as listed. A folder comes with everything in it. If the name occurs several
 /// times, the last entry wins.
 ///
 /// Nothing is overwritten: a file whose name is taken gets a number, and a folder joins the one that
 /// is there. An entry that is missing or has to be skipped is an error, and so is a link that would
-/// lead nowhere. What is skipped inside a folder is not reported, nor that the mark could not be
-/// kept.
+/// lead nowhere. The result reports what is skipped inside a folder, and the same notes about the
+/// whole archive as a full extraction, but nothing about other entries.
 pub fn extract_entry_to(
     archive: &Path,
     entry: &str,
@@ -124,7 +124,7 @@ pub fn extract_entry_to(
     dir: &Path,
     tracker: &ProgressTracker,
     cancel: &CancelToken,
-) -> Result<PathBuf, RustyRarError> {
+) -> Result<ExtractedEntry, RustyRarError> {
     let format = detect_format(archive)?;
     let name = normalize_archive_entry_path(entry)?;
     let is_one_file = matches!(

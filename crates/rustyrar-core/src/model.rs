@@ -273,6 +273,17 @@ pub struct OperationSummary {
     pub skipped: Vec<SkippedEntry>,
 }
 
+/// Result of extracting one entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractedEntry {
+    /// Where the entry is, also if it had to be renamed.
+    pub path: PathBuf,
+    /// What was skipped or altered in it, and notes about the whole archive.
+    #[serde(default)]
+    pub skipped: Vec<SkippedEntry>,
+}
+
 /// Result of archive integrity testing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
