@@ -488,6 +488,28 @@ fn a_mark_that_is_gone_after_placing_is_reported() {
     assert_eq!(reasons(&ex.finish(ArchiveFormat::Tar, 1).unwrap()), [LOST]);
 }
 
+/// A hard link can end up without the mark although its file had it.
+#[test]
+fn a_mark_that_is_gone_after_placing_a_hard_link_is_reported() {
+    let tmp = TempDir::new().unwrap();
+    let dest = tmp.path().to_path_buf();
+    // Asked in `finish()`, when the file is in place and the link is not.
+    let ask = |_: &Path| {
+        xattr::remove(dest.join("a"), NAME).unwrap();
+        ConflictChoice::Replace
+    };
+    let tracker = ProgressTracker::noop("extract");
+    let cancel = CancelToken::new();
+    let ex = Extractor::new(&dest, false, Some(&ask), &tracker, &cancel)
+        .unwrap()
+        .with_quarantine(Some(MARK.to_vec()));
+    ex.file("a", EntryMeta::default()).unwrap().unwrap().commit().unwrap();
+    ex.hardlink("b", "a").unwrap();
+    fs::write(dest.join("b"), "appeared").unwrap();
+
+    assert_eq!(reasons(&ex.finish(ArchiveFormat::Tar, 1).unwrap()), [LOST]);
+}
+
 #[test]
 fn a_file_without_any_permission_is_not_reported() {
     let tmp = TempDir::new().unwrap();

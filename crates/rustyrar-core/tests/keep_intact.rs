@@ -1341,11 +1341,25 @@ struct RarEntry<'a> {
     locked: bool,
     /// Has a checksum, and the value that tells whether a password is right.
     checks: bool,
+    /// Has no such value for the password, whatever `checks` says.
+    silent: bool,
+    /// The flags 8 and 16: a part of the entry is in the volume before or after.
+    split: u8,
 }
 
 impl<'a> RarEntry<'a> {
     fn file(name: &'a str, data: &'a [u8]) -> Self {
-        Self { name, data, attr: 0o100755, host: UNIX, redirect: None, locked: false, checks: true }
+        Self {
+            name,
+            data,
+            attr: 0o100755,
+            host: UNIX,
+            redirect: None,
+            locked: false,
+            checks: true,
+            silent: false,
+            split: 0,
+        }
     }
 
     fn locked(name: &'a str) -> Self {
@@ -1378,8 +1392,13 @@ fn rar5(entries: &[RarEntry<'_>]) -> Vec<u8> {
 
 /// The flag 4 means solid.
 fn rar5_with(flags: u8, entries: &[RarEntry<'_>]) -> Vec<u8> {
+    rar5_volume(&[1, 0, flags], entries, 0)
+}
+
+/// `main` is the header of the archive, and `end_flags` is 1 if another volume follows.
+fn rar5_volume(main: &[u8], entries: &[RarEntry<'_>], end_flags: u8) -> Vec<u8> {
     let mut out = b"Rar!\x1a\x07\x01\x00".to_vec();
-    out.extend(rar5_block(&[1, 0, flags]));
+    out.extend(rar5_block(main));
     for e in entries {
         let mut extra = Vec::new();
         if let Some((kind, target)) = e.redirect {
@@ -1389,16 +1408,22 @@ fn rar5_with(flags: u8, entries: &[RarEntry<'_>]) -> Vec<u8> {
         }
         if e.locked {
             let salt_and_start: Vec<u8> = (1..=32).collect();
-            let check: &[u8] = if e.checks { &RAR5_CHECK } else { &[] };
-            let start = vec![1, 0, u8::from(e.checks), 5];
+            let tells = e.checks && !e.silent;
+            let check: &[u8] = if tells { &RAR5_CHECK } else { &[] };
+            let start = vec![1, 0, u8::from(tells), 5];
             let record = [start, salt_and_start, check.to_vec()].concat();
             extra.extend([vint(record.len() as u64), record].concat());
         }
-        let stored = if e.locked && !e.data.is_empty() { &LOCKED_RAR5 } else { e.data };
+        // All of the data is in the first part.
+        let stored: &[u8] = match e {
+            _ if e.split & 8 != 0 => &[],
+            _ if e.locked && !e.data.is_empty() => &LOCKED_RAR5,
+            _ => e.data,
+        };
         let crc = crc32fast::hash(e.data).to_le_bytes();
         let is_dir = e.attr & 0o170000 == 0o040000;
         let header = [
-            vec![2, 1 | 2],
+            vec![2, 1 | 2 | e.split],
             vint(extra.len() as u64),
             vint(stored.len() as u64),
             // The date is present, and mostly the checksum.
@@ -1417,11 +1442,12 @@ fn rar5_with(flags: u8, entries: &[RarEntry<'_>]) -> Vec<u8> {
         out.extend(rar5_block(&header));
         out.extend(stored);
     }
-    out.extend(rar5_block(&[5, 0, 0]));
+    out.extend(rar5_block(&[5, 0, end_flags]));
     out
 }
 
 /// A file of the older format.
+#[derive(Clone, Copy)]
 struct Rar4File<'a> {
     name: &'a str,
     flags: u16,
@@ -1599,6 +1625,38 @@ fn a_rar_entry_that_verifies_nothing_does_not_prove_the_password() {
     }
 }
 
+/// The size and the checksum in a header do not say that the library compares any content.
+#[test]
+fn a_rar_entry_that_only_claims_content_does_not_prove_the_password() {
+    let fx = Fixture::new();
+    // The library ignores the name in front of the last `/` if it has only dots, and then it does
+    // not unpack the entry, or it unpacks it in a solid archive without a check.
+    let no_data = Rar4File { stored: b"", crc: 0, ..Rar4File::locked("0") };
+    for (case, first) in [
+        ("no data", no_data),
+        ("dots", Rar4File::locked(".../")),
+        ("no name", Rar4File::locked("")),
+    ] {
+        for solid in [0, 8] {
+            let files = [first, Rar4File::open("a", b"open"), Rar4File::locked("b")];
+            let archive = fx.write(&format!("{case}{solid}.rar"), &rar4(solid, &files, 0));
+            assert_password_comes_first(&archive, 1);
+        }
+    }
+
+    // A name that is cut off before its last `/`.
+    let long = ".../".repeat(300);
+    let files = [Rar4File::locked(&long), Rar4File::open("a", b"open"), Rar4File::locked("b")];
+    let mut opts = fx.opts(&fx.write("long.rar", &rar4(8, &files, 0)), Some("wrong"));
+    opts.selected_entries = vec!["a".to_owned(), "b".to_owned()];
+    let tracker = ProgressTracker::noop("extract");
+    let ask = |_: &Path| -> ConflictChoice { panic!("asked") };
+    fs::create_dir(fx.out()).unwrap();
+    fs::write(fx.out().join("a"), "my newer notes").unwrap();
+    let res = extract_archive_with(&opts, 1, &tracker, &CancelToken::new(), Some(&ask));
+    assert!(matches!(res, Err(RustyRarError::InvalidPassword)), "{res:?}");
+}
+
 /// RAR 5 can tell for each entry whether the password is right, also without content.
 #[test]
 fn a_rar_5_entry_without_content_can_check_the_password() {
@@ -1648,11 +1706,32 @@ fn a_rar_with_only_empty_encrypted_entries_needs_a_password() {
 /// With a wrong password the content would be noise, and nothing would show it.
 #[test]
 fn a_rar_that_cannot_show_a_wrong_password_changes_nothing() {
+    let without = RarEntry { checks: false, ..RarEntry::locked("b") };
+    let with = RarEntry { silent: true, ..RarEntry::locked("b") };
+    let open = RarEntry::file("a", b"open");
+    // For an entry in several volumes the library needs a checksum in the first and last part. It
+    // also takes the next entry for the rest if that does not say that it is one.
+    let split = |solid: u8, first: RarEntry<'_>, last: RarEntry<'_>, flag: u8| {
+        let first = RarEntry { split: 16, ..first };
+        let last = RarEntry { split: flag, ..last };
+        vec![
+            ("t.part1.rar", rar5_volume(&[1, 0, 1 | solid], &[open, first], 1)),
+            ("t.part2.rar", rar5_volume(&[1, 0, 1 | 2 | solid, 1], &[last], 0)),
+        ]
+    };
+    let mut cases = Vec::new();
     for solid in [0, 4] {
+        cases.push(vec![("t.rar", rar5_with(solid, &[open, without]))]);
+        cases.push(split(solid, with, without, 8));
+        cases.push(split(solid, without, with, 8));
+        cases.push(split(solid, with, without, 0));
+    }
+    for (case, volumes) in cases.iter().enumerate() {
         let fx = Fixture::new();
-        let locked = RarEntry { checks: false, ..RarEntry::locked("b") };
-        let files = [RarEntry::file("a", b"open"), locked];
-        let archive = fx.write("t.rar", &rar5_with(solid, &files));
+        for (name, bytes) in volumes {
+            fx.write(name, bytes);
+        }
+        let archive = fx.path(volumes[0].0);
         fs::create_dir(fx.out()).unwrap();
         for name in ["a", "b"] {
             fs::write(fx.out().join(name), "my newer notes").unwrap();
@@ -1662,7 +1741,10 @@ fn a_rar_that_cannot_show_a_wrong_password_changes_nothing() {
             let error = fx.extract_with(&archive, password, Some(&ask)).unwrap_err();
             match password {
                 None => assert!(matches!(error, RustyRarError::PasswordRequired), "{error:?}"),
-                _ => assert!(error.to_string().contains("cannot be checked"), "{error:?}"),
+                _ => {
+                    let error = error.to_string();
+                    assert!(error.contains("cannot be checked"), "case {case}: {error}");
+                }
             }
             assert_eq!([fx.read("a"), fx.read("b")], ["my newer notes"; 2]);
         }
@@ -1684,6 +1766,22 @@ fn a_wrong_password_for_encrypted_rar_headers_is_named() {
         let res = fx.extract_with(&archive, password, None);
         assert!(matches!(res, Err(RustyRarError::InvalidPassword)), "{res:?}");
     }
+
+    // The headers before the damage show that the password is right.
+    let mut bytes = LOCKED_HEADERS.to_vec();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    let damaged = fx.write("late.rar", &bytes);
+    for error in [
+        list_archive(&damaged, Some("right")).unwrap_err(),
+        fx.extract_with(&damaged, Some("right"), None).unwrap_err(),
+        preview_entry(&damaged, "missing", Some("right")).unwrap_err(),
+    ] {
+        assert!(matches!(error, RustyRarError::Rar(_)), "{error:?}");
+        assert!(!error.to_string().contains("password"), "{error}");
+    }
+    let res = list_archive(&damaged, Some("wrong"));
+    assert!(matches!(res, Err(RustyRarError::InvalidPassword)), "{res:?}");
 
     // Without encrypted headers it is damage, also with a password.
     let mut bytes = rar4(0, &[Rar4File::open("a", b"open"), Rar4File::locked("b")], 0);

@@ -258,18 +258,43 @@ fn unknown_sparse_forms_are_refused() {
         fx.extract(&archive, &["a"]).unwrap();
         fs::remove_dir_all(fx.path("dest")).unwrap();
     }
-    // An attribute with an empty line hides what follows it from the reader of the `tar` crate.
-    let records = [
-        ("SCHILY.xattr.a", "1\n\n2"),
-        ("GNU.sparse.major", "1"),
-        ("GNU.sparse.minor", "0"),
-        ("GNU.sparse.name", "s"),
-        ("GNU.sparse.realsize", "100"),
-    ];
-    let data = [&b"1\n0\n5\n"[..], &[0; 506], b"hello"].concat();
-    let archive = fx.write("t.tar", &tar_of(&[pax(&records), file("GNUSparseFile.0/s", &data)]));
-    assert!(fx.extract(&archive, &[]).is_err() && fx.test(&archive).is_err());
-    assert!(!fx.path("dest").exists());
+}
+
+/// The reader of the `tar` crate stops at an empty line, which a binary attribute can have.
+#[test]
+fn an_attribute_with_empty_lines_does_not_hide_the_holes() {
+    let mut expected = vec![0; 100];
+    expected[7..12].copy_from_slice(b"hello");
+    for attribute in ["1\n\n2", "\n", "\n\n\n", &"\n".repeat(3000), "1\n\n2\n\n\n3\n"] {
+        let new = [
+            ("SCHILY.xattr.a", attribute),
+            ("GNU.sparse.major", "1"),
+            ("GNU.sparse.minor", "0"),
+            ("GNU.sparse.name", "s"),
+            ("SCHILY.xattr.b", attribute),
+            ("GNU.sparse.realsize", "100"),
+        ];
+        let data = [&b"1\n7\n5\n"[..], &[0; 506], b"hello"].concat();
+        // Nothing but the records shows that this one has holes.
+        let old = [
+            ("SCHILY.xattr.a", attribute),
+            ("GNU.sparse.size", "100"),
+            ("GNU.sparse.numblocks", "1"),
+            ("GNU.sparse.offset", "7"),
+            ("GNU.sparse.numbytes", "5"),
+        ];
+        for entry in [
+            [pax(&new), file("GNUSparseFile.0/s", &data)].concat(),
+            [pax(&old), file("s", b"hello")].concat(),
+        ] {
+            let fx = Fixture::new();
+            let archive = fx.write("t.tar", &tar_of(&[entry]));
+            assert_eq!(list_archive(&archive, None).unwrap().entries[0].size, 100);
+            assert_eq!(fx.test(&archive).unwrap(), 100);
+            fx.extract(&archive, &[]).unwrap();
+            assert!(fs::read(fx.path("dest/s")).unwrap() == expected, "{} bytes", attribute.len());
+        }
+    }
 }
 
 #[test]

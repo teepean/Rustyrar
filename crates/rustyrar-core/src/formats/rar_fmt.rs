@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::collections::HashMap;
 use std::ffi::CString;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
@@ -77,7 +78,7 @@ pub fn list_rar(path: &Path, password: Option<&str>) -> Result<ArchiveListing, R
     // See `walk_rar_archive`.
     let mut is_first = true;
     let mut cursor = open;
-    while let Some(header) = cursor.read_header().map_err(|e| map_header_error(e, locked))? {
+    while let Some(header) = cursor.read_header().map_err(|e| map_header_error(e, locked, is_first))? {
         let entry = header.entry();
         let raw_name = entry.filename.to_string_lossy().into_owned();
         if let Ok(norm) = normalize_archive_entry_path(&raw_name) {
@@ -172,6 +173,8 @@ struct RarEntryMeta {
     has_checksum: bool,
     /// The rest of an entry that starts in an earlier volume, and was given there already.
     is_rest: bool,
+    /// Continues in the next volume.
+    goes_on: bool,
     /// The version of RAR that can unpack it, such as 29 for the older format and 50 for RAR 5.
     version: c_uint,
     /// `ROADF_*`, about the whole archive.
@@ -321,7 +324,8 @@ impl Drop for RarHandle {
 
 /// Opens the archive and calls `on_entry` for each header, in archive order, until it returns
 /// `false`. With the mode `RAR_OM_LIST` entries can only be skipped, but that never unpacks them,
-/// as `RAR_OM_EXTRACT` does in a solid archive.
+/// as `RAR_OM_EXTRACT` does in a solid archive. `RAR_OM_LIST_INCSPLIT` is the same, but also gives
+/// the later parts of an entry in several volumes.
 fn walk_rar_archive(
     archive_path: &Path,
     password: Option<&str>,
@@ -379,11 +383,11 @@ fn walk_rar_archive(
         header.redir_name_size = target.len() as c_uint;
         target[0] = 0;
         let code = unsafe { sys::RARReadHeaderEx(handle.0, (&raw mut header).cast_const().cast()) };
-        // See `map_header_error`. In the older format, a wrong password can also turn the first
-        // header into one that the library accepts without a checksum. Then the archive looks empty.
+        // In the older format, a wrong password can also turn the first header into one that the
+        // library accepts without a checksum. Then the archive looks empty.
         let is_empty = code == sys::ERAR_END_ARCHIVE && is_first;
         if locked && (code == sys::ERAR_BAD_DATA || is_empty) {
-            return Err(RustyRarError::InvalidPassword);
+            return Err(bad_locked_header(is_first));
         }
         if code == sys::ERAR_END_ARCHIVE {
             break;
@@ -404,6 +408,7 @@ fn walk_rar_archive(
             encrypted: header.flags & sys::RHDF_ENCRYPTED != 0,
             has_checksum: header.hash_type != sys::RAR_HASH_NONE,
             is_rest: header.flags & sys::RHDF_SPLITBEFORE != 0,
+            goes_on: header.flags & sys::RHDF_SPLITAFTER != 0,
             version: header.unp_ver,
             archive_flags: open.flags,
         };
@@ -519,6 +524,16 @@ pub fn extract_rar(
     })
 }
 
+/// An encrypted entry, as its header describes it.
+struct Locked {
+    index: usize,
+    size: u64,
+    /// Whether the library compares the content with a checksum.
+    is_checked: bool,
+    /// Whether it has content that would be written.
+    is_written: bool,
+}
+
 /// Find a missing or wrong password before anything is written, replaced or asked.
 fn check_password(
     archive_path: &Path,
@@ -526,34 +541,41 @@ fn check_password(
     selected: &[String],
     cancel: &CancelToken,
 ) -> Result<(), RustyRarError> {
-    let mut encrypted: Vec<(u64, usize)> = Vec::new();
+    let mut encrypted: Vec<Locked> = Vec::new();
     let mut solid = false;
     let mut index = 0;
-    // The bytes that a checksum covers, and whether there is content without one.
-    let mut verified = 0u64;
-    let mut unverified = false;
-    walk_rar_archive(archive_path, password, sys::RAR_OM_LIST, |handle, meta| {
+    let mut goes_on = false;
+    // Whether the last of `encrypted` is the entry that goes on.
+    let mut is_listed = false;
+    walk_rar_archive(archive_path, password, sys::RAR_OM_LIST_INCSPLIT, |handle, meta| {
         cancel.check()?;
         // Then the password was needed to get here.
         if meta.archive_flags & sys::ROADF_ENCHEADERS != 0 {
             return Ok(false);
         }
         solid = meta.archive_flags & sys::ROADF_SOLID != 0;
-        if !meta.is_rest {
+        // The library takes whatever comes next for the rest, also without the flag.
+        if goes_on {
+            // It compares the checksum of the last part, and only if the first part has one too.
+            if let Some(entry) = encrypted.last_mut().filter(|_| is_listed) {
+                entry.is_checked &= meta.has_checksum;
+            }
+        } else if !meta.is_rest {
             let norm = normalize_archive_entry_path(&meta.raw_name)?;
             let is_wanted = !norm.is_empty() && matches_selection(&norm, selected);
             // The library unpacks all of a solid archive, also what is skipped.
-            if meta.encrypted && (solid || is_wanted) {
+            is_listed = meta.encrypted && (solid || is_wanted);
+            if is_listed {
                 // The library never compares the content of a link, which has a size too. Such
                 // entries stay in the list, as they need a password, and RAR 5 can check it.
                 let has_content = !meta.is_dir && meta.redirect.is_none() && meta.size > 0;
-                let size = if has_content && meta.has_checksum { meta.size } else { 0 };
-                verified = verified.saturating_add(size);
-                unverified |= has_content && !meta.has_checksum;
-                encrypted.push((size, index));
+                let is_checked = has_content && meta.has_checksum && is_tested(&meta.raw_name);
+                let is_written = has_content && !norm.is_empty();
+                encrypted.push(Locked { index, size: meta.size, is_checked, is_written });
             }
             index += 1;
         }
+        goes_on = meta.goes_on;
         skip_entry(handle).map(|()| true)
     })?;
     if encrypted.is_empty() {
@@ -562,10 +584,24 @@ fn check_password(
     if password.is_none() {
         return Err(RustyRarError::PasswordRequired);
     }
-    test_entries(archive_path, password, &cheapest_to_check(encrypted, solid), solid, cancel)?;
+    let checked = |entry: &Locked| (entry.index, entry.is_checked);
+    let mut left: HashMap<usize, bool> = encrypted.iter().map(checked).collect();
+    let mut verified = 0;
+    if !solid {
+        let size = |entry: &Locked| if entry.is_checked { entry.size } else { 0 };
+        let sizes = encrypted.iter().map(|entry| (size(entry), entry.index)).collect();
+        let cheapest = cheapest_to_check(sizes);
+        let chosen = cheapest.iter().filter_map(|index| left.remove_entry(index)).collect();
+        verified = test_entries(archive_path, password, &chosen, solid, cancel)?;
+    }
+    // In a solid archive everything before an entry has to be read, so the first ones are cheapest.
+    // In others, the headers have claimed more content than there is.
+    if verified < PASSWORD_CHECK_LEN {
+        verified += test_entries(archive_path, password, &left, solid, cancel)?;
+    }
     // Without any content the password makes no difference. But here a wrong one could replace files
     // with noise, and nothing would show it.
-    if verified == 0 && unverified {
+    if verified == 0 && encrypted.iter().any(|entry| entry.is_written && !entry.is_checked) {
         return Err(RustyRarError::Rar(
             "the password cannot be checked, as the encrypted files have no checksums".to_owned(),
         ));
@@ -573,13 +609,18 @@ fn check_password(
     Ok(())
 }
 
-/// Choose which of the encrypted entries to read to be sure of the password. They are given as the
-/// size that a checksum covers, and the index.
-fn cheapest_to_check(mut encrypted: Vec<(u64, usize)>, solid: bool) -> Vec<usize> {
-    // In a solid archive everything before an entry has to be read, so the first ones are cheapest.
-    if !solid {
-        encrypted.sort_by_key(|(size, _)| (*size < PASSWORD_CHECK_LEN, *size));
-    }
+/// Whether the library tests an entry with this name. It removes dots and slashes from the start,
+/// and if nothing is left, it unpacks the entry at most without a check.
+fn is_tested(raw_name: &str) -> bool {
+    // A name that fills the field of the header can be cut off.
+    const CUT_OFF: usize = 1000;
+    !raw_name.is_empty() && !raw_name.ends_with('/') && raw_name.len() < CUT_OFF
+}
+
+/// Choose which of the encrypted entries to read to be sure of the password, if the headers are
+/// true. They are given as the size that a checksum covers, and the index.
+fn cheapest_to_check(mut encrypted: Vec<(u64, usize)>) -> Vec<usize> {
+    encrypted.sort_by_key(|(size, _)| (*size < PASSWORD_CHECK_LEN, *size));
     let mut checked = 0u64;
     let enough = |(size, _): &(u64, usize)| {
         let go_on = checked < PASSWORD_CHECK_LEN;
@@ -589,26 +630,34 @@ fn cheapest_to_check(mut encrypted: Vec<(u64, usize)>, solid: bool) -> Vec<usize
     encrypted.into_iter().take_while(enough).map(|(_, index)| index).collect()
 }
 
-/// Unpack the entries with these indexes to nowhere, to check the password.
+/// Unpack chosen entries to nowhere, until there was enough content to be sure of the password.
+/// They are given by index, with whether a checksum covers them. Returns how many bytes really came
+/// that one covers.
 fn test_entries(
     archive_path: &Path,
     password: Option<&str>,
-    chosen: &[usize],
+    chosen: &HashMap<usize, bool>,
     solid: bool,
     cancel: &CancelToken,
-) -> Result<(), RustyRarError> {
-    let last = chosen.iter().max();
+) -> Result<u64, RustyRarError> {
+    let Some(last) = chosen.keys().max() else {
+        return Ok(0);
+    };
     // The progress is that of the extraction, which has not started.
     let tracker = ProgressTracker::noop("check");
     let mut index = 0;
+    let mut verified = 0u64;
+    // Set when an entry was skipped and its rest comes next. Unpacking also reads the rest.
+    let mut goes_on = false;
     walk_rar_archive(archive_path, password, sys::RAR_OM_EXTRACT, |handle, meta| {
         cancel.check()?;
-        if meta.is_rest {
+        if meta.is_rest || goes_on {
+            goes_on = meta.goes_on && !solid;
             return skip_entry(handle).map(|()| true);
         }
-        let is_last = Some(&index) >= last;
         // In a solid archive, skipping would unpack it too, but without a way to cancel.
-        if !(solid || chosen.contains(&index)) {
+        if !(solid || chosen.contains_key(&index)) {
+            goes_on = meta.goes_on;
             skip_entry(handle)?;
         } else {
             let mut sink = StreamSink {
@@ -627,10 +676,14 @@ fn test_entries(
                 }
                 code => return Err(map_code(code)),
             }
+            if chosen.get(&index) == Some(&true) {
+                verified = verified.saturating_add(sink.written);
+            }
         }
         index += 1;
-        Ok(!is_last)
-    })
+        Ok(index <= *last && verified < PASSWORD_CHECK_LEN)
+    })?;
+    Ok(verified)
 }
 
 /// Links are made by the output layer, never by the library, which would not check them.
@@ -717,7 +770,7 @@ pub fn preview_rar(
     // See `walk_rar_archive`.
     let mut is_first = true;
 
-    while let Some(header) = cursor.read_header().map_err(|e| map_header_error(e, locked))? {
+    while let Some(header) = cursor.read_header().map_err(|e| map_header_error(e, locked, is_first))? {
         let entry = header.entry();
         let raw_name = entry.filename.to_string_lossy().into_owned();
         let is_dir = entry.is_directory();
@@ -770,11 +823,24 @@ fn map_code(code: c_int) -> RustyRarError {
 
 /// Like `map_rar_error`, for reading a header. `locked` tells that the headers are encrypted and a
 /// password was given.
-fn map_header_error(err: unrar::error::UnrarError, locked: bool) -> RustyRarError {
+fn map_header_error(
+    err: unrar::error::UnrarError,
+    locked: bool,
+    is_first: bool,
+) -> RustyRarError {
     match err.code {
-        // The library sees the damage first, and only then that decrypting failed.
-        unrar::error::Code::BadData if locked => RustyRarError::InvalidPassword,
+        unrar::error::Code::BadData if locked => bad_locked_header(is_first),
         _ => map_rar_error(err),
+    }
+}
+
+/// An encrypted header that cannot be read. The library sees the damage first, and only then that
+/// decrypting failed. Once a header was read, the password is right.
+fn bad_locked_header(is_first: bool) -> RustyRarError {
+    if is_first {
+        RustyRarError::InvalidPassword
+    } else {
+        RustyRarError::Rar("RAR data is damaged".to_owned())
     }
 }
 
@@ -793,14 +859,11 @@ mod tests {
 
     #[test]
     fn the_cheapest_entries_check_the_password() {
-        let entries = || vec![(500, 1), (3, 2), (9, 4), (0, 5), (20, 7)];
-        assert_eq!(cheapest_to_check(entries(), false), [4]);
-        // Everything before an entry has to be read.
-        assert_eq!(cheapest_to_check(entries(), true), [1]);
+        let entries = vec![(500, 1), (3, 2), (9, 4), (0, 5), (20, 7)];
+        assert_eq!(cheapest_to_check(entries), [4]);
         // A few bytes are not enough to be sure.
-        assert_eq!(cheapest_to_check(vec![(3, 0), (100, 1), (200, 2)], true), [0, 1]);
-        assert_eq!(cheapest_to_check(vec![(3, 0), (6, 1), (7, 2)], false), [0, 1]);
-        assert_eq!(cheapest_to_check(vec![(3, 0)], false), [0]);
+        assert_eq!(cheapest_to_check(vec![(3, 0), (6, 1), (7, 2)]), [0, 1]);
+        assert_eq!(cheapest_to_check(vec![(3, 0)]), [0]);
     }
 
     #[test]
@@ -825,7 +888,8 @@ mod tests {
         let path = tmp.path().join("t.rar");
         fs::write(&path, archive).unwrap();
 
-        test_entries(&path, None, &[0], false, &CancelToken::new()).unwrap();
+        let chosen = HashMap::from([(0, true)]);
+        assert_eq!(test_entries(&path, None, &chosen, false, &CancelToken::new()).unwrap(), 100);
         // The first time, only the callback for the data can notice it.
         let cancel = CancelToken::new();
         cancel.cancel();
@@ -842,7 +906,7 @@ mod tests {
             unpack_entry(handle, &mut sink).map(|_| true)
         });
         assert!(matches!(result, Err(RustyRarError::Cancelled)), "{result:?}");
-        let result = test_entries(&path, None, &[0], false, &cancel);
+        let result = test_entries(&path, None, &chosen, false, &cancel);
         assert!(matches!(result, Err(RustyRarError::Cancelled)), "{result:?}");
     }
 

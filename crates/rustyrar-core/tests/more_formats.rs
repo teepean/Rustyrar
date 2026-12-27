@@ -1208,8 +1208,8 @@ fn a_cab_whose_table_does_not_fit_its_data_is_refused() {
     for (case, data) in [
         ("from another one", with(last + 8, &[0xfd, 0xff])),
         ("into another one", with(last + 8, &[0xfe, 0xff])),
-        ("flag", with(30, &[2])),
-        ("number", with(34, &[1])),
+        ("next", with(30, &[2])),
+        ("previous", with(30, &[1])),
     ] {
         let archive = fx.write("t.cab", &data);
         for error in [
@@ -1222,6 +1222,25 @@ fn a_cab_whose_table_does_not_fit_its_data_is_refused() {
             assert!(error.to_string().contains("several"), "{case}: {error}");
         }
     }
+}
+
+/// A number alone does not say that a part is missing.
+#[test]
+fn a_numbered_cab_without_neighbours_is_not_called_split() {
+    let mut data = fs::read(sample("cab_1.cab")).unwrap();
+    data[34] = 1;
+    let fx = Fixture::new();
+    let archive = fx.write("t.cab", &data);
+    for error in [
+        list_archive(&archive, None).unwrap_err(),
+        fx.extract(&archive).unwrap_err(),
+        fx.test(&archive).unwrap_err(),
+        preview_entry(&archive, "empty", None).unwrap_err(),
+    ] {
+        assert!(matches!(error, RustyRarError::UnsupportedFormat(_)), "{error}");
+        assert!(error.to_string().contains("number 2 of a set"), "{error}");
+    }
+    assert!(fx.dest().is_empty());
 }
 
 #[test]

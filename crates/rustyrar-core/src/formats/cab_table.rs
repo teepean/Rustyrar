@@ -89,8 +89,15 @@ fn read_table(
     let files_at = u32_at(&head, 16);
     let (folder_count, file_count) = (u16_at(&head, 26), u16_at(&head, 28));
     let (flags, number) = (u16_at(&head, 30), u16_at(&head, 34));
-    if flags & (PREVIOUS | NEXT) != 0 || number != 0 {
+    if flags & (PREVIOUS | NEXT) != 0 {
         return Err(several_files());
+    }
+    // It can be complete, but libarchive refuses it as "multivolume".
+    if number != 0 {
+        return Err(RustyRarError::UnsupportedFormat(format!(
+            "CAB that is marked as number {} of a set, which macOS cannot read",
+            u32::from(number) + 1
+        )));
     }
     let (mut folder_reserve, mut data_reserve) = (0, 0);
     if flags & RESERVE != 0 {

@@ -12,6 +12,9 @@ use crate::formats::WholeEntry;
 
 /// The most parts that are accepted. They take 16 MB of memory.
 const MAX_PARTS: u64 = 1 << 20;
+/// The most empty lines in a row inside an attribute. There is no way to tell more of them from the
+/// end of the header, and this many are looked at for each entry with such an attribute.
+const MAX_EMPTY_LINES: u32 = 1 << 16;
 const BLOCK: usize = 512;
 
 /// What the PAX header says about an entry with holes.
@@ -48,7 +51,7 @@ impl Sparse {
             let name = entry.header().path_bytes();
             name.split(|b| *b == b'/').any(|part| part.starts_with(b"GNUSparseFile."))
         };
-        let Some(extensions) = entry.pax_extensions()? else {
+        let Some(mut extensions) = entry.pax_extensions()? else {
             return Ok(None);
         };
 
@@ -61,7 +64,24 @@ impl Sparse {
         let mut is_sparse = false;
         let mut problem = None;
         // Records that the crate cannot read are other attributes with line ends in them.
-        for extension in extensions.flatten() {
+        let mut has_unreadable = false;
+        let mut empty = 0;
+        loop {
+            // The crate ends at an empty line, and then goes on with the next one if there is more.
+            // Only an attribute with line ends has one, and that was unreadable before.
+            let extension = match extensions.next() {
+                Some(Ok(extension)) => extension,
+                Some(Err(_)) => {
+                    (has_unreadable, empty) = (true, 0);
+                    continue;
+                }
+                None if has_unreadable && empty < MAX_EMPTY_LINES => {
+                    empty += 1;
+                    continue;
+                }
+                None => break,
+            };
+            empty = 0;
             let value = extension.value_bytes();
             let Some(key) = extension.key_bytes().strip_prefix(b"GNU.sparse.") else {
                 match extension.key_bytes() {
@@ -97,7 +117,6 @@ impl Sparse {
             if !made_up_name {
                 return Ok(None);
             }
-            // The crate stops at an attribute with an empty line, and there may be more.
             problem = Some("its description cannot be found");
         }
 

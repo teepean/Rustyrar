@@ -806,7 +806,8 @@ impl<'a> Extractor<'a> {
         let temp = temp_builder().make_in(parent_of(&slot.path), |p| fs::hard_link(&source, p));
         match temp {
             Ok(temp) => {
-                if self.place(state, slot, temp.into_temp_path())?.is_some() {
+                if let Some(landed) = self.place(state, slot, temp.into_temp_path())? {
+                    self.check_mark(&landed.path);
                     self.tracker.inc_files(1);
                 }
             }
