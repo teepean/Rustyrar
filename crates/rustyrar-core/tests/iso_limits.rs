@@ -3,8 +3,9 @@
 #![cfg(target_os = "macos")]
 
 use rustyrar_core::{
-    ArchiveEntry, CancelToken, ExtractOptions, ExtractTarget, LinkKind, ProgressTracker,
-    RustyRarError, TestSummary, extract_archive_with, list_archive, preview_entry, test_archive,
+    ArchiveEntry, CancelToken, ExtractOptions, ExtractTarget, LinkKind, OperationSummary,
+    ProgressTracker, RustyRarError, SkippedEntry, TestSummary, extract_archive_with, list_archive,
+    preview_entry, test_archive,
 };
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -141,15 +142,7 @@ fn test(archive: &Path) -> Result<TestSummary, RustyRarError> {
 }
 
 fn extract(archive: &Path, dest: &Path) -> Result<(), RustyRarError> {
-    let options = ExtractOptions {
-        archive_path: archive.to_owned(),
-        target: ExtractTarget::Custom(dest.to_owned()),
-        password: None,
-        selected_entries: Vec::new(),
-        overwrite: true,
-    };
-    let tracker = ProgressTracker::noop("extract");
-    extract_archive_with(&options, 0, &tracker, &CancelToken::new(), None).map(|_| ())
+    extract_all(archive, dest).map(|_| ())
 }
 
 /// Nothing works with this image, and the error has this text.
@@ -305,16 +298,7 @@ fn additions_that_start_in_the_second_volume_are_not_used() {
         let extra = [mode(kind), extra].concat();
         let entries = (0..15u8).map(|i| record(at + 1, kids.len(), flags, &[0, b'A' + i], &extra));
         let second = blocks(&own.into_iter().chain(entries).collect::<Vec<_>>());
-        let mut image = image(&main, &[&second, kids].concat());
-        // The end of the list of volumes moves by one block, to where the first path table was.
-        let end = image[17 * BLOCK..18 * BLOCK].to_vec();
-        let mut volume = image[16 * BLOCK..17 * BLOCK].to_vec();
-        volume[0] = 2;
-        volume[88..91].copy_from_slice(b"%/E");
-        volume[158..166].copy_from_slice(&both(at));
-        image[17 * BLOCK..18 * BLOCK].copy_from_slice(&volume);
-        image[18 * BLOCK..19 * BLOCK].copy_from_slice(&end);
-        image
+        with_volume(image(&main, &[&second, kids].concat()), 2, at)
     };
     let kids = blocks(&(0..40_000).map(|i| record(0, 0, 0, &u32::to_be_bytes(i), &[])).collect::<Vec<_>>());
     assert_refused("folders", &build(2, FILE, Vec::new(), &kids[..400 * BLOCK]), REPEATS);
@@ -386,6 +370,256 @@ fn an_iso_with_a_very_long_name_for_many_files_is_refused() {
         let root = folder(ROOT, &[record(at, kids.len(), 2, b"D", &extra)]);
         assert_refused("names", &image(&root, &[names, kids].concat()), refusal);
     }
+}
+
+/// Rock Ridge: a folder that was moved here, and the place where it belongs.
+const MOVED: &[u8] = b"RE\x04\x01";
+
+fn place(block: u32) -> Vec<u8> {
+    [&b"CL\x0c\x01"[..], &both(block)].concat()
+}
+
+/// The entry of a folder with one block at `block`.
+fn dir(name: &str, block: u32, extra: &[u8]) -> Vec<u8> {
+    record(block, BLOCK, 2, name.as_bytes(), &[&mode(DIR)[..], extra].concat())
+}
+
+/// The entry that marks where the moved folder at `block` belongs. It has no data of its own.
+fn placed(name: &str, block: u32) -> Vec<u8> {
+    record(0, 0, 0, name.as_bytes(), &[mode(DIR), place(block)].concat())
+}
+
+/// An image with these folders. The first is the root folder, and the second holds the moved ones.
+fn folders(all: &[Vec<Vec<u8>>]) -> Vec<u8> {
+    let mut all = (ROOT..).zip(all).map(|(at, entries)| {
+        let data = folder(at, entries);
+        assert_eq!(data.len(), BLOCK, "folder {at}");
+        data
+    });
+    image(&all.next().unwrap(), &all.collect::<Vec<_>>().concat())
+}
+
+/// The folder that holds the moved ones, as common programs name it.
+fn holder(block: u32, size: usize) -> Vec<u8> {
+    record(block, size, 2, b"RR_MOVED", &[&mode(DIR)[..], b"NM\x0d\x01\0rr_moved"].concat())
+}
+
+/// Moved folders that are inside each other: each has a folder `s`, and in it the place of the next
+/// one. The innermost has `kids` folders, and the place of the outermost is in the folder `S`.
+fn nested(levels: u32, kids: u32) -> Vec<u8> {
+    let name = |i: u32| format!("{i:06}");
+    let inner = |first: u32| -> Vec<_> { (0..kids).map(|i| dir(&name(i), first + i, &[])).collect() };
+    let inner_len = folder(0, &inner(0)).len();
+    let held = |at: &dyn Fn(u32) -> u32| -> Vec<_> {
+        let extra = [mode(DIR), MOVED.to_vec()].concat();
+        let size = |i| if i == 0 { inner_len } else { BLOCK };
+        (0..levels).map(|i| record(at(i), size(i), 2, name(i).as_bytes(), &extra)).collect()
+    };
+    let held_len = folder(0, &held(&|_| 0)).len();
+    // The root folder, the holder, the innermost with its folders, two for each other level, `S`.
+    let holder_at = ROOT + 1;
+    let inner_at = holder_at + (held_len / BLOCK) as u32;
+    let kids_at = inner_at + (inner_len / BLOCK) as u32;
+    let level_at = |i: u32| if i == 0 { inner_at } else { kids_at + kids + (i - 1) * 2 };
+    let top_at = level_at(levels);
+
+    let root = folder(ROOT, &[holder(holder_at, held_len), dir("S", top_at, &[])]);
+    assert_eq!(root.len(), BLOCK);
+    let mut rest = folder(holder_at, &held(&level_at));
+    rest.extend(folder(inner_at, &inner(kids_at)));
+    (0..kids).for_each(|i| rest.extend(folder(kids_at + i, &[])));
+    for i in 1..levels {
+        rest.extend(folder(level_at(i), &[dir("s", level_at(i) + 1, &[])]));
+        rest.extend(folder(level_at(i) + 1, &[placed("c", level_at(i - 1))]));
+    }
+    rest.extend(folder(top_at, &[placed("c", level_at(levels - 1))]));
+    image(&root, &rest)
+}
+
+/// How many entries `nested` has without Rock Ridge.
+fn nested_plain(levels: usize, kids: usize) -> usize {
+    1 + levels + kids + 2 * (levels - 1) + 2
+}
+
+fn paths(data: &[u8]) -> Vec<String> {
+    let tmp = TempDir::new().unwrap();
+    let archive = write(&tmp, data);
+    let listing = soon("list", move || list_archive(&archive, None)).unwrap();
+    assert!(!listing.format_label.contains(LABEL), "{}", listing.format_label);
+    listing.entries.into_iter().map(|entry| entry.path).collect()
+}
+
+/// Folders that are deeper than the format allows are stored in a folder of their own, and a mark is
+/// where they belong.
+#[test]
+fn moved_folders_are_shown_where_they_belong() {
+    let all = paths(&nested(3, 2));
+    let inner = "S/000002/s/000001/s/000000";
+    let expected = ["S", "S/000002", "S/000002/s", "S/000002/s/000001", "S/000002/s/000001/s", inner];
+    let kids = [format!("{inner}/000000"), format!("{inner}/000001")];
+    assert_eq!(all, [&expected.map(str::to_owned)[..], &kids].concat());
+
+    // Many of them, in one folder and inside each other.
+    let moved: Vec<_> = (0..20).map(|i| dir(&format!("M{i}"), ROOT + 3 + i, MOVED)).collect();
+    let places: Vec<_> = (0..20).map(|i| placed(&format!("P{i}"), ROOT + 3 + i)).collect();
+    let mut all = vec![vec![holder(ROOT + 1, BLOCK), dir("D", ROOT + 2, &[])], moved, places];
+    all.extend((0..20).map(|i| vec![record(0, 0, 0, format!("F{i}").as_bytes(), &mode(FILE))]));
+    let all = paths(&folders(&all));
+    assert_eq!(all.len(), 1 + 20 + 20, "{all:?}");
+    assert!(all.contains(&"D/M7/F7".to_owned()), "{all:?}");
+    assert_eq!(paths(&nested(60, 300)).len(), 1 + 60 + 59 + 300);
+}
+
+/// libarchive looks for the folder above a moved one that is not connected yet, without an end.
+#[test]
+fn moved_folders_in_a_ring_are_not_used() {
+    let (holder_at, a, in_a, b) = (ROOT + 1, ROOT + 2, ROOT + 3, ROOT + 4);
+    let ring = folders(&[
+        vec![holder(holder_at, BLOCK)],
+        vec![dir("A", a, MOVED), dir("B", b, MOVED)],
+        vec![dir("s", in_a, &[])],
+        vec![placed("c", b)],
+        vec![placed("c", a)],
+    ]);
+    assert_plain("ring", &ring, 6);
+}
+
+/// libarchive moves all folders in a moved one again for each one around it, and goes through the
+/// folders above each of them.
+#[test]
+fn moved_folders_that_are_too_much_work_are_not_used() {
+    assert_plain("deep", &nested(2000, 1), nested_plain(2000, 1));
+    assert_plain("deep and wide", &nested(150, 4000), nested_plain(150, 4000));
+    // More levels than any system can have in a path.
+    assert_plain("levels", &nested(210, 1), nested_plain(210, 1));
+}
+
+/// libarchive would refuse them, show them twice, or leave them where they are stored.
+#[test]
+fn moved_folders_without_the_usual_form_are_not_used() {
+    let at = ROOT + 1;
+    let root = |more: Vec<u8>| vec![holder(at, BLOCK), dir("D", at + 1, &[]), more];
+    let file = record(0, 0, 0, b"F", &mode(FILE));
+    for (case, all, count) in [
+        ("no place", vec![root(file.clone()), vec![dir("M", at + 2, MOVED)], vec![file.clone()], vec![]], 5),
+        ("no folder", vec![root(file.clone()), vec![], vec![placed("P", at + 2)], vec![]], 4),
+        ("two places", vec![root(file.clone()), vec![dir("M", at + 2, MOVED)], vec![placed("P", at + 2), placed("Q", at + 2)], vec![]], 6),
+        ("outside", vec![root(dir("M", at + 2, MOVED)), vec![], vec![placed("P", at + 2)], vec![]], 4),
+        ("in the root folder", vec![root(placed("P", at + 2)), vec![dir("M", at + 2, MOVED)], vec![], vec![]], 4),
+        ("in the holder", vec![root(file.clone()), vec![dir("M", at + 2, MOVED), placed("P", at + 2)], vec![], vec![]], 5),
+        ("deeper", vec![root(file.clone()), vec![dir("N", at + 2, &[])], vec![placed("P", at + 3)], vec![dir("M", at + 3, MOVED)], vec![]], 6),
+        ("both", vec![root(file), vec![dir("M", at + 2, &[MOVED, &place(at + 2)[..]].concat())], vec![], vec![]], 4),
+    ] {
+        assert_plain(case, &folders(&all), count);
+    }
+}
+
+/// Make the main volume of an image the first of two. The other one has the root folder at `root`.
+fn with_volume(mut data: Vec<u8>, kind: u8, root: u32) -> Vec<u8> {
+    // The end of the list of volumes moves by one block, to where the first path table was.
+    let end = data[17 * BLOCK..18 * BLOCK].to_vec();
+    let mut volume = data[16 * BLOCK..17 * BLOCK].to_vec();
+    volume[0] = kind;
+    if kind == 2 {
+        // Names in UTF-16.
+        volume[88..91].copy_from_slice(b"%/E");
+    }
+    volume[158..166].copy_from_slice(&both(root));
+    data[17 * BLOCK..18 * BLOCK].copy_from_slice(&volume);
+    data[18 * BLOCK..19 * BLOCK].copy_from_slice(&end);
+    data
+}
+
+/// Then it is not clear which volume libarchive takes, so it gets none of the additions.
+#[test]
+fn additions_that_are_not_used_because_of_another_volume_are_reported() {
+    let long = record(0, 0, 0, b"A", &[&mode(FILE)[..], b"NM\x09\x01\0long"].concat());
+    let data = image(&folder(ROOT, std::slice::from_ref(&long)), &folder(ROOT + 1, &[long]));
+    assert_plain("two main volumes", &with_volume(data, 1, ROOT + 1), 1);
+
+    // The root folder of the main volume has nothing that a system would show, as `hdiutil` writes
+    // it. The other volume has no additions at all.
+    let link = record(0, 0, 0, b"L", &[&mode(LINK)[..], b"SL\x09\x01\0\0\x02to"].concat());
+    let mut main = folder(ROOT, &[link]);
+    main[41..43].copy_from_slice(b"ER");
+    let own = |name: &[u8]| record(ROOT + 1, BLOCK, 2, name, &[]);
+    let other = blocks(&[own(b"\0"), own(b"\x01"), record(0, 0, 0, &[0, b'L'], &[])]);
+    assert_plain("only in the main volume", &with_volume(image(&main, &other), 2, ROOT + 1), 1);
+}
+
+/// The content of a file as zisofs stores it: blocks of 32 KB, each compressed on its own.
+fn zisofs(content: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let parts: Vec<Vec<u8>> = content
+        .chunks(1 << 15)
+        .map(|part| {
+            let mut packer = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            packer.write_all(part).unwrap();
+            packer.finish().unwrap()
+        })
+        .collect();
+    let size = (content.len() as u32).to_le_bytes();
+    let mut data = [&[0x37, 0xe4, 0x53, 0x96, 0xc9, 0xdb, 0xd6, 0x07][..], &size, &[4, 15, 0, 0]].concat();
+    // Where each block starts, and where the last one ends.
+    let mut at = data.len() + 4 * (parts.len() + 1);
+    for part in &parts {
+        data.extend((at as u32).to_le_bytes());
+        at += part.len();
+    }
+    data.extend((at as u32).to_le_bytes());
+    data.extend(parts.concat());
+    data
+}
+
+fn extract_all(archive: &Path, dest: &Path) -> Result<OperationSummary, RustyRarError> {
+    let options = ExtractOptions {
+        archive_path: archive.to_owned(),
+        target: ExtractTarget::Custom(dest.to_owned()),
+        password: None,
+        selected_entries: Vec::new(),
+        overwrite: true,
+    };
+    let tracker = ProgressTracker::noop("extract");
+    extract_archive_with(&options, 0, &tracker, &CancelToken::new(), None)
+}
+
+/// Only Rock Ridge tells that a file is compressed. Without it, libarchive gives the stored bytes.
+#[test]
+fn a_compressed_file_is_not_written_as_it_is_stored() {
+    let content: Vec<u8> = (0..70_000u32).flat_map(|i| (i / 7).to_le_bytes()).collect();
+    let stored = zisofs(&content);
+    assert!(stored.len() < content.len() / 2);
+    let build = |extra: &[u8]| {
+        let packed = [&b"ZF\x10\x01pz\x04\x0f"[..], &both(content.len() as u32)].concat();
+        let root = folder(ROOT, &[
+            record(ROOT + 1, stored.len(), 0, b"A", &[mode(FILE), packed].concat()),
+            record(ROOT - 1, 4, 0, b"B", &[&mode(FILE)[..], extra].concat()),
+        ]);
+        let mut rest = stored.clone();
+        rest.resize(rest.len().next_multiple_of(BLOCK), 0);
+        image(&root, &rest)
+    };
+    let tmp = TempDir::new().unwrap();
+    let archive = write(&tmp, &build(&[]));
+    let dest = tmp.path().join("simple");
+    let summary = extract_all(&archive, &dest).unwrap();
+    assert_eq!(summary.skipped, []);
+    assert!(fs::read(dest.join("A")).unwrap() == content);
+    assert_eq!(test(&archive).unwrap().bytes_verified, content.len() as u64 + 4);
+
+    // With an end mark, the additions are not used.
+    let archive = write(&tmp, &build(b"ST\x04\x01"));
+    let dest = tmp.path().join("unusual");
+    let summary = extract_all(&archive, &dest).unwrap();
+    assert_eq!(fs::read(dest.join("B")).unwrap(), b"dddd");
+    assert!(!dest.join("A").exists());
+    let reported = |entry: &SkippedEntry| entry.path == "A" && entry.reason.contains("compressed");
+    assert!(summary.skipped.iter().any(reported), "{:?}", summary.skipped);
+    let error = test(&archive).unwrap_err();
+    assert!(matches!(error, RustyRarError::UnsupportedFormat(_)), "{error:?}");
+    assert!(error.to_string().contains("compressed"), "{error}");
+    let preview = preview_entry(&archive, "A", None);
+    assert!(preview.is_err_and(|error| error.to_string().contains("compressed")));
 }
 
 /// Simple random numbers, always the same ones.
@@ -613,6 +847,9 @@ fn ordinary_iso_files_are_not_refused() {
         let is_long = |e: &ArchiveEntry| e.path.starts_with("folder 0/") || e.path.contains(" a long name");
         assert_eq!(entries.iter().filter(|e| is_long(e)).count() > 3000, has_names, "{options:?}");
         if is_tar {
+            // `tar` has moved the deepest folders, and marked where they belong.
+            let deep = (0..12).map(|i| format!("folder {i}/")).collect::<String>() + "file";
+            assert!(entries.iter().any(|e| e.path == deep), "{options:?}");
             let target = format!("{long}/{long}/7");
             assert!(entries.iter().any(|e| e.link_target.as_ref() == Some(&target)));
         }

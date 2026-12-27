@@ -139,6 +139,11 @@ const UDF_IGNORED: &str = "only the ISO 9660 part of this disc image was read; i
                            have more files, and macOS can open the whole image";
 const ROCK_RIDGE_IGNORED: &str = "its Rock Ridge data is unusual, so it was not used; names can be \
                                   shorter, and links can be missing or empty";
+/// How the content of a file starts that zisofs has compressed. Only Rock Ridge tells that it is, and
+/// only then libarchive unpacks it.
+const PACKED_START: [u8; 8] = [0x37, 0xe4, 0x53, 0x96, 0xc9, 0xdb, 0xd6, 0x07];
+const PACKED_UNREADABLE: &str = "not extracted: it is compressed, and the Rock Ridge data of the \
+                                 image that describes how is unusual";
 
 fn is_stream(format: ArchiveFormat) -> bool {
     matches!(format, ArchiveFormat::Bz2 | ArchiveFormat::Xz)
@@ -962,6 +967,8 @@ struct Reader<'a> {
     file_size: u64,
     /// How many entries `iso_table` found.
     iso_entries: u64,
+    /// Whether the image has Rock Ridge data that is not used.
+    without_rock_ridge: bool,
     repetition: Repetition,
     in_entry: bool,
     /// The size of the last file. In an ISO, a hard link always leads to that one.
@@ -978,6 +985,7 @@ impl<'a> Reader<'a> {
         }
         let mut file_size = 0;
         let (mut iso_option, mut iso_entries) = (None, 0);
+        let mut without_rock_ridge = false;
         let input: Box<dyn Input + 'a> = if is_tar(job.format) {
             Box::new(Stream::open(job)?)
         } else {
@@ -995,6 +1003,7 @@ impl<'a> Reader<'a> {
                     RockRidge::SimpleInAll => None,
                     RockRidge::Missing | RockRidge::Unusual => Some(c"rockridge"),
                 };
+                without_rock_ridge = checked.rock_ridge == RockRidge::Unusual;
                 file.file.rewind()?;
             }
             Box::new(file)
@@ -1008,6 +1017,7 @@ impl<'a> Reader<'a> {
             count: 0,
             file_size,
             iso_entries,
+            without_rock_ridge,
             repetition: Repetition::default(),
             in_entry: false,
             last_size: None,
@@ -1187,6 +1197,20 @@ impl<'a> Reader<'a> {
         EntryData { archive: &mut self.archive, size: item.size }
     }
 
+    /// The content of the current entry, which is a file. `None` if only what is stored of it can be
+    /// read: it is compressed, and the image is read without the Rock Ridge data that tells how.
+    fn content(&mut self, item: &Item) -> Result<Option<impl Read + use<'_, 'a>>, RustyRarError> {
+        let mut start = Vec::new();
+        if self.without_rock_ridge {
+            let count = PACKED_START.len() as u64;
+            self.data(item).take(count).read_to_end(&mut start).map_err(from_io)?;
+            if start == PACKED_START {
+                return Ok(None);
+            }
+        }
+        Ok(Some(io::Cursor::new(start).chain(self.data(item))))
+    }
+
     /// Call after the last entry. Returns whether there is other data after the archive.
     fn finish(mut self) -> Result<bool, RustyRarError> {
         let has_extra_data = match self.job.format {
@@ -1342,6 +1366,14 @@ fn scan(job: Job<'_>) -> Result<Scan, RustyRarError> {
         Err(_) if job.format == ArchiveFormat::Lha => scan_with(true),
         result => result,
     }
+}
+
+/// For where a file that is not unpacked cannot simply be left out.
+fn packed_unreadable(item: &Item) -> RustyRarError {
+    RustyRarError::UnsupportedFormat(format!(
+        "ISO where '{}' is compressed, and the Rock Ridge data that describes how is unusual",
+        item.name
+    ))
 }
 
 /// libarchive finds out only when it reads the data that it does not know a method.
@@ -1621,12 +1653,15 @@ fn extract_entries(
             }
             Kind::Hardlink(target) => ex.hardlink(raw, target)?,
             Kind::Special => ex.skip(raw, "devices and pipes are not extracted")?,
-            Kind::File => {
-                if let Some(mut out) = ex.file(raw, item.meta)? {
-                    io::copy(&mut reader.data(&item), &mut out).map_err(from_io)?;
-                    out.commit()?;
+            Kind::File => match reader.content(&item)? {
+                None => ex.skip(raw, PACKED_UNREADABLE)?,
+                Some(mut content) => {
+                    if let Some(mut out) = ex.file(raw, item.meta)? {
+                        io::copy(&mut content, &mut out).map_err(from_io)?;
+                        out.commit()?;
+                    }
                 }
-            }
+            },
         }
     }
     let has_extra_data = reader.finish()?;
@@ -1635,13 +1670,20 @@ fn extract_entries(
         let mut reader = Reader::open(job, latin1)?;
         while let Some(file) = reader.next()? {
             let Kind::File = file.kind else { continue };
+            let Some(links) = alone.remove(&file.name) else { continue };
+            let Some(mut content) = reader.content(&file)? else {
+                for item in links {
+                    ex.skip(&item.name, PACKED_UNREADABLE)?;
+                }
+                continue;
+            };
             // The first gets the data, and the others become links to it.
             let mut first: Option<String> = None;
-            for item in alone.remove(&file.name).unwrap_or_default() {
+            for item in links {
                 if let Some(first) = &first {
                     ex.hardlink(&item.name, first)?;
                 } else if let Some(mut out) = ex.file(&item.name, item.meta)? {
-                    io::copy(&mut reader.data(&file), &mut out).map_err(from_io)?;
+                    io::copy(&mut content, &mut out).map_err(from_io)?;
                     out.commit()?;
                     first = Some(item.name);
                 }
@@ -1690,7 +1732,8 @@ pub fn test(
             normalize_archive_entry_path(&item.name)?;
             tracker.set_current_file(&item.name);
             if let Kind::File = item.kind {
-                let copied = io::copy(&mut reader.data(&item), &mut sink).map_err(from_io)?;
+                let mut content = reader.content(&item)?.ok_or_else(|| packed_unreadable(&item))?;
+                let copied = io::copy(&mut content, &mut sink).map_err(from_io)?;
                 bytes = bytes.saturating_add(copied);
             }
             if !matches!(item.kind, Kind::Dir) {
@@ -1744,7 +1787,8 @@ pub fn preview(
         check_method(format, &item)?;
         buf.clear();
         if let Kind::File = item.kind {
-            reader.data(&item).take(limit).read_to_end(&mut buf).map_err(from_io)?;
+            let content = reader.content(&item)?.ok_or_else(|| packed_unreadable(&item))?;
+            content.take(limit).read_to_end(&mut buf).map_err(from_io)?;
         }
         found = Some(item.size.unwrap_or(0));
         link = match item.kind {
@@ -1758,7 +1802,8 @@ pub fn preview(
         let mut reader = Reader::open(job, latin1)?;
         while let Some(item) = reader.next()? {
             if is_named(&item, &target) && matches!(item.kind, Kind::File) {
-                reader.data(&item).take(limit).read_to_end(&mut buf).map_err(from_io)?;
+                let content = reader.content(&item)?.ok_or_else(|| packed_unreadable(&item))?;
+                content.take(limit).read_to_end(&mut buf).map_err(from_io)?;
                 break;
             }
         }
