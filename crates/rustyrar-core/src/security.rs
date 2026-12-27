@@ -6,7 +6,7 @@ use crate::RustyRarError;
 /// Sanitize an untrusted archive entry path and resolve it safely inside `dest_root`.
 ///
 /// Enforces strict Zip-Slip protection:
-/// - Rejects NUL bytes, drive prefixes (`C:\`), UNC prefixes (`\\host\share`), root `/`, and `..`.
+/// - Rejects NUL bytes, drive prefixes (`C:\`; on Windows any `:`), UNC prefixes (`\\host\share`), root `/`, and `..`.
 /// - Normalizes Windows and POSIX separators (`\` -> `/`).
 /// - Rejects Windows reserved device names (`CON`, `NUL`, `COM1`, etc.).
 /// - Ensures every existing parent directory along the resolved path does not escape
@@ -20,6 +20,11 @@ pub fn sanitize_extract_path(dest_root: &Path, raw_entry_path: &str) -> Result<P
 
 /// The checks of `sanitize_extract_path` that need no disk access. Returns the relative path.
 pub(crate) fn clean_entry_path(raw_entry_path: &str) -> Result<String, RustyRarError> {
+    clean_entry_path_for(raw_entry_path, cfg!(windows))
+}
+
+/// `windows` is a parameter so that the Windows rule can be tested on every system.
+fn clean_entry_path_for(raw_entry_path: &str, windows: bool) -> Result<String, RustyRarError> {
     let rel = normalize_archive_entry_path(raw_entry_path)?;
     if rel.is_empty() {
         return Err(RustyRarError::UnsafePath {
@@ -29,6 +34,14 @@ pub(crate) fn clean_entry_path(raw_entry_path: &str) -> Result<String, RustyRarE
     }
 
     for segment in rel.split('/') {
+        // Joining a part like `C:evil.txt` replaces the whole path on Windows, wherever it is in
+        // the name. `file.txt:stream` would write to an alternate data stream.
+        if windows && segment.contains(':') {
+            return Err(RustyRarError::UnsafePath {
+                entry: raw_entry_path.to_owned(),
+                reason: format!("':' in '{segment}' is forbidden on Windows"),
+            });
+        }
         if is_windows_reserved_name(segment) {
             return Err(RustyRarError::UnsafePath {
                 entry: raw_entry_path.to_owned(),
@@ -125,6 +138,12 @@ pub fn verify_contained_path(
     target: &Path,
     raw_entry_path: &str,
 ) -> Result<(), RustyRarError> {
+    let Ok(rest) = target.strip_prefix(dest_root) else {
+        return Err(RustyRarError::UnsafePath {
+            entry: raw_entry_path.to_owned(),
+            reason: format!("path is outside '{}'", dest_root.display()),
+        });
+    };
     fs::create_dir_all(dest_root)?;
 
     #[cfg(windows)]
@@ -152,19 +171,17 @@ pub fn verify_contained_path(
     let mut link_on_path = root_is_link;
 
     let mut probe = dest_root.to_path_buf();
-    if let Ok(rest) = target.strip_prefix(dest_root) {
-        for part in rest.components() {
-            probe.push(part);
-            match fs::symlink_metadata(&probe) {
-                Ok(meta) => {
-                    if is_reparse_point(&meta) {
-                        link_on_path = true;
-                        break;
-                    }
+    for part in rest.components() {
+        probe.push(part);
+        match fs::symlink_metadata(&probe) {
+            Ok(meta) => {
+                if is_reparse_point(&meta) {
+                    link_on_path = true;
+                    break;
                 }
-                // Not created yet, so nothing below it can be a link.
-                Err(_) => break,
             }
+            // Not created yet, so nothing below it can be a link.
+            Err(_) => break,
         }
     }
 
@@ -259,6 +276,36 @@ mod tests {
             let res = sanitize_extract_path(dir.path(), bad);
             assert!(res.is_err(), "expected Zip-Slip rejection for '{bad}'");
         }
+    }
+
+    /// On Windows, `C:evil.txt` anywhere in a name replaces the whole path when it is joined.
+    #[test]
+    fn colon_in_any_segment_is_unsafe_on_windows_only() {
+        for name in ["a/C:evil.txt", "./C:/evil.txt", "a\\C:evil.txt", "a/file.txt:stream"] {
+            let res = clean_entry_path_for(name, true);
+            assert!(matches!(res, Err(RustyRarError::UnsafePath { .. })), "'{name}' on Windows");
+            assert!(clean_entry_path_for(name, false).is_ok(), "'{name}' elsewhere");
+        }
+        assert_eq!(clean_entry_path_for("a/plain.txt", true).unwrap(), "a/plain.txt");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sanitize_rejects_a_drive_prefix_in_a_later_segment() {
+        let dir = TempDir::new().unwrap();
+        for bad in ["a/C:evil.txt", "./C:/evil.txt", "a/file.txt:stream"] {
+            let res = sanitize_extract_path(dir.path(), bad);
+            assert!(matches!(res, Err(RustyRarError::UnsafePath { .. })), "'{bad}'");
+        }
+    }
+
+    #[test]
+    fn a_target_outside_the_root_is_not_contained() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("dest");
+        let res = verify_contained_path(&root, &dir.path().join("evil.txt"), "evil.txt");
+        assert!(matches!(res, Err(RustyRarError::UnsafePath { .. })));
+        verify_contained_path(&root, &root.join("fine.txt"), "fine.txt").unwrap();
     }
 
     #[test]

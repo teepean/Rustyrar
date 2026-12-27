@@ -389,6 +389,26 @@ fn unsafe_names_are_errors() {
     assert!(!fx.parent.join("evil").exists());
 }
 
+#[cfg(windows)]
+#[test]
+fn a_drive_prefix_in_a_later_segment_is_an_error() {
+    let fx = Fixture::new();
+    let ex = fx.open(true, None);
+    let meta = EntryMeta::default();
+    for bad in ["a/C:evil.txt", "./C:/evil.txt", "a/file.txt:stream"] {
+        let is_unsafe = |e| matches!(e, RustyRarError::UnsafePath { .. });
+        assert!(ex.file(bad, meta).err().is_some_and(is_unsafe), "file '{bad}'");
+        assert!(ex.dir(bad, meta).err().is_some_and(is_unsafe), "dir '{bad}'");
+        assert!(ex.symlink(bad, "t").err().is_some_and(is_unsafe), "symlink '{bad}'");
+        assert!(ex.hardlink(bad, "t").err().is_some_and(is_unsafe), "hardlink '{bad}'");
+    }
+    // Links are never created on Windows, so a target with a drive prefix is only reported.
+    ex.symlink("s", "a/C:evil.txt").unwrap();
+    ex.hardlink("h", "a/C:evil.txt").unwrap();
+    assert_eq!(skipped(&done(ex)), ["s", "h"]);
+    assert!(fx.names().is_empty());
+}
+
 #[test]
 fn writing_reports_progress_and_stops_on_cancel() {
     let fx = Fixture::new();
@@ -492,6 +512,23 @@ mod unix {
         let mut out = ex.file(name, meta).unwrap().unwrap();
         out.write_all(b"data").unwrap();
         out.commit().unwrap();
+    }
+
+    /// `:` has no special meaning here, in names and in link targets.
+    #[test]
+    fn names_with_a_colon_are_extracted() {
+        let fx = Fixture::new();
+        let ex = fx.open(false, None);
+        put(&ex, "a/C:evil.txt", "one");
+        put(&ex, "./C:/evil.txt", "two");
+        ex.symlink("s", "a/C:evil.txt").unwrap();
+        ex.hardlink("h", "a/C:evil.txt").unwrap();
+        let summary = done(ex);
+        assert!(summary.skipped.is_empty());
+        assert_eq!(fx.read("a/C:evil.txt"), "one");
+        assert_eq!(fx.read("C:/evil.txt"), "two");
+        assert_eq!((fx.read("s"), fx.read("h")), ("one".into(), "one".into()));
+        assert_eq!(fx.names(), ["C:", "a", "h", "s"]);
     }
 
     #[test]
