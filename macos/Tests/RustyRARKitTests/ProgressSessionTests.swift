@@ -3,6 +3,36 @@ import XCTest
 @testable import RustyRARKit
 
 final class ProgressSessionTests: XCTestCase {
+    private func summaryJob(_ target: ExtractTarget?) -> Job {
+        let archive = URL(exactPath: "/x/a.zip")
+        var job = target.map { Job(work: .extract(ExtractRequest(archivePath: archive, target: $0))) }
+            ?? Job(work: .create(CreateRequest(inputs: [], outputPath: archive, format: .zip), thenEmail: false))
+        job.state = .done("")
+        job.result = target == nil ? .created(summary(archive)) : .extracted(summary(URL(exactPath: "/x/a"))) 
+        return job
+    }
+
+    func testWhatFinderShows() {
+        XCTAssertEqual(summaryJob(nil).place, .item(URL(exactPath: "/x/a.zip")))
+        XCTAssertEqual(summaryJob(.toFolder).place, .item(URL(exactPath: "/x/a")))
+        // Selecting the folder that everything went into would show the folder above it.
+        XCTAssertEqual(summaryJob(.here).place, .inside(URL(exactPath: "/x/a")))
+        XCTAssertNil(job(.failed("")).place)
+    }
+
+    /// The message of a test is its only result.
+    func testATestStays() {
+        var tested = job(.done("fine"))
+        tested.result = .tested(RustyRARKitTests.tested(URL(exactPath: "/a.zip")))
+        var session = ProgressSession()
+        session.update([tested, job(.running)])
+        XCTAssertNil(session.ending)
+        session.update([tested, job(.cancelled)])
+        XCTAssertEqual(session.ending, .stay)
+        XCTAssertEqual(session.tested.map(\.id), [tested.id])
+        XCTAssertEqual(session.problems.count, 0)
+    }
+
     private func job(_ state: JobQueue.State, skipped: Bool = false) -> Job {
         var job = Job(work: .test(URL(exactPath: "/a.zip")))
         job.state = state
@@ -34,7 +64,7 @@ final class ProgressSessionTests: XCTestCase {
         XCTAssertTrue(session.isEmpty)
         session.update(jobs)
         XCTAssertEqual(session.current?.id, jobs[1].id)
-        XCTAssertEqual(session.waiting, 2)
+        XCTAssertEqual(session.waiting.map(\.id), jobs[2...].map(\.id))
         XCTAssertFalse(session.isEmpty)
     }
 

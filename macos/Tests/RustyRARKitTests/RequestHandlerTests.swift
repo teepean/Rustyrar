@@ -172,6 +172,40 @@ final class RequestHandlerTests: XCTestCase {
         }
     }
 
+    /// A web page can open as many as it likes.
+    func testOnlyOneQuestionForUntrustedRequests() async throws {
+        let archive = try folder.file("a.zip")
+        let asked = Signal(), go = Signal()
+        var questions = 0
+        let handler = RequestHandler(token: "secret", queue: queue, confirm: { _, _ in
+            questions += 1
+            asked.set()
+            await go.wait()
+            return true
+        }, openWindow: { _, _ in }, showCompress: { _, _ in }, showError: { _ in })
+        let url = FinderRequest(command: .test, paths: [archive.exactPath], token: "wrong").url
+        let first = Task { await handler.handle(url) }
+        await asked.wait()
+        for _ in 1...50 { await handler.handle(url) }
+        XCTAssertEqual(questions, 1)
+        // Those of the Finder extension go on.
+        await send(.extractHere, [archive], to: handler)
+        XCTAssertEqual(queue.jobs.count, 1)
+        go.set()
+        await first.value
+        XCTAssertEqual(queue.jobs.count, 2)
+        // The next one is asked about again.
+        await handler.handle(url)
+        XCTAssertEqual(questions, 2)
+    }
+
+    func testTrust() {
+        let handler = handler()
+        XCTAssertTrue(handler.isTrusted(FinderRequest(command: .open, paths: ["/a"], token: "secret")))
+        XCTAssertFalse(handler.isTrusted(FinderRequest(command: .open, paths: ["/a"], token: "other")))
+        XCTAssertFalse(handler.isTrusted(FinderRequest(command: .open, paths: ["/a"])))
+    }
+
     // ---- Requests in parts ----
 
     private func parts(_ files: [URL], token: String? = "secret") -> [URL] {
@@ -204,9 +238,62 @@ final class RequestHandlerTests: XCTestCase {
                                      showError: { [unowned self] in log.append($0); told.set() })
         await handler.handle(parts(files)[0])
         await told.wait()
-        XCTAssertEqual(log, ["Not all of the selected items arrived. Please try again."])
+        XCTAssertEqual(log, ["Not all of the selected items arrived, so nothing was done. Please try again."])
         XCTAssertFalse(handler.isWaitingForParts)
         XCTAssertTrue(queue.jobs.isEmpty)
+    }
+
+    func testPartsOfDifferentRequestsDoNotMix() async throws {
+        let files = try ["1", "2"].map { try folder.file($0) }
+        let handler = handler()
+        let request = FinderRequest(command: .add7z, paths: files.map(\.exactPath), token: "secret")
+        let urls = request.urls(limit: 1).map(\.absoluteString)
+        await handler.handle(try XCTUnwrap(URL(string: urls[0])))
+        // The same id, but another command or number of parts.
+        for (old, new) in [("cmd=add7z", "cmd=test"), (".2.2&", ".2.3&")] {
+            XCTAssertTrue(urls[1].contains(old))
+            await handler.handle(try XCTUnwrap(URL(string: urls[1].replacingOccurrences(of: old, with: new))))
+        }
+        XCTAssertTrue(handler.isWaitingForParts)
+        XCTAssertTrue(queue.jobs.isEmpty)
+        await handler.handle(try XCTUnwrap(URL(string: urls[1])))
+        XCTAssertEqual(queue.jobs.count, 1)
+        // One that comes again does not begin a new request.
+        await handler.handle(try XCTUnwrap(URL(string: urls[1])))
+        XCTAssertFalse(handler.isWaitingForParts)
+        XCTAssertEqual(queue.jobs.count, 1)
+        XCTAssertEqual(log, [])
+    }
+
+    func testALatePartIsNotToldTwice() async throws {
+        let files = try ["1", "2"].map { try folder.file($0) }
+        let told = Signal()
+        let handler = RequestHandler(token: "secret", queue: queue, partTimeout: .milliseconds(1),
+                                     confirm: { _, _ in true }, openWindow: { _, _ in }, showCompress: { _, _ in },
+                                     showError: { [unowned self] in log.append($0); told.set() })
+        let urls = parts(files)
+        await handler.handle(urls[0])
+        await told.wait()
+        await handler.handle(urls[1])
+        XCTAssertFalse(handler.isWaitingForParts)
+        XCTAssertTrue(queue.jobs.isEmpty)
+        XCTAssertEqual(log.count, 1)
+    }
+
+    /// The token can be made anew while the app runs.
+    func testTheTokenIsReadEachTime() async throws {
+        let archive = try folder.file("a.zip")
+        var token = "one"
+        let handler = RequestHandler(token: token, queue: queue, confirm: { [unowned self] command, paths in
+            confirmed.append(FinderRequest(command: command, paths: paths))
+            return false
+        }, openWindow: { _, _ in }, showCompress: { _, _ in }, showError: { _ in })
+        token = "two"
+        await send(.test, [archive], token: "one", to: handler)
+        XCTAssertEqual(confirmed.count, 1)
+        await send(.test, [archive], token: "two", to: handler)
+        XCTAssertEqual(confirmed.count, 1)
+        XCTAssertEqual(queue.jobs.count, 1)
     }
 
     /// Others can't make the app collect things, nor add to what the extension sends.

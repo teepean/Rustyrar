@@ -4,9 +4,11 @@ import FinderSync
 import SwiftUI
 
 /// What shows when the app is opened directly, until there is a main window.
-@MainActor final class StartWindow {
+@MainActor final class StartWindow: NSObject, NSWindowDelegate {
     private let model = Model()
     private var window: NSWindow?
+    /// Also when it is minimized or the app is hidden.
+    private(set) var isOpen = false
 
     @MainActor final class Model: ObservableObject {
         @Published var isExtensionOn = false
@@ -18,7 +20,10 @@ import SwiftUI
         self.window = window
         if !window.isVisible { window.center() }
         window.makeKeyAndOrderFront(nil)
+        isOpen = true
     }
+
+    func windowWillClose(_ notification: Notification) { isOpen = false }
 
     func refresh() { model.isExtensionOn = FIFinderSyncController.isExtensionEnabled }
 
@@ -26,6 +31,7 @@ import SwiftUI
         let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: true)
         window.title = "RustyRAR"
         window.isReleasedWhenClosed = false
+        window.delegate = self
         window.contentViewController = NSHostingController(rootView: StartView(model: model))
         return window
     }

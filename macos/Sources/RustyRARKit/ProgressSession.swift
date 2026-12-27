@@ -1,4 +1,5 @@
 import FinderShared
+import Foundation
 
 /// The jobs that the progress window shows, from when it opens until it closes.
 public struct ProgressSession {
@@ -7,19 +8,21 @@ public struct ProgressSession {
         case closeSoon
         /// The user cancelled, so there is nothing to tell.
         case closeNow
-        /// Something failed or was skipped, and the user has to see it.
+        /// Something failed or was skipped, or an archive was tested, and the user has to see it.
         case stay
     }
 
     /// The job that runs, or else the last one that ended.
     public private(set) var current: Job?
-    public private(set) var waiting = 0
+    public private(set) var waiting: [Job] = []
     /// Jobs that failed or skipped something. Kept here, because the queue forgets old jobs.
     public private(set) var problems: [Job] = []
+    /// Tests without problems. Their message is their only result.
+    public private(set) var tested: [Job] = []
     /// Nil while there is work.
     public private(set) var ending: Ending?
 
-    private var problemIDs: Set<Job.ID> = []
+    private var keptIDs: Set<Job.ID> = []
     private var seen: Set<Job.ID> = []
     private var all: [Job.ID] = []
 
@@ -29,26 +32,34 @@ public struct ProgressSession {
 
     /// Takes all jobs of the queue.
     public mutating func update(_ jobs: [Job]) {
-        waiting = 0
+        waiting = []
         var running: Job?, last: Job?
         var anyDone = false
         for job in jobs where !seen.contains(job.id) {
             switch job.state {
-            case .waiting: waiting += 1
+            case .waiting: waiting.append(job)
             case .running, .paused: running = job
             case .cancelled: last = job
             case .done, .failed:
                 last = job
                 if case .done = job.state { anyDone = true }
-                if job.isProblem, problemIDs.insert(job.id).inserted { problems.append(job) }
+                guard !keptIDs.contains(job.id) else { continue }
+                if job.isProblem {
+                    problems.append(job)
+                } else if case .tested = job.result {
+                    tested.append(job)
+                } else {
+                    continue
+                }
+                keptIDs.insert(job.id)
             }
         }
         // With only waiting jobs, the next one starts at once.
         current = running ?? last ?? current
-        if running != nil || waiting > 0 {
+        if running != nil || !waiting.isEmpty {
             ending = nil
         } else if current != nil {
-            ending = !problems.isEmpty ? .stay : anyDone ? .closeSoon : .closeNow
+            ending = !keptIDs.isEmpty ? .stay : anyDone ? .closeSoon : .closeNow
         }
         all = jobs.map(\.id)
     }
@@ -68,13 +79,43 @@ extension Job {
     }
 }
 
+extension Job {
+    public enum Place: Equatable, Sendable {
+        /// The file or folder itself, selected in the folder that it is in.
+        case item(URL)
+        /// What is in the folder.
+        case inside(URL)
+    }
+
+    /// What "Show in Finder" shows. Nil if the job made nothing.
+    public var place: Place? {
+        switch result {
+        case .created(let summary): return .item(summary.outputPath)
+        case .extracted(let summary):
+            if case .extract(let request) = work, request.target == .here { return .inside(summary.outputPath) }
+            return .item(summary.outputPath)
+        case .tested, .checksums, nil: return nil
+        }
+    }
+}
+
 extension JobWork {
+    /// The archive that the job is about.
+    public var name: String {
+        switch self {
+        case .extract(let request): return singleLine(request.archivePath.lastPathComponent)
+        case .create(let request, _): return singleLine(request.outputPath.lastPathComponent)
+        case .test(let archive): return singleLine(archive.lastPathComponent)
+        case .checksum: return L("Checksums")
+        }
+    }
+
     /// What the job does, for the progress window.
     public var title: String {
         switch self {
-        case .extract(let request): return fill(L("Extracting \"%@\""), singleLine(request.archivePath.lastPathComponent))
-        case .create(let request, _): return fill(L("Creating \"%@\""), singleLine(request.outputPath.lastPathComponent))
-        case .test(let archive): return fill(L("Testing \"%@\""), singleLine(archive.lastPathComponent))
+        case .extract: return fill(L("Extracting \"%@\""), name)
+        case .create: return fill(L("Creating \"%@\""), name)
+        case .test: return fill(L("Testing \"%@\""), name)
         case .checksum: return L("Calculating checksums")
         }
     }

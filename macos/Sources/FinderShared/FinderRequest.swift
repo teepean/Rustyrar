@@ -62,6 +62,18 @@ public struct FinderRequest: Equatable {
         return URL(string: "rustyrar://run?" + query.joined(separator: "&"))!
     }
 
+    /// Starts the app so that it makes the token, and asks for nothing. Any app can open it.
+    public static let prepareURL = URL(string: "rustyrar://prepare")!
+
+    public static func isPrepareURL(_ url: URL) -> Bool { url.absoluteString == prepareURL.absoluteString }
+
+    /// For when another app than ours could get the URL: with the token, it could do as it likes.
+    public static func withoutToken(_ url: URL) -> URL {
+        guard var request = FinderRequest(url: url) else { return url }
+        request.token = nil
+        return request.url
+    }
+
     /// The bytes of paths that one URL may carry.
     public static let partLimit = 200_000
 
@@ -125,6 +137,17 @@ public struct FinderRequest: Equatable {
         guard let command, !paths.isEmpty, checksum == nil || command == .checksum else { return nil }
         self.init(command: command, checksum: checksum, paths: paths, token: token)
         self.part = part
+    }
+}
+
+/// Reads the token until it is there, or gives up. For the first use, when the app is only just starting.
+@MainActor public func firstToken(limit: Duration = .seconds(5), every: Duration = .milliseconds(100),
+                                  read: @MainActor () -> String?) async -> String? {
+    let end = ContinuousClock.now + limit
+    while true {
+        if let token = read() { return token }
+        guard ContinuousClock.now < end else { return nil }
+        try? await Task.sleep(for: every)
     }
 }
 

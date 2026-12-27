@@ -124,9 +124,22 @@ final class FinderSync: FIFinderSync {
             NSLog("RustyRAR: Finder gave no selection")
             return
         }
-        let token = appDefaults?.string(forKey: "finderToken")
-        let request = FinderRequest(command: command, checksum: checksum, paths: files.map(\.exactPath), token: token)
-        open(request.urls()[...], with: Self.app)
+        var request = FinderRequest(command: command, checksum: checksum, paths: files.map(\.exactPath), token: readToken())
+        guard request.token == nil else { return open(request.urls()[...], with: Self.app) }
+        // The first use: the app makes the token when it starts. If that takes too long, the request
+        // goes without it, and the app asks the user.
+        open([FinderRequest.prepareURL], with: Self.app) {
+            Task { @MainActor in
+                request.token = await firstToken { self.readToken() }
+                self.open(request.urls()[...], with: Self.app)
+            }
+        }
+    }
+
+    private func readToken() -> String? {
+        // Otherwise this process could go on with what it has read before.
+        CFPreferencesAppSynchronize(Self.appIdentifier as CFString)
+        return appDefaults?.string(forKey: "finderToken")
     }
 
     /// The app that this extension is in. Another copy of RustyRAR could own `rustyrar://`.
@@ -137,8 +150,9 @@ final class FinderSync: FIFinderSync {
     }()
 
     /// Opens one after the other: the app must be running before the next part of a large request.
-    private func open(_ urls: ArraySlice<URL>, with app: URL?) {
-        guard let url = urls.first else { return }
+    /// `then` follows when the last has been accepted, or when macOS refused.
+    private func open(_ urls: ArraySlice<URL>, with app: URL?, isRetry: Bool = false, then: @escaping () -> Void = {}) {
+        guard let url = urls.first else { return then() }
         let configuration = NSWorkspace.OpenConfiguration()
         // The app shows its window without taking the keyboard away from Finder.
         configuration.activates = false
@@ -148,10 +162,20 @@ final class FinderSync: FIFinderSync {
                 if let error = error as NSError? {
                     // Without the message, which can have the URL in it.
                     NSLog("RustyRAR: the request could not be sent: %@ %ld", error.domain, error.code)
-                    // Perhaps macOS finds the app in its own way.
-                    if app != nil { self.open(urls, with: nil) }
+                    if app != nil, !isRetry {
+                        // The app may have been about to quit.
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                            self.open(urls, with: app, isRetry: true, then: then)
+                        }
+                    } else if app != nil {
+                        // Perhaps macOS finds an app in its own way. It may be another one, so without
+                        // the token, and ours then asks the user.
+                        self.open(urls.map(FinderRequest.withoutToken)[...], with: nil, then: then)
+                    } else {
+                        then()
+                    }
                 } else {
-                    self.open(urls.dropFirst(), with: app)
+                    self.open(urls.dropFirst(), with: app, then: then)
                 }
             }
         }

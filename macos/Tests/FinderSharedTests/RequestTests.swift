@@ -58,6 +58,39 @@ final class RequestTests: XCTestCase {
         XCTAssertEqual(small.urls(), [small.url])
     }
 
+    /// Anyone may open it, so it must not be a request.
+    func testPrepareURLIsNoRequest() throws {
+        XCTAssertNil(FinderRequest(url: FinderRequest.prepareURL))
+        XCTAssertTrue(FinderRequest.isPrepareURL(FinderRequest.prepareURL))
+        XCTAssertFalse(FinderRequest.isPrepareURL(FinderRequest(command: .test, paths: ["/a"]).url))
+        XCTAssertFalse(FinderRequest.isPrepareURL(try XCTUnwrap(URL(string: "rustyrar://prepare?token=a"))))
+    }
+
+    /// For when another app could get the URL.
+    func testWithoutToken() {
+        let request = FinderRequest(command: .add7z, paths: ["/a", "/b"], token: "abc")
+        for url in request.urls(limit: 1) + [request.url] {
+            let stripped = FinderRequest.withoutToken(url)
+            XCTAssertFalse(stripped.absoluteString.contains("abc"))
+            var expected = FinderRequest(url: url)
+            expected?.token = nil
+            XCTAssertEqual(FinderRequest(url: stripped), expected)
+        }
+        XCTAssertEqual(FinderRequest.withoutToken(FinderRequest.prepareURL), FinderRequest.prepareURL)
+    }
+
+    @MainActor func testWaitingForTheToken() async {
+        var reads = 0
+        let token = await firstToken(limit: .seconds(60), every: .milliseconds(1)) {
+            reads += 1
+            return reads < 3 ? nil : "tok"
+        }
+        XCTAssertEqual(token, "tok")
+        XCTAssertEqual(reads, 3)
+        let none = await firstToken(limit: .milliseconds(5), every: .milliseconds(1)) { nil }
+        XCTAssertNil(none)
+    }
+
     func testUrlForm() {
         let request = FinderRequest(command: .checksum, checksum: .md5, paths: ["/a", "/b?"], token: "tok")
         XCTAssertEqual(request.url.absoluteString, "rustyrar://run?cmd=checksum&kind=md5&token=tok&p=L2E&p=L2I_")

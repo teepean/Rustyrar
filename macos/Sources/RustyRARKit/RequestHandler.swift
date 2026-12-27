@@ -5,7 +5,7 @@ import Security
 /// Does what a `rustyrar://` URL asks for. Any app or web page can open one, so the user confirms
 /// those that do not have the token of the Finder extension.
 @MainActor public final class RequestHandler {
-    private let token: String
+    private let token: () -> String
     private let queue: JobQueue
     private let emailFolder: URL
     private let confirm: @MainActor (FinderCommand, [String]) async -> Bool
@@ -14,19 +14,33 @@ import Security
     private let showError: @MainActor (String) -> Void
     private let partTimeout: Duration
 
-    /// The parts that have arrived of large requests, by the id of the request.
-    private var parts: [String: [Int: FinderRequest]] = [:]
-    public var isWaitingForParts: Bool { !parts.isEmpty }
+    /// The large requests of which some parts have arrived, by their id.
+    private var incomplete: [String: Incomplete] = [:]
+    /// Those that are done with, so that a part that comes late or twice does not begin them again.
+    private var closed: [String] = []
+    public var isWaitingForParts: Bool { !incomplete.isEmpty }
+
+    private var isConfirming = false
+
+    private struct Incomplete {
+        /// The first part that came, for what all have in common.
+        let first: FinderRequest
+        var paths: [Int: [String]] = [:]
+
+        func fits(_ request: FinderRequest) -> Bool {
+            request.command == first.command && request.checksum == first.checksum && request.part?.count == first.part?.count
+        }
+    }
 
     /// - Parameters:
-    ///   - token: from `finderToken(in:)`.
+    ///   - token: from `finderToken(in:)`. Read for each request, as it can be made anew.
     ///   - emailFolder: gets a new folder for each archive that is to be emailed.
     ///   - partTimeout: how long to wait for the next part of a large request.
     ///   - confirm: shows the command and the paths of a request from elsewhere. The paths are
     ///     strings, because not even their existence may be looked up.
     ///   - openWindow: for `.open`, and for `.extractFiles`, which asks for the destination.
     ///   - showCompress: for "Add to Archive…" and "Compress and Email…".
-    public init(token: String, queue: JobQueue, emailFolder: URL = RequestHandler.emailFolder,
+    public init(token: @escaping @autoclosure () -> String, queue: JobQueue, emailFolder: URL = RequestHandler.emailFolder,
                 partTimeout: Duration = .seconds(30),
                 confirm: @escaping @MainActor (FinderCommand, [String]) async -> Bool,
                 openWindow: @escaping @MainActor (FinderCommand, [URL]) -> Void,
@@ -46,6 +60,9 @@ import Security
         URL(exactPath: NSTemporaryDirectory()).appending(exactName: "dev.rustyrar.native.email")
     }
 
+    /// Whether it comes from our Finder extension.
+    public func isTrusted(_ request: FinderRequest) -> Bool { tokensMatch(token(), request.token) }
+
     /// A URL that is not a request is ignored.
     public func handle(_ url: URL) async {
         guard var request = FinderRequest(url: url) else { return }
@@ -53,7 +70,11 @@ import Security
             guard let whole = collect(request, part) else { return }
             request = whole
         }
-        if !tokensMatch(token, request.token) {
+        if !isTrusted(request) {
+            // One question at a time, or a web page could cover the screen with them.
+            guard !isConfirming else { return }
+            isConfirming = true
+            defer { isConfirming = false }
             guard await confirm(request.command, request.paths) else { return }
         }
 
@@ -82,28 +103,39 @@ import Security
     /// The whole request, once its last part is here. Only the Finder extension may send parts:
     /// others could fill the memory with them.
     private func collect(_ request: FinderRequest, _ part: FinderRequest.Part) -> FinderRequest? {
-        guard tokensMatch(token, request.token) else {
+        guard isTrusted(request) else {
             if part.number == 1 {
                 showError(L("These are too many items for a request that has to be confirmed. Open RustyRAR once, then try again."))
             }
             return nil
         }
-        parts[part.id, default: [:]][part.number] = request
-        let arrived = parts[part.id]?.count ?? 0
+        guard !closed.contains(part.id) else { return nil }
+        var all = incomplete[part.id] ?? Incomplete(first: request)
+        guard all.fits(request) else { return nil }
+        all.paths[part.number] = request.paths
+        incomplete[part.id] = all
+        let arrived = all.paths.count
         guard arrived == part.count else {
             Task { [weak self, partTimeout] in
                 try? await Task.sleep(for: partTimeout)
                 // Still the same number, so nothing came in the meantime.
-                guard let self, parts[part.id]?.count == arrived else { return }
-                parts[part.id] = nil
-                showError(L("Not all of the selected items arrived. Please try again."))
+                guard let self, incomplete[part.id]?.paths.count == arrived else { return }
+                close(part.id)
+                showError(L("Not all of the selected items arrived, so nothing was done. Please try again."))
             }
             return nil
         }
+        close(part.id)
         var whole = request
         whole.part = nil
-        whole.paths = (parts.removeValue(forKey: part.id) ?? [:]).sorted { $0.key < $1.key }.flatMap(\.value.paths)
+        whole.paths = all.paths.sorted { $0.key < $1.key }.flatMap(\.value)
         return whole
+    }
+
+    private func close(_ id: String) {
+        incomplete[id] = nil
+        closed.append(id)
+        if closed.count > 100 { closed.removeFirst() }
     }
 
     private func allExist(_ files: [URL]) async -> Bool {
@@ -141,6 +173,8 @@ public func finderToken(in defaults: UserDefaults) -> String {
         .replacingOccurrences(of: "/", with: "_")
         .replacingOccurrences(of: "=", with: "")
     defaults.set(token, forKey: key)
+    // The extension waits for it.
+    defaults.synchronize()
     return token
 }
 

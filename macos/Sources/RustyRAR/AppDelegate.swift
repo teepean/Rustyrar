@@ -5,25 +5,26 @@ import RustyRARKit
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
     private let queue = JobQueue(engine: RustEngine())
     private lazy var progress = ProgressWindow(queue: queue)
-    private lazy var prompter = Prompter(host: { [unowned self] in progress.host() }, cancelJob: { [unowned self] in
-        for job in queue.jobs where job.state == .running || job.state == .paused { queue.cancel(job.id) }
-    })
+    private lazy var prompter = Prompter(progress: progress)
     private lazy var requests = RequestHandler(
         token: finderToken(in: .standard), queue: queue,
         confirm: { [unowned self] in await confirm($0, $1) },
-        // Only for commands that `isReady` holds back.
-        openWindow: { [unowned self] _, _ in tellNotReady() },
-        showCompress: { [unowned self] _, _ in tellNotReady() },
-        showError: { [unowned self] in tell($0) }
+        openWindow: { [unowned self] in openWindow(for: $0, $1) },
+        showCompress: { [unowned self] in showCompress($0, thenEmail: $1) },
+        showError: { [unowned self] in notify($0) }
     )
     private lazy var startWindow = StartWindow()
+    private let notice = Notice()
 
     private var hasLaunched = false
     /// Started by the Finder menu, and not by the user. Then it also ends on its own.
     private var startedByRequest = false
     /// Requests and messages that are being dealt with.
     private var busy = 0
-    private var isAskingToQuit = false
+    /// From the question until the app ends or goes on.
+    private var isQuitting = false
+    /// What came while the jobs were being cancelled in order to quit.
+    private var late: [URL]?
 
     // ---- Starting and ending ----
 
@@ -60,31 +61,50 @@ import RustyRARKit
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard queue.jobs.contains(where: { !$0.state.isFinished }) else { return .terminateNow }
-        guard !isAskingToQuit else { return .terminateLater }
-        isAskingToQuit = true
+        // The answer to the first one is still to come, and only one can be given.
+        guard !isQuitting else { return .terminateCancel }
+        isQuitting = true
         Task {
             let answer = await ask(Question(
                 title: L("RustyRAR is still working. Quit anyway?"),
                 text: L("The work is cancelled, and unfinished files are removed."),
                 buttons: [L("Quit")], cancel: L("Don't Quit")))
-            if answer != nil { await queue.cancelAll() }
-            isAskingToQuit = false
-            NSApp.reply(toApplicationShouldTerminate: answer != nil)
+            if answer != nil {
+                late = []
+                await queue.cancelAll()
+            }
+            let newer = late ?? []
+            late = nil
+            isQuitting = false
+            NSApp.reply(toApplicationShouldTerminate: answer != nil && newer.isEmpty)
+            guard !newer.isEmpty else { return quitIfDone() }
+            // The user has asked for something since. Afterwards the app quits, as wanted before.
+            startedByRequest = true
+            application(NSApp, open: newer)
         }
         return .terminateLater
     }
 
     @objc private func windowWillClose() {
         // The window is still visible now.
-        DispatchQueue.main.async { [weak self] in self?.quitIfDone() }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if !hasWindow { Front.reset() }
+            quitIfDone()
+        }
+    }
+
+    private var hasWindow: Bool {
+        progress.isOpen || startWindow.isOpen || NSApp.windows.contains { $0.isVisible || $0.isMiniaturized }
     }
 
     private func quitIfDone() {
-        guard startedByRequest, busy == 0, !isAskingToQuit, !requests.isWaitingForParts,
-              queue.jobs.allSatisfy(\.state.isFinished),
-              !NSApp.windows.contains(where: { $0.isVisible || $0.isMiniaturized })
-        else { return }
-        NSApp.terminate(nil)
+        let life = AppLife(
+            startedByRequest: startedByRequest,
+            hasWork: busy > 0 || requests.isWaitingForParts || !queue.jobs.allSatisfy(\.state.isFinished),
+            hasWindow: hasWindow,
+            isQuitting: isQuitting)
+        if life.quitsByItself { NSApp.terminate(nil) }
     }
 
     /// Does the work in order with all else on the main actor, and then ends the app if it is no longer needed.
@@ -100,25 +120,27 @@ import RustyRARKit
     // ---- What the app is asked to do ----
 
     func application(_ application: NSApplication, open urls: [URL]) {
+        guard late == nil else {
+            late?.append(contentsOf: urls)
+            return
+        }
         let files = urls.filter(\.isFileURL)
         for url in urls where !url.isFileURL {
             if !hasLaunched { startedByRequest = true }
+            if FinderRequest.isPrepareURL(url) {
+                _ = finderToken(in: .standard)
+                // The request itself comes in a moment.
+                handle { try? await Task.sleep(for: .seconds(10)) }
+            }
             guard let request = FinderRequest(url: url) else { continue }
-            if isReady(request.command) {
+            if request.command.isAvailable {
                 handle { [self] in await requests.handle(url) }
-            } else if request.part?.number ?? 1 == 1 {
+            } else if requests.isTrusted(request), request.part?.number ?? 1 == 1 {
+                // Others get no answer: nothing would be done for them anyway.
                 tellNotReady()
             }
         }
         if !files.isEmpty { handle { [self] in await askWhatToDo(with: files) } }
-    }
-
-    /// The commands that work already.
-    private func isReady(_ command: FinderCommand) -> Bool {
-        switch command {
-        case .extractHere, .extractToFolder, .test, .add7z, .addZip: return true
-        case .open, .extractFiles, .add, .email, .email7z, .emailZip, .checksum: return false
-        }
     }
 
     /// Until there is a window for archives.
@@ -147,18 +169,25 @@ import RustyRARKit
         }
         return await ask(Question(
             title: L("Do you want to allow this?"),
-            text: fill(L("Another app or a web page asks RustyRAR to %@. This is also shown the first time that you use the Finder menu."), action),
-            details: paths.map(singleLine), buttons: [L("Allow")], cancel: L("Cancel"))) != nil
+            text: fill(L("Another app or a web page asks RustyRAR to %@."), action) + "\n"
+                + fill(L("Number of items: %@"), "\(paths.count)"),
+            details: paths.map(singleLine), buttons: [L("Allow")], cancel: L("Cancel"), hasDefault: false, isUninvited: true)) != nil
     }
 
     // ---- Messages ----
 
+    /// For what a URL caused.
+    private func notify(_ title: String, _ text: String = "") {
+        handle { [self] in await notice.show(title, text) }
+    }
+
+    /// For what the user chose in this app.
     private func tell(_ title: String, _ text: String = "") {
         handle { _ = await ask(Question(title: title, text: text, buttons: [L("OK")])) }
     }
 
-    private func tellNotReady() {
-        tell(L("This is not available yet."), L("It comes in a later version of RustyRAR."))
+    func tellNotReady() {
+        notify(L("This is not available yet."), L("It comes in a later version of RustyRAR."))
     }
 
     @objc func showSettings(_ sender: Any?) {
