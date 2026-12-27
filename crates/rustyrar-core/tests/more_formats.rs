@@ -7,7 +7,7 @@ use rustyrar_core::{
     ExtractTarget, LinkKind, OperationSummary, PreviewContent, ProgressEvent, ProgressTracker,
     RustyRarError, TestSummary, archive_folder_stem, detect_by_extension, detect_format,
     extract_archive_with, extract_entry_to, formats::libarchive_fmt, list_archive, list_archive_with,
-    preview_entry, test_archive,
+    preview_entry, resolve_extract_destination, test_archive,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -336,6 +336,38 @@ fn recognises_formats_by_name() {
         assert_eq!(archive_folder_stem(Path::new(name)), "a", "{name}");
         assert_eq!(format.label(), label);
         assert!(!format.supports_create() && !format.supports_encryption(), "{label}");
+    }
+}
+
+/// `.gzip` and `.bz` are other endings of the same formats.
+#[test]
+fn other_endings_of_gz_and_bz2_files_are_removed_from_the_name() {
+    let fx = Fixture::new();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut gz, FILE1.as_bytes()).unwrap();
+    let gz = gz.finish().unwrap();
+    let bz = fx.compress(ArchiveFormat::Bz2, FILE1.as_bytes());
+    for (name, data) in [("notes.txt.gzip", &gz), ("notes.txt.bz", &bz), ("Notes.txt.GZIP", &gz), ("Notes.txt.BZ", &bz)] {
+        let archive = fx.write(&format!("in/{name}"), data);
+        let inner = &name[..9];
+        assert_eq!(names(&list(&archive)), [inner], "{name}");
+        fx.extract(&archive).unwrap();
+        assert_eq!(fx.dest(), BTreeMap::from([(inner.to_owned(), FILE1.as_bytes().to_vec())]), "{name}");
+        fs::remove_dir_all(fx.path("dest")).unwrap();
+        let folder = resolve_extract_destination(&archive, &ExtractTarget::ToFolder);
+        assert_eq!(folder, fx.path("in").join(inner), "{name}");
+    }
+    // With a TAR in them, the folder has the name without both endings.
+    let tar = tar_of(&[tar_file("a.txt", b"a")]);
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut gz, &tar).unwrap();
+    let gz = gz.finish().unwrap();
+    let bz = fx.compress(ArchiveFormat::Bz2, &tar);
+    for (name, data) in [("photos.tar.gzip", &gz), ("photos.tar.bz", &bz)] {
+        let archive = fx.write(&format!("in/{name}"), data);
+        assert_eq!(names(&list(&archive)), ["a.txt"], "{name}");
+        let folder = resolve_extract_destination(&archive, &ExtractTarget::ToFolder);
+        assert_eq!(folder, fx.path("in/photos"), "{name}");
     }
 }
 

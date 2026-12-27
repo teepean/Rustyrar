@@ -552,6 +552,18 @@ pub fn build_listing_from_volumes(
     })
 }
 
+/// The name of the only file in the archive at `path`, which stores none: that of the archive without
+/// one of these endings, in any case. If it has none of them, or nothing else, it gets another one.
+pub(crate) fn name_without_ending(path: &Path, endings: &[&str]) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let rest = endings.iter().find_map(|ending| {
+        let at = name.len().checked_sub(ending.len() + 1).filter(|at| *at > 0)?;
+        let (rest, end) = name.split_at_checked(at)?;
+        (end.starts_with('.') && end[1..].eq_ignore_ascii_case(ending)).then_some(rest)
+    });
+    rest.map_or_else(|| format!("{name}.out"), str::to_owned)
+}
+
 /// The longest path or link target that is accepted, where the names in an archive are not simply as
 /// long as they are in the file: they are compressed, or used several times. No system allows more.
 pub(crate) const MAX_NAME: usize = 64 * 1024;

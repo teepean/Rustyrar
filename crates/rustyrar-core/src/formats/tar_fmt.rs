@@ -11,7 +11,7 @@ use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::{
     ArchiveData, Cancellable, EXTRA_DATA, InputFile, InputItem, Inputs, ItemKind, Listed,
     collect_input_items, format_unix_timestamp, from_io, input_error, make_entry,
-    matches_selection, reading_error,
+    matches_selection, name_without_ending, reading_error,
     tar_entries::{TarEntry, TarReader},
     tar_sparse::{self, Sparse},
     unix_seconds,
@@ -633,15 +633,7 @@ fn read_tar_entry_preview<R: Read>(
 }
 
 fn gzip_inner_name(path: &Path) -> String {
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("output");
-    if let Some(stripped) = name.strip_suffix(".gz") {
-        stripped.to_owned()
-    } else {
-        format!("{name}.out")
-    }
+    name_without_ending(path, &["gz", "gzip"])
 }
 
 #[cfg(test)]
@@ -667,6 +659,20 @@ mod tests {
             self.at = self.at.saturating_sub(n);
             Ok(n)
         }
+    }
+
+    #[test]
+    fn the_name_in_a_gz_file_has_no_ending() {
+        let name = |path: &str| gzip_inner_name(Path::new(path));
+        assert_eq!(name("d/notes.txt.gz"), "notes.txt");
+        assert_eq!(name("notes.txt.gzip"), "notes.txt");
+        assert_eq!(name("notes.txt.GZ"), "notes.txt");
+        assert_eq!(name("notes.txt.GZip"), "notes.txt");
+        assert_eq!(name("ä.gzip"), "ä");
+        assert_eq!(name("notes"), "notes.out");
+        assert_eq!(name("gzip"), "gzip.out");
+        assert_eq!(name(".gzip"), ".gzip.out");
+        assert_eq!(name(".gz"), ".gz.out");
     }
 
     /// The `tar` crate puts its own error around the one of the disk.

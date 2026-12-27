@@ -263,6 +263,8 @@ fn stem_of_name(path: &Path) -> String {
     let lower = name.to_ascii_lowercase();
     for suffix in [
         ".tar.gz", ".tar.zst", ".tar.bz2", ".tar.xz", ".tgz", ".tzst", ".tbz2", ".tbz", ".txz",
+        // Other endings of GZ and BZ2 files.
+        ".tar.gzip", ".tar.bz", ".gzip", ".bz",
         ".zip", ".7z", ".rar", ".tar", ".gz", ".zst", ".bz2", ".xz", ".iso", ".cab", ".lha", ".lzh",
     ] {
         if lower.ends_with(suffix) && name.len() > suffix.len() {

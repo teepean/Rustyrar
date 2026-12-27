@@ -32,6 +32,7 @@ use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::sevenz_plan::physical_memory;
 use crate::formats::{
     Cancellable, EXTRA_DATA, Listed, Names, cab_table, format_unix_timestamp, from_io,
+    name_without_ending,
     iso_table::{self, RockRidge},
     make_entry, matches_selection, reading_error, xz_index,
 };
@@ -1452,17 +1453,9 @@ fn check_file(job: Job<'_>, with_data: bool) -> Result<Ignored, RustyRarError> {
 
 /// The name of the only file in a BZ2 or XZ archive.
 fn inner_name(path: &Path, format: ArchiveFormat) -> String {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let end = name.len().saturating_sub(format.extension().len() + 1);
-    match name.get(end..) {
-        Some(suffix)
-            if end > 0
-                && suffix.starts_with('.')
-                && suffix[1..].eq_ignore_ascii_case(format.extension()) =>
-        {
-            name[..end].to_owned()
-        }
-        _ => format!("{name}.out"),
+    match format {
+        ArchiveFormat::Bz2 => name_without_ending(path, &["bz2", "bz"]),
+        _ => name_without_ending(path, &[format.extension()]),
     }
 }
 
@@ -1978,5 +1971,10 @@ mod tests {
         assert_eq!(name("a", ArchiveFormat::Xz), "a.out");
         assert_eq!(name(".xz", ArchiveFormat::Xz), ".xz.out");
         assert_eq!(name("ä", ArchiveFormat::Xz), "ä.out");
+        // The short ending of BZ2 files.
+        assert_eq!(name("notes.txt.bz", ArchiveFormat::Bz2), "notes.txt");
+        assert_eq!(name("a.BZ", ArchiveFormat::Bz2), "a");
+        assert_eq!(name(".bz", ArchiveFormat::Bz2), ".bz.out");
+        assert_eq!(name("a.bz", ArchiveFormat::Xz), "a.bz.out");
     }
 }
