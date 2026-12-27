@@ -9,10 +9,13 @@ import XCTest
     /// The question of macOS, for each type that is to be changed.
     var onQuestion: (UTType) async throws -> Bool = { _ in true }
     private(set) var asked: [UTType] = []
+    /// Those for which macOS makes up a type.
+    var undeclared: Set<String> = []
 
     func type(for suffix: String) -> UTType? {
+        if undeclared.contains(suffix) { return UTType(filenameExtension: "rustyrar-test-" + suffix) }
         // Two names of one type, as on a real Mac.
-        UTType(importedAs: "dev.rustyrar.test." + (suffix == "tbz" ? "tbz2" : suffix))
+        return UTType(importedAs: "dev.rustyrar.test." + (suffix == "tbz" ? "tbz2" : suffix))
     }
 
     func app(for type: UTType) -> DefaultApp? { apps[type] }
@@ -27,10 +30,12 @@ import XCTest
     private var system: FakeDefaultApps!
     private var apps: DefaultApps!
 
-    private func make(_ suffixes: [String] = ["zip", "tbz2", "tbz", "iso", "7z"]) {
+    /// Answers that take no time at all are not those of a person, unless a test says so.
+    private func make(_ suffixes: [String] = ["zip", "tbz2", "tbz", "iso", "7z"], undeclared: Set<String> = [], quickest: Duration = .seconds(60)) {
         system = FakeDefaultApps()
+        system.undeclared = undeclared
         for suffix in suffixes { system.apps[system.type(for: suffix)!] = DefaultApp(identifier: "com.apple.archiveutility", name: "Archive Utility") }
-        apps = DefaultApps(suffixes: suffixes, identifier: FakeDefaultApps.us, system: system)
+        apps = DefaultApps(suffixes: suffixes, identifier: FakeDefaultApps.us, system: system, quickestAnswer: quickest)
         apps.refresh()
     }
 
@@ -83,7 +88,7 @@ import XCTest
     /// macOS tells it with an error, or perhaps not at all.
     func testADeclinedQuestion() async {
         for error in [nil, CocoaError(.userCancelled)] {
-            make()
+            make(quickest: .zero)
             system.onQuestion = { _ in if let error { throw error } else { return false } }
             await apps.use(row("zip"))
             XCTAssertFalse(row("zip").isTicked)
@@ -127,20 +132,75 @@ import XCTest
 
     /// Whoever says no once is not asked for all the others.
     func testAllStopsAtNo() async {
+        let cancel = NSError(domain: NSOSStatusErrorDomain, code: -128)
+        let errors: [Error?] = [CocoaError(.userCancelled), cancel, NSError(domain: "x", code: 1, userInfo: [NSUnderlyingErrorKey: cancel])]
+        for error in errors {
+            make()
+            system.onQuestion = { [unowned self] type in if type == row("tbz2").type, let error { throw error } else { return true } }
+            let result = await apps.useAll()
+            XCTAssertEqual(system.asked, [row("zip"), row("tbz2")].map(\.type))
+            XCTAssertTrue(row("zip").isOurs)
+            XCTAssertFalse(row("7z").isTicked)
+            XCTAssertEqual(row("tbz2").note, .notChanged)
+            XCTAssertFalse(apps.isAsking)
+            XCTAssertEqual(result, .init(changed: 1, failed: [row("tbz2")], isStopped: true))
+        }
+    }
+
+    /// macOS promises no certain error for a No. If somebody may have answered, there is no next question.
+    func testAllStopsAtAnUnclearAnswer() async {
+        for error in [nil, NSError(domain: NSOSStatusErrorDomain, code: -54)] {
+            make(quickest: .milliseconds(20))
+            system.onQuestion = { [unowned self] type in
+                guard type == row("tbz2").type else { return true }
+                try await Task.sleep(for: .milliseconds(40))
+                if let error { throw error } else { return false }
+            }
+            await apps.useAll()
+            XCTAssertEqual(system.asked.count, 2)
+            XCTAssertEqual(row("tbz2").note, .notChanged)
+        }
+    }
+
+    /// Nobody was asked, so the others can still work.
+    func testAllGoesOnAfterATechnicalFailure() async {
         make()
-        system.onQuestion = { [unowned self] type in type != row("tbz2").type }
+        system.onQuestion = { [unowned self] type in
+            if type == row("tbz2").type { throw NSError(domain: NSOSStatusErrorDomain, code: -54) }
+            return true
+        }
+        let result = await apps.useAll()
+        XCTAssertEqual(system.asked, [row("zip"), row("tbz2"), row("7z")].map(\.type))
+        XCTAssertTrue(row("zip").isOurs && row("7z").isOurs)
+        XCTAssertEqual(row("tbz2").note, .failed("NSOSStatusErrorDomain -54"))
+        XCTAssertEqual(result, .init(changed: 2, failed: [row("tbz2")], isStopped: false))
+    }
+
+    /// As on a Mac without an app that declares TZST.
+    func testDeclaredTypesComeFirst() async {
+        make(["zip", "tzst", "zst", "bz2", "cab"], undeclared: ["tzst", "zst"])
+        XCTAssertTrue(row("tzst").type.isDynamic)
+        system.onQuestion = { if $0.isDynamic { throw NSError(domain: NSOSStatusErrorDomain, code: -50) } else { return true } }
         await apps.useAll()
-        XCTAssertEqual(system.asked, [row("zip"), row("tbz2")].map(\.type))
-        XCTAssertTrue(row("zip").isOurs)
-        XCTAssertFalse(row("7z").isTicked)
-        XCTAssertFalse(apps.isAsking)
+        XCTAssertEqual(system.asked, ["zip", "bz2", "cab", "tzst", "zst"].map { row($0).type })
+        XCTAssertEqual(apps.rows.filter(\.isOurs).flatMap(\.suffixes), ["zip", "bz2", "cab"])
+    }
+
+    /// A type that stopped it before does not stop it at the same place again.
+    func testTheNextTryBeginsWithTheOthers() async {
+        make()
+        system.onQuestion = { [unowned self] type in if type == row("zip").type { throw CocoaError(.userCancelled) } else { return true } }
+        await apps.useAll()
+        await apps.useAll()
+        XCTAssertEqual(system.asked, [row("zip"), row("tbz2"), row("7z"), row("zip")].map(\.type))
+        XCTAssertTrue(row("tbz2").isOurs && row("7z").isOurs)
     }
 
     func testAllStopsWhenTheWindowCloses() async {
         make()
         let asking = Signal(), answer = Signal()
         system.onQuestion = { _ in asking.set(); await answer.wait(); return true }
-        let all = Task { await apps.useAll() }
+        let all = Task { _ = await apps.useAll() }
         await asking.wait()
         XCTAssertTrue(apps.isAsking)
         XCTAssertFalse(apps.canUseAll)
@@ -155,7 +215,7 @@ import XCTest
         make()
         let asking = Signal(), answer = Signal()
         system.onQuestion = { _ in asking.set(); await answer.wait(); return true }
-        let all = Task { await apps.useAll() }
+        let all = Task { _ = await apps.useAll() }
         await asking.wait()
         let tick = Task { await apps.use(row("tbz2")) }
         while !row("tbz2").isAsking { await Task.yield() }

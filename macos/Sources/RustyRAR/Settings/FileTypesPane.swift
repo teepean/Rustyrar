@@ -11,12 +11,10 @@ struct FileTypesPane: View {
     var body: some View {
         SettingsPane {
             HStack(alignment: .firstTextBaseline) {
-                Text(L("RustyRAR opens the selected types when you double-click them. macOS may ask you to confirm."))
+                Text(L("RustyRAR opens the selected types when you double-click them. macOS may ask you to confirm. Select All leaves disk images out."))
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 12)
                 Button(L("Select All"), action: useAll).disabled(!apps.canUseAll).fixedSize()
-                    .help(L("Disk images are left out."))
-                    .accessibilityHint(L("Disk images are left out."))
             }
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(apps.rows) { line($0) }
@@ -42,8 +40,13 @@ struct FileTypesPane: View {
 
 extension DefaultApps.Row {
     /// ".gz, .tar.gz". The app for `.gz` also opens `.tar.gz`, as only the last part counts.
+    fileprivate var names: String {
+        // The app is changed for the type, so also for the names that only macOS knows.
+        let others = (type.tags[.filenameExtension] ?? []).filter { !suffixes.contains($0.lowercased()) }
+        return (suffixes + others).flatMap { ["gz", "zst", "bz2", "xz"].contains($0) ? [".\($0)", ".tar.\($0)"] : [".\($0)"] }.joined(separator: ", ")
+    }
+
     var title: String {
-        let names = suffixes.flatMap { ["gz", "zst", "bz2", "xz"].contains($0) ? [".\($0)", ".tar.\($0)"] : [".\($0)"] }.joined(separator: ", ")
         if isDiskImage { return names + " – " + L("disk image") }
         if suffixes.contains("001") { return names + " – " + L("first part of a split archive") }
         if suffixes.contains("r00") { return names + " – " + L("part of a split RAR") }
@@ -55,10 +58,20 @@ extension DefaultApps.Row {
     }
 }
 
+extension DefaultApps.AllResult {
+    /// For VoiceOver. The rows show the same with their notes.
+    var text: String {
+        guard !failed.isEmpty else { return L("RustyRAR now opens all of these types, except disk images.") }
+        let text = fill(L("RustyRAR did not become the app for: %@."), failed.map(\.names).joined(separator: "; "))
+        return isStopped ? text + " " + L("The other types were not tried.") : text
+    }
+}
+
 extension DefaultApps.Note {
     var text: String {
         switch self {
         case .notChanged: return L("macOS did not change the app for this type.")
+        case .failed(let error): return fill(L("macOS could not change the app for this type (%@)."), error)
         case .chooseInFinder: return L("RustyRAR can't give a type back to another app. Do it in Finder, as described below.")
         }
     }

@@ -45,7 +45,8 @@ import Foundation
     private struct Extractions {
         var open: Int
         var places: [Job.Place] = []
-        var hasFailed = false
+        /// Something failed or was left out, and the progress window tells it.
+        var hasProblem = false
     }
 
     /// The job that has started and not ended.
@@ -72,8 +73,8 @@ import Foundation
     /// - Parameters:
     ///   - email: gets each new archive that is to be emailed.
     ///   - checksums: gets those that are ready.
-    ///   - extracted: gets what one request has extracted into folders, when all of it has ended and nothing has failed: as
-    ///     much as one window of Finder can show.
+    ///   - extracted: gets what one request has extracted into folders, when all of it has ended and there is no
+    ///     message to read: as much as one window of Finder can show.
     public convenience init(engine: ArchiveEngine, email: @escaping @MainActor (OperationSummary) -> Void = { _ in },
                             checksums: @escaping @MainActor (ChecksumReport) -> Void = { _ in },
                             extracted: @escaping @MainActor ([Job.Place]) -> Void = { _ in }) {
@@ -227,11 +228,11 @@ import Foundation
     private func noteExtraction(_ id: Job.ID) {
         guard let job = jobs.last(where: { $0.id == id }), var all = extractions.removeValue(forKey: job.request) else { return }
         all.open -= 1
-        if case .failed = job.state { all.hasFailed = true }
+        if job.isProblem { all.hasProblem = true }
         if let place = job.place { all.places.append(place) }
         if all.open > 0 {
             extractions[job.request] = all
-        } else if !all.hasFailed, !all.places.isEmpty {
+        } else if !all.hasProblem, !all.places.isEmpty {
             extracted(inOneWindow(all.places))
         }
     }

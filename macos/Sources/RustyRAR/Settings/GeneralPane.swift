@@ -35,7 +35,7 @@ struct GeneralPane: View {
                 Text(L("Show in Finder")).tag(AfterExtracting.showInFinder)
             }
             .pickerStyle(.radioGroup).labelsHidden()
-            Caption(text: L("For several archives, Finder comes to the front once, when all of them are ready."), lines: nil)
+            Caption(text: L("For several archives, Finder comes to the front once, when all of them are ready. If something failed or was left out, the message about it stays in front instead."), lines: nil)
         }
     }
 

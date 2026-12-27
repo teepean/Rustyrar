@@ -12,6 +12,8 @@ import XCTest
     var ours: Set<UTType> = []
     var allows = true
     var asked = 0
+    /// The question stays open for so long.
+    var onQuestion: () async -> Void = {}
 
     func type(for suffix: String) -> UTType? { UTType(importedAs: "dev.rustyrar.test." + (suffix == "tbz" ? "tbz2" : suffix)) }
     func app(for type: UTType) -> DefaultApp? {
@@ -22,6 +24,7 @@ import XCTest
     }
     func makeDefault(for type: UTType) async throws {
         asked += 1
+        await onQuestion()
         if allows { ours.insert(type) } else { throw CocoaError(.userCancelled) }
     }
 }
@@ -33,6 +36,7 @@ import XCTest
     private var settings: SettingsWindow!
     private var isExtensionOn = true
     private var opened = 0
+    private var spoken: [String] = []
 
     override func setUp() async throws {
         _ = NSApplication.shared
@@ -40,6 +44,7 @@ import XCTest
         system = FakeDefaultApps()
         isExtensionOn = true
         opened = 0
+        spoken = []
         make()
     }
 
@@ -53,7 +58,7 @@ import XCTest
         settings = SettingsWindow(
             model: SettingsModel(defaults: defaults, isExtensionOn: { [unowned self] in isExtensionOn }),
             apps: DefaultApps(suffixes: suffixes, identifier: FakeDefaultApps.us, system: system),
-            defaults: defaults, openExtensionSettings: { [unowned self] in opened += 1 })
+            defaults: defaults, openExtensionSettings: { [unowned self] in opened += 1 }, speak: { [unowned self] text, _ in spoken.append(text) })
     }
 
     private func settle() async throws {
@@ -134,6 +139,44 @@ import XCTest
         func size(_ height: CGFloat) -> CGSize { NSHostingController(rootView: SettingsPane(limit: 300) { Color.red.frame(height: height) }).view.fittingSize }
         XCTAssertEqual(size(100), CGSize(width: 580, height: 140))
         XCTAssertEqual(size(1000), CGSize(width: 580, height: 300))
+    }
+
+    /// Only the question that is open can still be answered.
+    func testClosingCancelsWaitingTicks() async throws {
+        settings.select(.fileTypes)
+        var isOpen = true
+        system.onQuestion = { while isOpen { try? await Task.sleep(nanoseconds: 1_000_000) } }
+        settings.tick(settings.apps.rows[0], true)
+        settings.tick(settings.apps.rows[1], true)
+        while system.asked == 0 || !settings.apps.rows[1].isAsking { await Task.yield() }
+        settings.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        // A cancelled sleep ends at once, so the answer comes here.
+        isOpen = false
+        while settings.apps.isAsking { await Task.yield() }
+        XCTAssertEqual(system.asked, 1)
+        XCTAssertFalse(settings.apps.rows[1].isTicked)
+        XCTAssertNil(settings.apps.rows[1].note)
+        XCTAssertEqual(spoken, [])
+    }
+
+    func testVoiceOverHearsTheResultOfAll() async throws {
+        settings.select(.fileTypes)
+        system.allows = false
+        settings.useAll()
+        while spoken.isEmpty { await Task.yield() }
+        XCTAssertEqual(spoken, ["RustyRAR did not become the app for: .zip. The other types were not tried."])
+        system.allows = true
+        settings.useAll()
+        while spoken.count < 2 { await Task.yield() }
+        XCTAssertEqual(spoken[1], "RustyRAR now opens all of these types, except disk images.")
+        let rows = settings.apps.rows
+        XCTAssertEqual(DefaultApps.AllResult(changed: 3, failed: [rows[6], rows[7]], isStopped: false).text, "RustyRAR did not become the app for: .tzst; .zst, .tar.zst.")
+    }
+
+    /// The tags are those of macOS itself.
+    func testOtherNamesOfAType() {
+        XCTAssertEqual(DefaultApps.Row(type: .gzip, suffixes: ["gz"]).title, ".gz, .tar.gz, .gzip")
+        XCTAssertEqual(DefaultApps.Row(type: .bz2, suffixes: ["bz2"]).title, ".bz2, .tar.bz2, .bz")
     }
 
     func testTextsOfTheRows() {

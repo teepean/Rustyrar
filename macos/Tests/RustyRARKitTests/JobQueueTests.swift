@@ -910,6 +910,18 @@ final class JobQueueTests: XCTestCase {
         XCTAssertEqual(shown.value.count, 1)
     }
 
+    /// The progress window says what was left out, and Finder must not cover that.
+    func testNothingIsShownIfFilesWereLeftOut() async throws {
+        let shown = Shared<[[Job.Place]]>([]), archives = try ["a.zip", "b.zip"].map { try folder.file($0) }
+        queue = watchedQueue(shown)
+        engine.onExtract = { request, _ in
+            summary(request.archivePath, skipped: request.archivePath.lastPathComponent == "a.zip" ? [SkippedEntry(path: "x", reason: "y")] : [])
+        }
+        queue.add(archives.map { extraction($0) })
+        await queue.waitUntilFinished()
+        XCTAssertEqual(shown.value, [])
+    }
+
     func testCancelledExtractionsAreNotShown() async throws {
         let shown = Shared<[[Job.Place]]>([]), archives = try ["a.zip", "b.zip", "c.zip"].map { try folder.file($0) }
         queue = watchedQueue(shown)

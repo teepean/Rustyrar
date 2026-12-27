@@ -51,7 +51,7 @@ struct FinderPane: View {
             } buttons: {
                 Button(L("Open System Settings…"), action: openSystemSettings)
             }
-            if !model.isExtensionOn { Caption(text: L("Turn on RustyRAR in the list of Finder extensions in System Settings. Only macOS can do this."), lines: nil) }
+            if !model.isExtensionOn { Caption(text: L("Turn on RustyRAR in the list of Finder extensions in System Settings. Only macOS can do this. If RustyRAR is not in the list, open it once from the Applications folder, or install it again."), lines: nil) }
         }
     }
 

@@ -53,7 +53,9 @@ final class FinderSync: FIFinderSync {
               let files = FIFinderSyncController.default().selectedItemURLs(), !files.isEmpty
         else { return nil }
 
-        // Read each time, so that a change in Settings counts at once.
+        // Read each time, so that a change in Settings counts at once. Without this, the process could go on with
+        // what it has read before.
+        CFPreferencesAppSynchronize(Self.appIdentifier as CFString)
         let settings = appDefaults.map(FinderMenuSettings.init(defaults:)) ?? FinderMenuSettings()
         let nodes = menuModel(for: files, isDirectory: { isDirectory($0, among: files.count) }, settings: settings)
         guard !nodes.isEmpty else { return nil }

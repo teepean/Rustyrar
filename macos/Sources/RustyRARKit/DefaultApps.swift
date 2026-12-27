@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import FinderShared
+import os
 import UniformTypeIdentifiers
 
 public struct DefaultApp: Equatable, Sendable {
@@ -24,9 +25,11 @@ public struct DefaultApp: Equatable, Sendable {
 /// The types of archives, and whether RustyRAR opens them. Nothing changes unless the user ticks it.
 @MainActor public final class DefaultApps: ObservableObject {
     /// Why a tick is not as the user wanted.
-    public enum Note: Sendable {
-        /// The user said no to macOS, or it did not work.
+    public enum Note: Equatable, Sendable {
+        /// The user said no to macOS, or may have.
         case notChanged
+        /// macOS could not do it, with the domain and the code of its error.
+        case failed(String)
         /// A tick can't be taken away here.
         case chooseInFinder
     }
@@ -48,6 +51,17 @@ public struct DefaultApp: Equatable, Sendable {
         public var isDiskImage: Bool { suffixes.contains("iso") }
     }
 
+    /// What has become of `useAll`.
+    public struct AllResult: Equatable, Sendable {
+        public var changed = 0
+        /// Those that were tried without success.
+        public var failed: [Row] = []
+        /// The user said no, or may have, and some types were not tried.
+        public var isStopped = false
+    }
+
+    private enum Outcome { case ours, declined, failed, cancelled }
+
     @Published public private(set) var rows: [Row] = []
     /// While `useAll` works.
     @Published private var isUsingAll = false
@@ -55,12 +69,16 @@ public struct DefaultApp: Equatable, Sendable {
     private let identifier: String
     private let system: DefaultAppService
     private let turns = Turns()
+    private let quickestAnswer: Duration
+    private static let log = Logger(subsystem: "dev.rustyrar.native", category: "DefaultApps")
 
     /// - Parameters:
     ///   - suffixes: from `declaredSuffixes(in:)`.
     ///   - identifier: of this app.
-    public init(suffixes: [String], identifier: String, system: DefaultAppService) {
+    ///   - quickestAnswer: nobody reads and answers a question of macOS in less time.
+    public init(suffixes: [String], identifier: String, system: DefaultAppService, quickestAnswer: Duration = .milliseconds(500)) {
         self.identifier = identifier
+        self.quickestAnswer = quickestAnswer
         self.system = system
         for suffix in suffixes {
             guard let type = system.type(for: suffix) else { continue }
@@ -107,43 +125,80 @@ public struct DefaultApp: Equatable, Sendable {
     private var others: [Row] { rows.filter { !$0.isTicked && !$0.isDiskImage } }
     public var canUseAll: Bool { !isAsking && !others.isEmpty }
 
-    /// All but disk images. Ends when the user says no to one, or when the task is cancelled.
-    public func useAll() async {
-        guard canUseAll else { return }
+    /// All but disk images. Goes on after a failure, but not after a No of the user, or when the task is cancelled.
+    @discardableResult
+    public func useAll() async -> AllResult {
+        var result = AllResult()
+        guard canUseAll else { return result }
         isUsingAll = true
         defer { isUsingAll = false }
-        for row in others {
+        // Last those that macOS may not be able to change: types that no app declares, and what did not work before.
+        func doubt(_ row: Row) -> Int { (row.type.isDynamic ? 2 : 0) + (row.note == nil ? 0 : 1) }
+        let all = (0...3).flatMap { level in others.filter { doubt($0) == level } }
+        for (index, row) in all.enumerated() {
             // The user can have ticked it in the meantime.
             if rows.first(where: { $0.id == row.id })?.isTicked ?? true { continue }
-            guard !Task.isCancelled, await makeDefault(row.id) else { return }
+            guard !Task.isCancelled else { break }
+            let outcome = await makeDefault(row.id)
+            if outcome == .ours { result.changed += 1 }
+            if outcome == .declined || outcome == .failed, let now = rows.first(where: { $0.id == row.id }) { result.failed.append(now) }
+            if outcome == .declined || outcome == .cancelled {
+                result.isStopped = index < all.count - 1
+                break
+            }
         }
+        return result
     }
 
-    /// Whether RustyRAR is the default app now.
-    private func makeDefault(_ id: Row.ID) async -> Bool {
-        guard let row = rows.first(where: { $0.id == id }), !row.isAsking else { return false }
-        if row.isOurs { return true }
+    private func makeDefault(_ id: Row.ID) async -> Outcome {
+        guard let row = rows.first(where: { $0.id == id }), !row.isAsking else { return .cancelled }
+        if row.isOurs { return .ours }
         change(id) {
             $0.isAsking = true
             $0.note = nil
         }
         // macOS asks one question at a time.
         await turns.take()
-        let isWanted = !Task.isCancelled
-        // What counts is not what macOS answers, but what is true afterwards.
-        if isWanted { try? await system.makeDefault(for: row.type) }
+        let isWanted = !Task.isCancelled, start = ContinuousClock.now
+        var error: NSError?
+        if isWanted {
+            do { try await system.makeDefault(for: row.type) } catch let found { error = found as NSError }
+        }
+        let time = ContinuousClock.now - start
         turns.give()
+        // What counts is not what macOS answers, but what is true afterwards.
         refresh()
+        let outcome: Outcome
+        if rows.first(where: { $0.id == id })?.isOurs ?? false {
+            outcome = .ours
+        } else if !isWanted {
+            outcome = .cancelled
+        } else {
+            // macOS promises no certain error for a No. So all that took long enough for one counts as one.
+            outcome = error.map(isCancel) ?? false || time >= quickestAnswer ? .declined : .failed
+            Self.log.notice("The default app for \(row.id, privacy: .public) is not changed: \(error?.domain ?? "no error", privacy: .public) \(error?.code ?? 0) after \(time.description, privacy: .public)")
+        }
         change(id) {
             $0.isAsking = false
-            if isWanted, !$0.isOurs { $0.note = .notChanged }
+            switch outcome {
+            case .ours, .cancelled: break
+            case .declined: $0.note = .notChanged
+            case .failed: $0.note = error.map { .failed("\($0.domain) \($0.code)") } ?? .notChanged
+            }
         }
-        return rows.first { $0.id == id }?.isOurs ?? false
+        return outcome
     }
 
     private func change(_ id: Row.ID, _ change: (inout Row) -> Void) {
         if let index = rows.firstIndex(where: { $0.id == id }) { change(&rows[index]) }
     }
+}
+
+/// Whether the user has said no.
+private func isCancel(_ error: NSError) -> Bool {
+    if error.domain == NSCocoaErrorDomain, error.code == NSUserCancelledError { return true }
+    if error.domain == NSOSStatusErrorDomain, error.code == userCanceledErr { return true }
+    return error.underlyingErrors.contains { isCancel($0 as NSError) }
 }
 
 /// The default apps of the user.

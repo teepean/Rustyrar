@@ -33,17 +33,22 @@ enum SettingsPage: String, CaseIterable {
     private let defaults: UserDefaults
     private let openExtensionSettings: () -> Void
     private var controllers: [SettingsPage: NSViewController] = [:]
-    private var usingAll: Task<Void, Never>?
+    /// For ticks and Select All, as long as they wait or macOS asks.
+    private var changes: [UUID: Task<Void, Never>] = [:]
+    /// With VoiceOver.
+    private let speak: @MainActor (String, NSWindow) -> Void
     private(set) var page: SettingsPage
     /// Also when the app is hidden.
     private(set) var isOpen = false
     private(set) lazy var window = makeWindow()
 
-    init(model: SettingsModel, apps: DefaultApps, defaults: UserDefaults, openExtensionSettings: @escaping () -> Void) {
+    init(model: SettingsModel, apps: DefaultApps, defaults: UserDefaults, openExtensionSettings: @escaping () -> Void,
+         speak: @escaping @MainActor (String, NSWindow) -> Void = { announce($0, in: $1) }) {
         self.model = model
         self.apps = apps
         self.defaults = defaults
         self.openExtensionSettings = openExtensionSettings
+        self.speak = speak
         page = (defaults.object(forKey: Self.pageKey) as? String).flatMap(SettingsPage.init) ?? .general
     }
 
@@ -66,7 +71,7 @@ enum SettingsPage: String, CaseIterable {
     func windowWillClose(_ notification: Notification) {
         isOpen = false
         // No more questions of macOS after the one that is open.
-        usingAll?.cancel()
+        changes.values.forEach { $0.cancel() }
     }
 
     // ---- Pages ----
@@ -124,24 +129,35 @@ enum SettingsPage: String, CaseIterable {
 
     // ---- File types ----
 
-    private func tick(_ row: DefaultApps.Row, _ isOn: Bool) {
+    func tick(_ row: DefaultApps.Row, _ isOn: Bool) {
         guard isOn else {
             apps.explain(row)
             return tellNote(of: row)
         }
-        Task {
+        change { [self] in
             await apps.use(row)
-            tellNote(of: row)
+            if !Task.isCancelled { tellNote(of: row) }
         }
     }
 
-    private func useAll() {
-        usingAll = Task { await apps.useAll() }
+    func useAll() {
+        change { [self] in
+            let result = await apps.useAll()
+            if !Task.isCancelled { speak(result.text, window) }
+        }
+    }
+
+    private func change(_ work: @escaping @MainActor () async -> Void) {
+        let id = UUID()
+        changes[id] = Task {
+            await work()
+            changes[id] = nil
+        }
     }
 
     /// VoiceOver does not see that a line has appeared.
     private func tellNote(of row: DefaultApps.Row) {
-        if let note = apps.rows.first(where: { $0.id == row.id })?.note { announce(note.text, in: window) }
+        if let note = apps.rows.first(where: { $0.id == row.id })?.note { speak(note.text, window) }
     }
 
     // ---- The toolbar ----
