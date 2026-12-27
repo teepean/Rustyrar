@@ -10,9 +10,9 @@ use zip::{AesMode, CompressionMethod, System, ZipArchive, ZipWriter};
 
 use crate::extract_out::{EntryMeta, Extractor, entry_key};
 use crate::formats::{
-    InputFile, InputItem, Inputs, ItemKind, add_symlink, build_listing_from_volumes,
-    collect_input_items, is_symlink_mode, make_entry, matches_selection, read_link_target,
-    unix_seconds,
+    InputFile, InputItem, Inputs, ItemKind, PASSWORD_CHECK_LEN, add_symlink,
+    build_listing_from_volumes, collect_input_items, is_symlink_mode, make_entry,
+    matches_selection, read_link_target, unix_seconds,
 };
 use crate::model::{
     ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent, SkippedEntry,
@@ -319,7 +319,9 @@ pub fn extract_zip(
     let mut total_files = 0u64;
     let mut total_bytes = 0u64;
 
-    // Opening an entry checks its password, so a wrong one is found before anything is written.
+    let mut encrypted: Vec<(u64, usize)> = Vec::new();
+
+    // Opening an entry finds a missing password, and most of the wrong ones.
     for i in 0..index_archive.len() {
         ex.cancel.check()?;
         let raw_name = index_archive.by_index_data(i)?.name()?.into_owned();
@@ -334,6 +336,9 @@ pub fn extract_zip(
         }
         total_files += 1;
         total_bytes = total_bytes.saturating_add(entry.size());
+        if entry.encrypted() {
+            encrypted.push((entry.size(), i));
+        }
         let group = *group_of.entry(entry_key(&raw_name)).or_insert(groups.len());
         if group == groups.len() {
             groups.push(Vec::new());
@@ -341,6 +346,7 @@ pub fn extract_zip(
         groups[group].push(i);
     }
 
+    check_password(&mut index_archive, encrypted, password, ex.cancel)?;
     ex.tracker.set_totals(total_files, total_bytes);
     for (raw_name, meta) in dirs {
         ex.dir(&raw_name, meta)?;
@@ -372,6 +378,40 @@ pub fn extract_zip(
             )
             .try_for_each(|result| result)
     })
+}
+
+/// Find a wrong password before anything is written, replaced or asked. The old encryption accepts
+/// one in 256 when an entry is opened, and AES one in 65536. So read the smallest of the
+/// `encrypted` entries, given as size and index, that are enough to be sure.
+fn check_password<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    mut encrypted: Vec<(u64, usize)>,
+    password: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<(), RustyRarError> {
+    encrypted.sort_by_key(|(size, _)| (*size < PASSWORD_CHECK_LEN, *size));
+    let mut checked = 0;
+    let mut buf = [0u8; 16 * 1024];
+    for (size, index) in encrypted {
+        if checked >= PASSWORD_CHECK_LEN {
+            break;
+        }
+        let is_aes = archive.get_aes_verification_key_and_salt(index)?.is_some();
+        let mut entry = open_entry(archive, index, password)?;
+        loop {
+            cancel.check()?;
+            match entry.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                // With AES, damage is far more likely than a wrong password that got this far.
+                Err(e) if is_aes || e.raw_os_error().is_some() => return Err(e.into()),
+                Err(_) => return Err(RustyRarError::InvalidPassword),
+            }
+        }
+        checked = checked.saturating_add(size);
+    }
+    Ok(())
 }
 
 fn open_entry<'a, R: Read + Seek>(

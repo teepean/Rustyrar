@@ -977,6 +977,104 @@ fn a_cut_off_entry_is_never_put_in_place() {
     }
 }
 
+/// Extract into a folder with an older `a` or `b`, without a password and with wrong ones.
+fn assert_password_comes_first(archive: &Path, wrong: usize) {
+    let fx = Fixture::new();
+    fs::create_dir(fx.out()).unwrap();
+    for name in ["a", "b"] {
+        fs::write(fx.out().join(name), "my newer notes").unwrap();
+    }
+    let asked = AtomicU64::new(0);
+    let ask = |_: &Path| {
+        asked.fetch_add(1, Ordering::Relaxed);
+        ConflictChoice::Replace
+    };
+    let passwords = (0..wrong).map(|i| Some(format!("wrong {i}")));
+    for password in std::iter::once(None).chain(passwords) {
+        for handler in [None, Some(&ask as ConflictHandler<'_>)] {
+            let context = format!("{} {password:?} {}", archive.display(), handler.is_some());
+            let error = fx.extract_with(archive, password.as_deref(), handler).unwrap_err();
+            for name in ["a", "b"] {
+                assert_eq!(fx.read(name), "my newer notes", "{context}: {name}, {error:?}");
+            }
+            assert_eq!(fx.names(), ["a", "b"], "{context}");
+            assert_eq!(asked.load(Ordering::Relaxed), 0, "{context}: asked");
+            match password {
+                None => assert!(matches!(error, RustyRarError::PasswordRequired), "{error:?}"),
+                _ => assert!(matches!(error, RustyRarError::InvalidPassword), "{error:?}"),
+            }
+        }
+    }
+    let password = Some("right");
+    fx.extract_with(archive, password, Some(&ask)).unwrap();
+    assert_eq!(asked.load(Ordering::Relaxed), 2);
+    assert_ne!(fx.read("a"), "my newer notes");
+    assert_ne!(fx.read("b"), "my newer notes");
+}
+
+#[test]
+fn a_password_error_comes_before_any_change() {
+    let fx = Fixture::new();
+    let inputs = [fx.write("a", b""), fx.write("b", b"some data")];
+    let zip = fx.pack_own("own.zip", ArchiveFormat::Zip, &inputs, Some("right")).unwrap();
+    assert_password_comes_first(&zip, 3);
+
+    // An entry that needs no password, before the one that does.
+    let mixed = fx.path("mixed.zip");
+    let mut zip = zip::ZipWriter::new(File::create(&mixed).unwrap());
+    zip.start_file("a", SimpleFileOptions::default()).unwrap();
+    zip.write_all(b"open").unwrap();
+    let locked = SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, "right");
+    zip.start_file("b", locked).unwrap();
+    zip.write_all(b"locked").unwrap();
+    zip.finish().unwrap();
+    assert_password_comes_first(&mixed, 3);
+}
+
+#[test]
+fn a_wrong_password_that_the_old_zip_encryption_accepts_changes_nothing() {
+    // One byte checks the password, so one in 256 gets past it.
+    let fx = Fixture::new();
+    fx.write("a", b"open");
+    fx.write("b", b"some data");
+    for args in [&["-q", "t.zip", "a"][..], &["-q", "-P", "right", "t.zip", "b"]] {
+        let tool = Command::new("/usr/bin/zip").args(args).current_dir(fx.tmp.path()).status();
+        assert!(tool.unwrap().success());
+    }
+    assert_password_comes_first(&fx.path("t.zip"), 2000);
+}
+
+#[test]
+fn a_7z_password_error_comes_before_any_change() {
+    let fx = Fixture::new();
+    for (a, b) in [("", "some data"), ("", "x"), ("1", "2"), ("some data", "x")] {
+        let inputs = [fx.write("a", a.as_bytes()), fx.write("b", b.as_bytes())];
+        for level in [CompressionLevel::Store, CompressionLevel::Normal] {
+            let archive = fx.path("own.7z");
+            let mut opts = create_opts(&archive, ArchiveFormat::SevenZ, &inputs, Some("right"));
+            opts.level = level;
+            let mut advanced = rustyrar_core::sevenz_defaults(level, u64::MAX);
+            advanced.encrypt_names = false;
+            opts.advanced = Some(advanced);
+            let tracker = ProgressTracker::noop("create");
+            create_archive(&opts, &tracker, &CancelToken::new()).unwrap();
+            assert_password_comes_first(&archive, 3);
+        }
+    }
+
+    // A block that needs no password, before the one that does.
+    let mixed = fx.path("mixed.7z");
+    let mut writer = sevenz_rust2::ArchiveWriter::create(&mixed).unwrap();
+    writer.set_encrypt_header(false);
+    let entry = sevenz_rust2::ArchiveEntry::new_file;
+    writer.push_archive_entry(entry("a"), Some(&b"open"[..])).unwrap();
+    let aes = sevenz_rust2::encoder_options::AesEncoderOptions::new("right".into());
+    writer.set_content_methods(vec![aes.into(), sevenz_rust2::EncoderMethod::LZMA2.into()]);
+    writer.push_archive_entry(entry("b"), Some(&b"locked"[..])).unwrap();
+    writer.finish().unwrap();
+    assert_password_comes_first(&mixed, 3);
+}
+
 // ---- ZIP ----
 
 #[test]

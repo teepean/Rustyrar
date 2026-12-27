@@ -15,9 +15,9 @@ use crate::formats::sevenz_plan::{
     Block, Order, blocks_at_once, check_advanced, physical_memory, plan_blocks, settings,
 };
 use crate::formats::{
-    InputFile, InputItem, Inputs, ItemKind, add_symlink, build_listing_from_volumes,
-    collect_input_items, format_unix_timestamp, from_windows_time, is_symlink_mode, make_entry,
-    matches_selection, read_link_target, unix_seconds,
+    InputFile, InputItem, Inputs, ItemKind, PASSWORD_CHECK_LEN, add_symlink,
+    build_listing_from_volumes, collect_input_items, format_unix_timestamp, from_windows_time,
+    is_symlink_mode, make_entry, matches_selection, read_link_target, unix_seconds,
 };
 use crate::model::{
     ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent,
@@ -82,9 +82,9 @@ impl<R: Read + Seek> Reader<R> {
         wanted: impl Fn(&Entry) -> bool,
         mut each: impl FnMut(&Entry, &mut dyn Read) -> Result<bool, EachError>,
     ) -> Result<(), RustyRarError> {
-        let Self { archive, source, password } = self;
         let mut next = 0;
-        for index in 0..=archive.blocks.len() {
+        for index in 0..=self.archive.blocks.len() {
+            let archive = &self.archive;
             // Folders and empty files are in no block. They are handled in the order of the
             // archive, as the last entry of a name has to win. A block without files can name an
             // earlier place.
@@ -111,59 +111,122 @@ impl<R: Read + Seek> Reader<R> {
             }
 
             cancel.check()?;
-            let block = BlockDecoder::new(1, index, archive, password, source);
-            let count = block.entry_count();
-            let Some(last) = block.entries().iter().rposition(&wanted) else {
+            let entries = self.block_entries(index);
+            let Some(last) = entries.iter().rposition(&wanted) else {
                 continue;
             };
-            // The library takes only its own error type, and with a password it reports every I/O
-            // error as a wrong password. So errors that do not come from reading the archive are
-            // kept here.
-            let mut failed = None;
+            let first_wanted = entries.iter().position(&wanted).unwrap_or(last);
+            let count = entries.len();
             let mut stopped = false;
-            let mut position = 0;
-            // The entry to name in an error. The decoder can fail before the first one.
-            let mut current = block.entries().iter().position(&wanted).unwrap_or(last);
-            let result = block.for_each_entries(&mut |entry, data| {
-                current = position;
-                let mut one = || -> Result<bool, EachError> {
-                    cancel.check()?;
-                    if wanted(entry) && !each(entry, data)? {
-                        stopped = true;
-                        return Ok(false);
-                    }
-                    // The rest of the block is not needed. If this is its end, the library
-                    // checks that.
-                    if position >= last && position + 1 < count {
-                        return Ok(false);
-                    }
-                    // The next entry starts where this one ends.
-                    skip(data, cancel)?;
-                    Ok(true)
-                };
-                let go_on = one();
-                position += 1;
-                go_on.map_err(|e| match e {
-                    EachError::Reading(e) => e.into(),
-                    EachError::Other(e) => {
-                        failed = Some(e);
-                        io::Error::other("stopped").into()
-                    }
-                })
-            });
-            if let Some(e) = failed {
-                return Err(e);
-            }
-            if let Err(e) = result {
-                // The wrong password gives garbage, which looks like damage.
-                if is_encrypted(&archive.blocks[index]) && !password.is_empty() && is_damage(&e) {
-                    return Err(RustyRarError::InvalidPassword);
+            self.read_block(index, first_wanted, |position, entry, data| {
+                cancel.check()?;
+                if wanted(entry) && !each(entry, data)? {
+                    stopped = true;
+                    return Ok(false);
                 }
-                return Err(reading_error(&e, Some(archive.files[first + current].name())));
-            }
+                // The rest of the block is not needed. If this is its end, the library checks
+                // that.
+                if position >= last && position + 1 < count {
+                    return Ok(false);
+                }
+                // The next entry starts where this one ends.
+                skip(data, cancel)?;
+                Ok(true)
+            })?;
             if stopped {
                 return Ok(());
             }
+        }
+        Ok(())
+    }
+
+    fn block_entries(&self, index: usize) -> &[Entry] {
+        let map = &self.archive.stream_map;
+        let first = map.block_first_file_index[index];
+        let of_block = map.file_block_index[first..].iter().take_while(|b| **b == Some(index));
+        &self.archive.files[first..first + of_block.count()]
+    }
+
+    /// Give the entries of a block with their position to `each`, until it returns `false`. If
+    /// the decoder fails before the first one, the error names the entry at `first_wanted`.
+    fn read_block(
+        &mut self,
+        index: usize,
+        first_wanted: usize,
+        mut each: impl FnMut(usize, &Entry, &mut dyn Read) -> Result<bool, EachError>,
+    ) -> Result<(), RustyRarError> {
+        let Self { archive, source, password } = self;
+        let block = BlockDecoder::new(1, index, archive, password, source);
+        // The library takes only its own error type, and with a password it reports every I/O
+        // error as a wrong password. So errors that do not come from reading the archive are kept
+        // here.
+        let mut failed = None;
+        let mut current = None;
+        let result = block.for_each_entries(&mut |entry, data| {
+            let position = current.map_or(0, |i| i + 1);
+            current = Some(position);
+            each(position, entry, data).map_err(|e| match e {
+                EachError::Reading(e) => e.into(),
+                EachError::Other(e) => {
+                    failed = Some(e);
+                    io::Error::other("stopped").into()
+                }
+            })
+        });
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        result.map(drop).map_err(|e| {
+            // The wrong password gives garbage, which looks like damage.
+            if is_encrypted(&archive.blocks[index]) && !password.is_empty() && is_damage(&e) {
+                return RustyRarError::InvalidPassword;
+            }
+            let first = archive.stream_map.block_first_file_index[index];
+            let name = archive.files[first + current.unwrap_or(first_wanted)].name();
+            reading_error(&e, Some(name))
+        })
+    }
+
+    /// Find a missing or wrong password without giving out any entry. This reads the start of the
+    /// encrypted block with a wanted entry where the least has to be read to be sure, or of
+    /// several if each holds only a few bytes.
+    fn check_password(
+        &mut self,
+        cancel: &CancelToken,
+        wanted: impl Fn(&Entry) -> bool,
+    ) -> Result<(), RustyRarError> {
+        // Whether the block is too short, how much to read, and its index.
+        let mut checks: Vec<(bool, u64, usize)> = Vec::new();
+        for (index, block) in self.archive.blocks.iter().enumerate() {
+            let entries = self.block_entries(index);
+            if !is_encrypted(block) || !entries.iter().any(&wanted) {
+                continue;
+            }
+            if self.password.is_empty() {
+                return Err(RustyRarError::PasswordRequired);
+            }
+            let (mut checked, mut read) = (0u64, 0u64);
+            for entry in entries {
+                if checked >= PASSWORD_CHECK_LEN {
+                    break;
+                }
+                read = read.saturating_add(entry.size);
+                checked = checked.saturating_add(checked_len(entry));
+            }
+            checks.push((checked < PASSWORD_CHECK_LEN, read, index));
+        }
+        checks.sort_unstable();
+
+        let mut checked = 0u64;
+        for (_, _, index) in checks {
+            if checked >= PASSWORD_CHECK_LEN {
+                break;
+            }
+            self.read_block(index, 0, |_, entry, data| {
+                skip(data, cancel)?;
+                checked = checked.saturating_add(checked_len(entry));
+                Ok(checked < PASSWORD_CHECK_LEN)
+            })?;
         }
         Ok(())
     }
@@ -209,6 +272,19 @@ fn copy(
             Err(e) => return Err(EachError::Reading(e)),
         }
     }
+}
+
+/// Whether this is an "anti-item" of 7-Zip, which tells it to delete something.
+///
+/// RustyRAR up to 0.3.1 set the same mark on every normal folder by mistake, but with a date, which
+/// 7-Zip leaves out.
+fn is_delete_mark(entry: &Entry) -> bool {
+    entry.is_anti_item() && !(entry.is_directory() && entry.has_last_modified_date)
+}
+
+/// How much of the entry is covered by a checksum.
+fn checked_len(entry: &Entry) -> u64 {
+    if entry.has_crc { entry.size } else { 0 }
 }
 
 fn is_encrypted(block: &sevenz_rust2::Block) -> bool {
@@ -293,14 +369,20 @@ fn extract_entries<R: Read + Seek>(
         normalize_archive_entry_path(entry.name())
             .is_ok_and(|norm| !norm.is_empty() && matches_selection(&norm, selected))
     };
-    let files = || reader.archive.files.iter().filter(|f| !f.is_directory() && wanted(f));
+    // Nothing may be written, replaced or asked before a password error.
+    reader.check_password(ex.cancel, wanted)?;
+    let is_file = |f: &&Entry| !f.is_directory() && !is_delete_mark(f) && wanted(f);
+    let files = || reader.archive.files.iter().filter(is_file);
     let total_bytes = files().fold(0u64, |sum, f| sum.saturating_add(f.size));
     ex.tracker.set_totals(files().count() as u64, total_bytes);
 
     reader.for_each(ex.cancel, wanted, |entry, mut data| {
         let raw_name = entry.name();
         let meta = entry_meta(entry);
-        if entry.is_directory() {
+        if is_delete_mark(entry) {
+            // 7-Zip would delete the file, and it looks like an empty one.
+            ex.skip(raw_name, "it only marks something to delete, and nothing is deleted")?;
+        } else if entry.is_directory() {
             ex.dir(raw_name, meta)?;
         } else if is_symlink_mode(meta.mode) {
             let target = read_link_target(&mut data).map_err(EachError::Reading)?;
@@ -329,7 +411,7 @@ pub fn test_7z(
 
     reader.for_each(cancel, |_| true, |entry, data| {
         tracker.set_current_file(entry.name());
-        if !entry.is_directory() {
+        if !entry.is_directory() && !is_delete_mark(entry) {
             let mut sink = TrackedWriter::new(io::sink(), tracker, cancel);
             copy(data, |piece| {
                 bytes = bytes.saturating_add(piece.len() as u64);
@@ -365,9 +447,16 @@ pub fn preview_7z(
 
     let wanted = |entry: &Entry| {
         !entry.is_directory()
+            && !is_delete_mark(entry)
             && normalize_archive_entry_path(entry.name()).is_ok_and(|norm| norm == target_norm)
     };
+    // Like when extracting, the last entry of a name wins.
+    let mut left = reader.archive.files.iter().filter(|f| wanted(f)).count();
     reader.for_each(&CancelToken::new(), wanted, |entry, data| {
+        left -= 1;
+        if left > 0 {
+            return Ok(true);
+        }
         let mut buf = Vec::new();
         data.take((max_bytes + 1) as u64).read_to_end(&mut buf).map_err(EachError::Reading)?;
         found = Some(build_preview(&target_norm, &buf, entry.size));
@@ -812,6 +901,22 @@ mod tests {
         let message = result.unwrap_err().to_string();
         assert!(message.contains("needs 4097 MiB of memory"), "{message}");
         assert!(!left);
+    }
+
+    #[test]
+    fn checking_the_password_stops_on_cancel() {
+        let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        let aes = AesEncoderOptions::new("pw".into());
+        writer.set_content_methods(vec![aes.into(), EncoderMethod::COPY.into()]);
+        writer.set_encrypt_header(false);
+        writer.push_archive_entry(Entry::new_file("a"), Some(&b"some data"[..])).unwrap();
+        let source = writer.finish().unwrap();
+        let mut reader = Reader::new(source, Some("pw"), 1 << 30).unwrap();
+        let cancel = CancelToken::new();
+        reader.check_password(&cancel, |_| true).unwrap();
+        cancel.cancel();
+        let result = reader.check_password(&cancel, |_| true);
+        assert!(matches!(result, Err(RustyRarError::Cancelled)), "{result:?}");
     }
 
     #[test]

@@ -3,8 +3,8 @@
 
 use rustyrar_core::{
     ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, ExtractOptions, ExtractTarget,
-    OperationSummary, ProgressTracker, RustyRarError, SevenZAdvanced, create_archive,
-    extract_archive, list_archive, preview_entry, sevenz_defaults, test_archive,
+    OperationSummary, PreviewContent, ProgressTracker, RustyRarError, SevenZAdvanced,
+    create_archive, extract_archive, list_archive, preview_entry, sevenz_defaults, test_archive,
 };
 use sevenz_rust2::{Archive, EncoderMethod, Password};
 use std::collections::BTreeSet;
@@ -498,8 +498,43 @@ fn the_last_entry_of_a_name_wins_also_when_it_is_older_and_empty() {
         }
         writer.finish().unwrap();
         fx.extract(&archive, None, &[]).unwrap();
-        assert_eq!(fs::read(fx.out().join("a")).unwrap(), *contents.last().unwrap());
+        let last = *contents.last().unwrap();
+        assert_eq!(fs::read(fx.out().join("a")).unwrap(), last);
+        let preview = preview_entry(&archive, "a", None).unwrap();
+        let PreviewContent::Text { text, .. } = preview else { panic!("{preview:?}") };
+        assert_eq!(text.as_bytes(), last);
     }
+}
+
+#[test]
+fn a_mark_to_delete_a_file_is_skipped_and_reported() {
+    if !have_7z() {
+        return;
+    }
+    let fx = Fixture::new();
+    for name in ["src/gone", "src/folder/x", "src/keep"] {
+        fx.write(name, b"old");
+    }
+    run_7z(fx.tmp.path(), &["a", "t.7z", "src"]);
+    fs::remove_file(fx.path("src/gone")).unwrap();
+    fs::remove_dir_all(fx.path("src/folder")).unwrap();
+    // An update that holds only what changed.
+    run_7z(fx.tmp.path(), &["u", "t.7z", "src", "-u-", "-up0q3r2x2y2z0w2!update.7z"]);
+    let update = fx.path("update.7z");
+    assert_eq!(header(&update).files.iter().filter(|f| f.is_anti_item()).count(), 3);
+
+    fx.extract(&fx.path("t.7z"), None, &[]).unwrap();
+    let summary = fx.extract(&update, None, &[]).unwrap();
+    for name in ["src/gone", "src/folder/x"] {
+        assert_eq!(fs::read(fx.out().join(name)).unwrap(), b"old", "{name}");
+    }
+    let mut skipped: Vec<_> = summary.skipped.iter().map(|s| s.path.as_str()).collect();
+    skipped.sort();
+    assert_eq!(skipped, ["src/folder", "src/folder/x", "src/gone"]);
+    let reason = "it only marks something to delete, and nothing is deleted";
+    assert!(summary.skipped.iter().all(|s| s.reason == reason), "{:?}", summary.skipped);
+    let res = preview_entry(&update, "src/gone", None);
+    assert!(matches!(res, Err(RustyRarError::EntryNotFound(_))), "{res:?}");
 }
 
 #[test]

@@ -533,6 +533,10 @@ pub(crate) fn add_symlink(
     }
 }
 
+/// How much content has to match its checksums to show that a password is right. The checksum of
+/// a single byte matches by chance for one wrong password in 256.
+pub(crate) const PASSWORD_CHECK_LEN: u64 = 8;
+
 /// 7Z and RAR count time in steps of 100 ns since 1601.
 pub(crate) fn from_windows_time(ticks: u64) -> Option<SystemTime> {
     const UNIX_EPOCH_SECS: u64 = 11_644_473_600;
