@@ -192,6 +192,37 @@ private final class MemoryDefaults: UserDefaults {
         for item in controller.window?.toolbar?.items ?? [] where item.itemIdentifier != .flexibleSpace { XCTAssertFalse(item.label.isEmpty) }
     }
 
+    func testUnsafePaths() async throws {
+        var listing = listing(holiday)
+        listing.unsafeEntries = ["../../x"]
+        listing.unsafeEntryCount = 3
+        let unsafe = listing
+        try await open { unsafe }
+        let row = try XCTUnwrap(rows.firstIndex(of: "notes.txt"))
+        list.selectRowIndexes([row], byExtendingSelection: false)
+        for action in [#selector(ArchiveWindowController.extractHere(_:)), #selector(ArchiveWindowController.extractToFolder(_:)),
+                       #selector(ArchiveWindowController.extractToOther(_:)), #selector(ArchiveWindowController.testArchive(_:)),
+                       #selector(ArchiveWindowController.openSelected(_:)), #selector(ArchiveWindowController.togglePreview(_:))] {
+            XCTAssertFalse(controller.canDo(action), "\(action)")
+        }
+        for id in ["extract", "test"] {
+            XCTAssertEqual(controller.window?.toolbar?.items.first { $0.itemIdentifier.rawValue == id }?.isEnabled, false, id)
+        }
+        XCTAssertNil(controller.list.outlineView(list, pasteboardWriterForItem: list.item(atRow: row)!))
+        // Return and a double-click do nothing either.
+        try press("\r")
+        controller.extractHere(nil)
+        controller.testArchive(nil)
+        try await settle()
+        XCTAssertTrue(queue.jobs.isEmpty)
+        XCTAssertTrue(controller.browser.activities.isEmpty)
+        // Folders open as always.
+        list.selectRowIndexes([0], byExtendingSelection: false)
+        XCTAssertTrue(controller.canDo(#selector(ArchiveWindowController.openSelected(_:))))
+        XCTAssertEqual(unsafeText(1), "1 item has an unsafe path. For safety, nothing can be extracted from this archive.")
+        XCTAssertEqual(unsafeText(3), "3 items have unsafe paths. For safety, nothing can be extracted from this archive.")
+    }
+
     func testDragging() async throws {
         let holiday = holiday, listing = listing(holiday)
         try await open { listing }

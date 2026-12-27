@@ -185,7 +185,7 @@ import SwiftUI
 
     /// Reads new messages aloud, as they do not get the keyboard.
     private func announceNews() {
-        var text = browser.trouble.map(troubleText) ?? browser.message ?? ""
+        var text = browser.trouble.map(troubleText) ?? browser.message ?? (browser.unsafeCount > 0 ? unsafeText(browser.unsafeCount) : "")
         if case .failed(let reason) = browser.state { text = reason }
         guard text != announced else { return }
         announced = text
@@ -297,20 +297,11 @@ import SwiftUI
 
     /// Everything if nothing is selected.
     private func extractSelected(_ target: @escaping @MainActor () async -> ExtractTarget?) {
-        guard browser.isUsable, let window, window.attachedSheet == nil else { return }
+        guard browser.isUsable, window?.attachedSheet == nil else { return }
         let nodes = list.selection
         Task {
-            var isRest = false
-            if nodes.isEmpty, browser.unsafeCount > 0 {
-                let answer = await ask(Question(
-                    title: L("This archive can't be extracted as a whole."),
-                    text: unsafeText(browser.unsafeCount) + " " + L("Do you want to extract the rest?"),
-                    buttons: [L("Extract the Rest")], cancel: L("Cancel")), over: window)
-                guard answer != nil else { return }
-                isRest = true
-            }
             guard let target = await target(), browser.isUsable else { return }
-            queue.add(isRest ? browser.extractionOfTheRest(to: target) : browser.extraction(of: nodes, to: target))
+            queue.add(browser.extraction(of: nodes, to: target))
         }
     }
 
@@ -320,7 +311,7 @@ import SwiftUI
         if browser.unsafeCount > names.count { names.append(fill(L("and %@ more"), (browser.unsafeCount - names.count).formatted())) }
         Task {
             _ = await ask(Question(title: unsafeText(browser.unsafeCount),
-                                   text: L("They would be written outside of the folder that you extract to."),
+                                   text: L("Such an item would be written outside of the folder that you extract to."),
                                    details: names, buttons: [L("OK")]), over: window)
         }
     }
@@ -449,9 +440,9 @@ import SwiftUI
     }
 }
 
-@MainActor private func unsafeText(_ count: Int) -> String {
-    count == 1 ? L("1 item has an unsafe path and can't be extracted.")
-        : fill(L("%@ items have unsafe paths and can't be extracted."), count.formatted())
+@MainActor func unsafeText(_ count: Int) -> String {
+    count == 1 ? L("1 item has an unsafe path. For safety, nothing can be extracted from this archive.")
+        : fill(L("%@ items have unsafe paths. For safety, nothing can be extracted from this archive."), count.formatted())
 }
 
 private func troubleText(_ trouble: ArchiveBrowser.Trouble) -> String {

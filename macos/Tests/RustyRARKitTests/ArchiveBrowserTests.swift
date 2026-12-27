@@ -169,10 +169,35 @@ import XCTest
         await load()
         XCTAssertEqual(browser.unsafeCount, 3)
         XCTAssertEqual(browser.unsafePaths, ["../x"])
-        guard case .extract(let all) = browser.extraction(of: [], to: .here),
-              case .extract(let rest) = browser.extractionOfTheRest(to: .here) else { return XCTFail() }
-        XCTAssertEqual(all.selectedEntries, [])
-        XCTAssertEqual(rest.selectedEntries, ["d", "b"])
+        // The engine refuses everything from it, so nothing is started. Looking around still works.
+        XCTAssertFalse(browser.isUsable)
+        engine.onEntry = { _, _, _, _ in
+            XCTFail("the engine was asked")
+            throw cancelled
+        }
+        let file = try node("b")
+        browser.open(file)
+        browser.preview(file)
+        XCTAssertTrue(browser.activities.isEmpty)
+        XCTAssertEqual(browser.preview, .none)
+        browser.enter(try node("d"))
+        XCTAssertEqual(browser.visible.map(\.name), ["a"])
+    }
+
+    /// Dragged before the archive was replaced by one with unsafe paths.
+    func testAPromiseFromBeforeUnsafeEntries() async throws {
+        await load()
+        let promise = browser.promise(of: try node("c.txt"))
+        engine.onList = { path, _ in
+            var listing = listing(path, entries: [entry("c.txt")])
+            listing.unsafeEntries = ["../x"]
+            return listing
+        }
+        await load()
+        let queue = JobQueue(engine: engine)
+        let error = await promise.keep(at: folder.url.appending(exactName: "copy"), in: queue)
+        XCTAssertNotNil(error)
+        XCTAssertTrue(queue.jobs.isEmpty)
     }
 
     // ---- Changes on the disk ----

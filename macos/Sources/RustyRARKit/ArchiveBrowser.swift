@@ -316,17 +316,17 @@ import Foundation
 
     // ---- Jobs ----
 
-    public var isUsable: Bool { state == .open && trouble == nil }
+    /// Whether anything can be extracted, copied or tested.
+    public var isUsable: Bool { state == .open && trouble == nil && !isRefused }
+
+    /// The engine refuses everything from an archive with an unsafe path, also the harmless entries. This is
+    /// the only condition for that. The text about it is `unsafeText` in the app.
+    private var isRefused: Bool { unsafeCount > 0 }
 
     /// Everything if there are no nodes.
     public func extraction(of nodes: [EntryNode], to target: ExtractTarget) -> JobWork {
         let paths = rows.tree.topmost(nodes).map(rows.tree.path)
         return .extract(ExtractRequest(archivePath: archive, target: target, password: password, selectedEntries: paths))
-    }
-
-    /// All that is listed, for an archive that the engine does not extract as a whole.
-    public func extractionOfTheRest(to target: ExtractTarget) -> JobWork {
-        extraction(of: rows.tree.roots, to: target)
     }
 
     public var test: JobWork { .test(archive, password: Secret(wrappedValue: password)) }
@@ -338,7 +338,7 @@ import Foundation
     }
 
     fileprivate func filled(_ request: DeliverRequest) -> DeliverRequest? {
-        guard trouble == nil else { return nil }
+        guard trouble == nil, !isRefused else { return nil }
         var request = request
         request.password = password
         return request
