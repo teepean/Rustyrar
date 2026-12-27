@@ -325,6 +325,8 @@ pub fn extract_zip(
 
     let mut encrypted: Vec<(u64, usize)> = Vec::new();
     let mut is_refused = false;
+    // Shown from the first requested entry that is encrypted, as opening very many takes a while.
+    let mut phase = None;
 
     // Opening an entry finds a missing password, and most of the wrong ones. Every requested entry
     // is opened, however many refuse, as a later one can prove the password.
@@ -335,6 +337,9 @@ pub fn extract_zip(
         let norm = normalize_archive_entry_path(&raw_name)?;
         if norm.is_empty() || !matches_selection(&norm, selected) {
             continue;
+        }
+        if phase.is_none() && entry.encrypted() && password.is_some() {
+            phase = Some(ex.tracker.enter_phase(ProgressPhase::CheckingPassword));
         }
         let entry = open_entry(&mut index_archive, i, password);
         if matches!(entry, Err(RustyRarError::InvalidPassword)) {
@@ -362,8 +367,8 @@ pub fn extract_zip(
     }
 
     groups.iter_mut().for_each(|group| group.sort_unstable());
-    let (tracker, cancel) = (ex.tracker, ex.cancel);
-    check_password(&mut index_archive, encrypted, is_refused, password, tracker, cancel, u64::MAX)?;
+    check_password(&mut index_archive, encrypted, is_refused, password, ex.cancel, u64::MAX)?;
+    drop(phase);
     ex.tracker.set_totals(total_files, total_bytes);
     for (raw_name, meta) in dirs {
         ex.dir(&raw_name, meta)?;
@@ -411,32 +416,37 @@ pub fn extract_zip(
 /// `encrypted` entries, given as size and index, that are enough to be sure.
 ///
 /// If entries refuse the password, which `is_refused` tells of those that are not in the list, the
-/// error is that of `refusal`. Every entry in the list is opened to find a proof. Only reading one
-/// that refuses then counts for `MAX_REFUSALS`, and after any refusal only so much is read.
+/// error is that of `refusal`. Every entry in the list is opened to find that out, also when no
+/// more is read. Only reading one in vain counts for `MAX_REFUSALS`, and after that only so much
+/// is read.
+///
+/// An AES entry that opens and then has wrong content is damaged, unless it is the one that a
+/// wrong password opens by chance. So it is no answer by itself: if entries refuse the password,
+/// the rule above decides, and only if none does, the error is the damage.
 ///
 /// Returns false if it is not sure: there is too little content, or it is more than `limit` bytes.
+/// The caller shows the phase.
 fn check_password<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     mut encrypted: Vec<(u64, usize)>,
     mut is_refused: bool,
     password: Option<&str>,
-    tracker: &ProgressTracker,
     cancel: &CancelToken,
     limit: u64,
 ) -> Result<bool, RustyRarError> {
-    if encrypted.is_empty() && !is_refused {
-        return Ok(false);
-    }
-    let _phase = tracker.enter_phase(ProgressPhase::CheckingPassword);
     encrypted.sort_by_key(|(size, _)| (*size < PASSWORD_CHECK_LEN, *size));
     let mut checked = 0;
     let mut total = 0;
     let mut buf = [0u8; 16 * 1024];
-    // Entries that opened, and were read before their content refused the password.
+    // Entries that opened, and were read before their content turned out wrong.
     let mut read_in_vain = 0;
+    // What the first AES entry with wrong content gave.
+    let mut damage = None;
+    // Once a limit is reached, the entries are only opened, which is how nearly all of them refuse.
+    let mut may_read = true;
     'entries: for (_, index) in encrypted {
         cancel.check()?;
-        if checked >= PASSWORD_CHECK_LEN || read_in_vain >= MAX_REFUSALS {
+        if checked >= PASSWORD_CHECK_LEN {
             break;
         }
         let is_old = is_old_locked(archive, index)?;
@@ -447,12 +457,15 @@ fn check_password<R: Read + Seek>(
             }
             result => result?,
         };
+        may_read &= read_in_vain < MAX_REFUSALS;
         let mut size = 0;
         loop {
             cancel.check()?;
             // Not by the size in the archive, which can be wrong.
-            if total > limit || is_refused && total > MAX_PASSWORD_CHECK_BYTES {
-                break 'entries;
+            let is_doubted = is_refused || damage.is_some();
+            may_read &= total <= limit && !(is_doubted && total > MAX_PASSWORD_CHECK_BYTES);
+            if !may_read {
+                continue 'entries;
             }
             match entry.read(&mut buf) {
                 Ok(0) => break,
@@ -461,10 +474,13 @@ fn check_password<R: Read + Seek>(
                     total += n as u64;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                // With AES, damage is far more likely than a wrong password that got this far.
-                Err(e) if !is_old || e.raw_os_error().is_some() => return Err(reading_error(e)),
-                Err(_) => {
-                    is_refused = true;
+                Err(e) if e.raw_os_error().is_some() => return Err(reading_error(e)),
+                Err(e) => {
+                    if is_old {
+                        is_refused = true;
+                    } else {
+                        damage.get_or_insert_with(|| reading_error(e));
+                    }
                     read_in_vain += 1;
                     continue 'entries;
                 }
@@ -476,7 +492,10 @@ fn check_password<R: Read + Seek>(
     if is_refused {
         return Err(refusal("ZIP", checked));
     }
-    Ok(checked >= PASSWORD_CHECK_LEN)
+    match damage {
+        Some(damage) => Err(damage),
+        None => Ok(checked >= PASSWORD_CHECK_LEN),
+    }
 }
 
 /// Whether an entry has the old encryption, which does not tell a wrong password from damage.
@@ -582,26 +601,32 @@ fn local_time(date: zip::DateTime) -> Option<SystemTime> {
 }
 
 /// What it means that an entry refuses the password when the whole archive was asked for, and
-/// `verified` bytes before it have matched their checksums.
+/// `verified` bytes before it have matched their checksums. For an AES entry that opened and has
+/// wrong content, `damage` is its error: the answer, unless other entries refuse the password and
+/// none proves it. Then this entry only opened by chance.
 fn refused<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     verified: u64,
+    damage: Option<RustyRarError>,
     password: Option<&str>,
     tracker: &ProgressTracker,
     cancel: &CancelToken,
 ) -> RustyRarError {
     if verified >= PASSWORD_CHECK_LEN {
-        return entry_refused("ZIP");
+        return damage.unwrap_or_else(|| entry_refused("ZIP"));
     }
+    let _phase = tracker.enter_phase(ProgressPhase::CheckingPassword);
     let result = encrypted_files(archive).and_then(|encrypted| {
-        let limit = MAX_PASSWORD_CHECK_BYTES;
-        check_password(archive, encrypted, false, password, tracker, cancel, limit)
+        check_password(archive, encrypted, false, password, cancel, MAX_PASSWORD_CHECK_BYTES)
     });
-    match result {
+    match (result, damage) {
+        // A wrong password, or something else than the archive.
+        (Err(e), _) if !matches!(e, RustyRarError::Damaged(_)) => e,
+        (_, Some(damage)) => damage,
         // The entry is not among the smallest, which prove the password.
-        Ok(true) => entry_refused("ZIP"),
-        Ok(false) => RustyRarError::InvalidPassword,
-        Err(e) => e,
+        (Ok(true), None) => entry_refused("ZIP"),
+        (Ok(false), None) => RustyRarError::InvalidPassword,
+        (Err(e), None) => e,
     }
 }
 
@@ -626,7 +651,7 @@ pub fn test_zip(
         let entry = open_entry(&mut archive, i, password);
         if matches!(entry, Err(RustyRarError::InvalidPassword)) {
             drop(entry);
-            return Err(refused(&mut archive, verified, password, tracker, cancel));
+            return Err(refused(&mut archive, verified, None, password, tracker, cancel));
         }
         let mut entry = entry?;
         let raw_name = entry.name().map_err(zip_error)?.into_owned();
@@ -638,8 +663,9 @@ pub fn test_zip(
             let copied = io::copy(&mut entry, &mut sink).map_err(reading_error);
             drop(entry);
             let copied = match copied {
-                Err(RustyRarError::Damaged(_)) if is_old_locked(&mut archive, i)? => {
-                    return Err(refused(&mut archive, verified, password, tracker, cancel));
+                Err(e @ RustyRarError::Damaged(_)) if encrypted => {
+                    let damage = (!is_old_locked(&mut archive, i)?).then_some(e);
+                    return Err(refused(&mut archive, verified, damage, password, tracker, cancel));
                 }
                 result => result?,
             };
@@ -705,10 +731,10 @@ pub fn preview_zip(
         }
         // The checksum is at the end. Other entries can have another password.
         if buf.len() > max_bytes {
-            let (tracker, cancel) = (ProgressTracker::noop("preview"), CancelToken::new());
+            let cancel = CancelToken::new();
             let entry = vec![(total, i)];
             let limit = MAX_PASSWORD_CHECK_BYTES;
-            if !check_password(&mut archive, entry, false, password, &tracker, &cancel, limit)? {
+            if !check_password(&mut archive, entry, false, password, &cancel, limit)? {
                 return Err(password_unchecked(entry_path));
             }
         }

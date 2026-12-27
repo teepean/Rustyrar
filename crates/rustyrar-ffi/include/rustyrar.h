@@ -74,6 +74,14 @@
  *                      that many refuse before one proves the password, the answer is
  *                      `invalid_password`, as it is without a proof. Then another password or
  *                      fewer entries can help.
+ *                      A wrong password gives `damaged` only by a chance that nothing else in the
+ *                      request can correct. One wrong password in 65536 opens an entry of a ZIP with
+ *                      AES, whose content then looks damaged. If other requested entries refuse the
+ *                      password, it is `invalid_password` all the same, but not for a preview or for
+ *                      that entry alone. The first of the encrypted names of an older RAR is accepted
+ *                      as rarely, and what follows looks damaged. A RAR 5 entry without the value
+ *                      that checks its password, which RAR itself writes, is always `damaged` with a
+ *                      wrong one.
  *   cancelled          The job was cancelled.
  *   already_exists     A file is in the way, `overwrite` is false and nobody could be asked. For
  *                      `create` it can also be a volume of an older archive.

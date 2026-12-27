@@ -1437,6 +1437,191 @@ fn damage_in_an_open_entry_of_a_zip_is_damage() {
     }
 }
 
+fn hmac_sha1(key: &[u8], parts: &[&[u8]]) -> [u8; 20] {
+    use sha1::{Digest, Sha1};
+    let mut block = [0u8; 64];
+    block[..key.len()].copy_from_slice(key);
+    let mut inner = Sha1::new();
+    inner.update(block.map(|byte| byte ^ 0x36));
+    parts.iter().for_each(|part| inner.update(part));
+    let mut outer = Sha1::new();
+    outer.update(block.map(|byte| byte ^ 0x5c));
+    outer.update(inner.finalize());
+    outer.finalize().into()
+}
+
+/// The two bytes with which a ZIP entry with AES-256 checks a password before it reads anything:
+/// bytes 64 and 65 of PBKDF2 with HMAC-SHA1 and 1000 rounds.
+fn aes_zip_check(password: &str, salt: &[u8]) -> [u8; 2] {
+    // The fourth block of 20 bytes holds them.
+    let mut last = hmac_sha1(password.as_bytes(), &[salt, &4u32.to_be_bytes()]);
+    let mut block = last;
+    for _ in 1..1000 {
+        last = hmac_sha1(password.as_bytes(), &[&last]);
+        block.iter_mut().zip(last).for_each(|(byte, last)| *byte ^= last);
+    }
+    [block[4], block[5]]
+}
+
+/// Where the data of the entry `name` starts in a ZIP. With AES-256 that is a salt of 16 bytes, the
+/// two bytes of `aes_zip_check` and then the content.
+fn zip_data_start(bytes: &[u8], name: &str) -> usize {
+    let len = |at: usize| usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+    let is_header = |at: &usize| {
+        bytes[*at..].starts_with(b"PK\x03\x04")
+            && len(at + 26) == name.len()
+            && bytes[at + 30..].starts_with(name.as_bytes())
+    };
+    let at = (0..bytes.len() - 30).find(is_header).unwrap();
+    at + 30 + name.len() + len(at + 28)
+}
+
+/// An ordinary ZIP with AES: `count` entries `f00` and so on with the password "right".
+fn aes_zip(count: usize) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    for i in 0..count {
+        let options = SimpleFileOptions::default();
+        let options = options.with_aes_encryption(zip::AesMode::Aes256, "right");
+        zip.start_file(format!("f{i:02}"), options).unwrap();
+        zip.write_all(b"some ordinary content of a file").unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// Make the entry `name` accept `password` when it is opened, as one in 65536 does by chance. Its
+/// content then does not fit.
+fn accept_by_chance(bytes: &mut [u8], name: &str, password: &str) {
+    let salt = zip_data_start(bytes, name);
+    let check = aes_zip_check("right", &bytes[salt..salt + 16]);
+    assert_eq!(bytes[salt + 16..salt + 18], check, "the entry is not as expected");
+    let check = aes_zip_check(password, &bytes[salt..salt + 16]);
+    bytes[salt + 16..salt + 18].copy_from_slice(&check);
+}
+
+/// A wrong password opens one AES entry in 65536, and then its content looks damaged. The other
+/// entries still show that the password is wrong.
+#[test]
+fn a_wrong_password_that_an_aes_entry_accepts_is_still_wrong() {
+    const COUNT: usize = 40;
+    let fx = Fixture::new();
+    let plain = aes_zip(COUNT);
+    for place in [0, COUNT / 2, COUNT - 1] {
+        let name = format!("f{place:02}");
+        let mut lucky = plain.clone();
+        accept_by_chance(&mut lucky, &name, "wrong");
+        // The same with another entry that is really damaged, before or after it.
+        let mut damaged = lucky.clone();
+        let other = format!("f{:02}", (place + COUNT / 2 + 3) % COUNT);
+        damaged[zip_data_start(&plain, &other) + 20] ^= 1;
+        for (kind, bytes) in [("lucky", &lucky), ("damaged", &damaged)] {
+            let archive = fx.write(&format!("{kind}-{place}.zip"), bytes);
+            let mut zip = zip::ZipArchive::new(File::open(&archive).unwrap()).unwrap();
+            assert!(zip.by_index_decrypt(place, b"wrong").is_ok(), "{kind} {place}");
+            assert!(zip.by_index_decrypt((place + 1) % COUNT, b"wrong").is_err());
+
+            assert_test(&archive, "wrong", is_wrong_password);
+            let (result, names) = extract_some(&archive, "wrong", &[]);
+            assert!(result.as_ref().is_err_and(is_wrong_password), "{kind} {place}: {result:?}");
+            assert!(names.is_empty(), "{kind} {place}: {names:?}");
+            // With one other entry that refuses it, too.
+            let selected = [name.clone(), format!("f{:02}", (place + 1) % COUNT)];
+            let (result, names) = extract_some(&archive, "wrong", &selected);
+            assert!(result.as_ref().is_err_and(is_wrong_password), "{kind} {place}: {result:?}");
+            assert!(names.is_empty(), "{kind} {place}: {names:?}");
+            // Alone, nothing tells it from damage. `rustyrar.h` names this limit.
+            assert_alone(&archive, &name, "wrong", is_damage);
+        }
+
+        // Real damage with the right password is damage, wherever it is.
+        let mut damaged = plain.clone();
+        damaged[zip_data_start(&plain, &name) + 20] ^= 1;
+        let archive = fx.write(&format!("only-damaged-{place}.zip"), &damaged);
+        assert_test(&archive, "right", is_damage);
+        let (result, _) = extract_some(&archive, "right", &[]);
+        assert!(result.as_ref().is_err_and(is_damage), "{place}: {result:?}");
+        assert_alone(&archive, &name, "right", is_damage);
+        assert_error(&archive, &name, "wrong", is_wrong_password);
+    }
+
+    // The entry that was really damaged is read first, as it is the smallest. Nothing is written.
+    let mut zip = zip::ZipWriter::new(File::create(fx.path("small.zip")).unwrap());
+    for (name, content) in [("large", &b"some ordinary content"[..]), ("small", b"little")] {
+        let options = SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)
+            .with_aes_encryption(zip::AesMode::Aes256, "right");
+        zip.start_file(name, options).unwrap();
+        zip.write_all(content).unwrap();
+    }
+    zip.finish().unwrap();
+    let mut bytes = fs::read(fx.path("small.zip")).unwrap();
+    let at = zip_data_start(&bytes, "small") + 20;
+    bytes[at] ^= 1;
+    let archive = fx.write("small-damaged.zip", &bytes);
+    assert_test(&archive, "right", is_damage);
+    let (result, names) = extract_some(&archive, "right", &[]);
+    assert!(result.as_ref().is_err_and(is_damage), "{result:?}");
+    assert!(names.is_empty(), "{names:?}");
+    assert_error(&archive, "small", "wrong", is_wrong_password);
+}
+
+/// Many wrong passwords for ordinary archives. With the old encryption one entry in 256 opens for
+/// each, with AES one in 65536.
+#[test]
+fn no_wrong_password_for_an_ordinary_zip_looks_like_damage() {
+    let fx = Fixture::new();
+    for i in 0..30 {
+        add_to_old_zip(&fx, "old.zip", &format!("f{i:02}"), "right");
+    }
+    let old = fx.path("old.zip");
+    // Making the key for AES is slow in a test build, so that archive gets fewer of them. There the
+    // case itself is in `a_wrong_password_that_an_aes_entry_accepts_is_still_wrong`.
+    let aes = fx.write("aes.zip", &aes_zip(20));
+    let next = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= 600 {
+                        break;
+                    }
+                    let password = format!("wrong {i}");
+                    for archive in [&old, &aes] {
+                        if archive == &aes && i >= 100 {
+                            continue;
+                        }
+                        assert_test(archive, &password, is_wrong_password);
+                        let (result, names) = extract_some(archive, &password, &[]);
+                        assert!(result.as_ref().is_err_and(is_wrong_password), "{i}: {result:?}");
+                        assert!(names.is_empty(), "{i}: {names:?}");
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Opening very many entries takes a while, as each needs a key. So the phase is shown before that.
+#[test]
+fn the_password_phase_of_a_zip_starts_before_its_entries_are_opened() {
+    let fx = Fixture::new();
+    let archive = fx.write("t.zip", &aes_zip(60));
+    let shown = Arc::new(Mutex::new(None));
+    let seen = shown.clone();
+    let tracker = ProgressTracker::new("extract", 0, 0, move |event| {
+        if event.phase == Some(ProgressPhase::CheckingPassword) {
+            seen.lock().unwrap().get_or_insert_with(std::time::Instant::now);
+        }
+    });
+    let start = std::time::Instant::now();
+    let opts = fx.opts(&archive, Some("wrong"));
+    let result = extract_archive_with(&opts, 1, &tracker, &CancelToken::new(), None);
+    let (whole, shown) = (start.elapsed(), shown.lock().unwrap().unwrap().elapsed());
+    assert!(matches!(result, Err(RustyRarError::InvalidPassword)), "{result:?}");
+    // Nearly all of the time goes into the keys.
+    assert!(shown * 2 > whole, "shown for {shown:?} of {whole:?}");
+}
+
 /// With AES the password was checked on its own, so a wrong checksum is damage.
 #[test]
 fn damage_in_an_aes_entry_is_damage() {
