@@ -58,70 +58,57 @@ func problem(withFolder folder: URL) -> String? {
 func freeSpace(at folder: URL) -> UInt64? {
     let keys: Set<URLResourceKey> = [.volumeAvailableCapacityKey, .volumeAvailableCapacityForImportantUsageKey]
     guard let values = try? closestExisting(folder).resourceValues(forKeys: keys) else { return nil }
-    // The second counts what macOS can clear away, but is 0 on many external disks.
-    let free = max(Int64(values.volumeAvailableCapacity ?? 0), values.volumeAvailableCapacityForImportantUsage ?? 0)
-    return free > 0 ? UInt64(free) : nil
+    return freeSpace(plain: values.volumeAvailableCapacity, important: values.volumeAvailableCapacityForImportantUsage)
 }
 
-/// A name for a new archive that nothing else has. An empty file holds it until the engine puts the
-/// archive there, because the engine itself would replace a file that came in between.
+/// The second value counts what macOS can clear away, but is 0 on many external disks.
+func freeSpace(plain: Int?, important: Int64?) -> UInt64? {
+    [plain.map(Int64.init), important].compactMap { $0 }.max().map { UInt64(max($0, 0)) }
+}
+
+/// The first free name for a new archive: `wanted`, or that with a number. Names in `taken` count as
+/// not free. The engine looks again when it puts the archive in place, and never replaces anything.
 ///
-/// The volumes of a split archive are only looked for: the engine has no way to hold their names.
-struct ReservedOutput: Sendable {
-    private(set) var url: URL
-    private var placeholder: stat?
-    private var newFolders: [URL] = []
-
-    /// Takes `wanted`, or the next free name with a number. Makes the folder if it is missing.
-    init(_ wanted: URL, split: Bool) throws {
-        let folder = wanted.deletingLastPathComponent()
-        let name = wanted.lastPathComponent
-        url = wanted
-        do {
-            try makeFolder(folder)
-            if split {
-                let names = try FileManager.default.contentsOfDirectory(atPath: folder.exactPath)
-                url = uniqueURL(in: folder, name: name) { file in
-                    names.contains { isVolume($0, of: file.lastPathComponent) }
-                }
-                return
-            }
-            var taken: Set<String> = []
-            while true {
-                url = uniqueURL(in: folder, name: name) { file in
-                    var info = stat()
-                    return taken.contains(file.exactPath) || lstat(file.exactPath, &info) == 0
-                }
-                let file = open(url.exactPath, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o666)
-                if file >= 0 {
-                    var info = stat()
-                    fstat(file, &info)
-                    close(file)
-                    placeholder = info
-                    return
-                }
-                guard errno == EEXIST else { throw diskError() }
-                taken.insert(url.exactPath)
-            }
-        } catch {
-            release()
-            throw error
-        }
+/// This follows the engine's rules for the names of volumes.
+func freeOutput(_ wanted: URL, split: Bool, taken: Set<String>) -> URL {
+    let folder = wanted.deletingLastPathComponent()
+    var name = wanted.lastPathComponent
+    guard split else {
+        return uniqueURL(in: folder, name: name) { taken.contains($0.exactPath) || exists($0) }
     }
-
-    /// Call when no archive was made. Leaves everything that is not from here.
-    func release() {
-        var now = stat()
-        if let placeholder, lstat(url.exactPath, &now) == 0, now.st_size == 0,
-           now.st_ino == placeholder.st_ino, now.st_dev == placeholder.st_dev {
-            unlink(url.exactPath)
-        }
-        // Only empty ones can be removed like this.
-        newFolders.reversed().forEach { rmdir($0.exactPath) }
+    while let (archive, number) = volume(name), number == 1 { name = archive }
+    // One that can't be listed is left to the engine.
+    let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.exactPath)) ?? []
+    let archives = Set(names.compactMap { volume($0)?.archive.lowercased() })
+    return uniqueURL(in: folder, name: name) { file in
+        taken.contains(file.exactPath) || archives.contains(file.lastPathComponent.lowercased())
+            || exists(URL(exactPath: file.exactPath + ".001"))
     }
+}
 
-    /// Not with `FileManager`, which would change the bytes of the name.
-    private mutating func makeFolder(_ folder: URL) throws {
+/// `a.7z.001` is volume 1 of `a.7z`.
+private func volume(_ name: String) -> (archive: String, number: Int)? {
+    let parts = name.unicodeScalars.split(separator: ".", omittingEmptySubsequences: false)
+    guard let digits = parts.last, parts.count > 1, (3...6).contains(digits.count),
+          digits.allSatisfy({ ("0"..."9").contains($0) }), let number = Int(String(digits)), number > 0
+    else { return nil }
+    let archive = String(name.unicodeScalars.dropLast(digits.count + 1))
+    return archive.isEmpty ? nil : (archive, number)
+}
+
+/// Also true for a link that leads nowhere.
+private func exists(_ file: URL) -> Bool {
+    var info = stat()
+    return lstat(file.exactPath, &info) == 0
+}
+
+/// Folders made for a new archive, to remove them again if there will be none.
+struct NewFolders: Sendable {
+    private var made: [URL] = []
+
+    /// Makes this folder and those above it that are missing. Not with `FileManager`, which would
+    /// change the bytes of the names.
+    init(_ folder: URL) throws {
         var missing: [URL] = []
         let existing = closestExisting(folder)
         var next = folder
@@ -131,21 +118,32 @@ struct ReservedOutput: Sendable {
         }
         for folder in missing.reversed() {
             if mkdir(folder.exactPath, 0o777) == 0 {
-                newFolders.append(folder)
+                made.append(folder)
             } else if errno != EEXIST {
-                throw diskError()
+                let reason = String(cString: strerror(errno))
+                remove()
+                throw EngineError(code: "io", message: reason)
             }
         }
     }
+
+    /// Only those that are empty.
+    func remove() {
+        made.reversed().forEach { rmdir($0.exactPath) }
+    }
 }
 
-private func diskError() -> EngineError {
-    EngineError(code: "io", message: String(cString: strerror(errno)))
-}
-
-/// `a.7z.001` is a volume of `a.7z`.
-private func isVolume(_ file: String, of archive: String) -> Bool {
-    let file = file.lowercased(), start = archive.lowercased() + "."
-    let number = file.dropFirst(start.count)
-    return file.hasPrefix(start) && !number.isEmpty && number.allSatisfy { ("0"..."9").contains($0) }
+/// Deletes an archive that was just made, with all its volumes.
+func deleteArchive(_ summary: OperationSummary, split: Bool) {
+    let first = summary.outputPath
+    guard split, let (archive, _) = volume(first.lastPathComponent) else {
+        unlink(first.exactPath)
+        return
+    }
+    let folder = first.deletingLastPathComponent()
+    for number in 1...max(summary.volumeCount, 1) {
+        let digits = String(number)
+        let suffix = String(repeating: "0", count: max(3 - digits.count, 0)) + digits
+        unlink(folder.appending(exactName: archive + "." + suffix).exactPath)
+    }
 }

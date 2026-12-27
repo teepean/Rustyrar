@@ -171,7 +171,7 @@ final class MenuModelTests: XCTestCase {
         let cases = try JSONDecoder().decode([[String]].self, from: Data(contentsOf: fixture))
         XCTAssertFalse(cases.isEmpty)
         for pair in cases {
-            let found = archiveFolderStem(file("/a/\(pair[0])"))
+            let found = archiveFolderStem(URL(exactPath: "/a/\(pair[0])"))
             XCTAssertEqual(Array(found.utf8), Array(pair[1].utf8), "\(pair[0].debugDescription): \(found.debugDescription)")
         }
         XCTAssertTrue(titles(menu([file("/a/...zip")])).contains("Extract to \"archive/\""))

@@ -148,25 +148,27 @@ final class RequestHandlerTests: XCTestCase {
         guard case .done = queue.jobs[1].state else { return XCTFail() }
     }
 
-    /// From the request to the names on the disk, with the real engine.
+    /// From the request to the names on the disk, with the real engine: create, list, test, extract.
     func testNamesKeepTheirBytes() async throws {
-        queue = JobQueue(engine: RustEngine())
-        for (number, letter) in ["\u{E4}", "a\u{308}"].enumerated() {
+        let engine = RustEngine()
+        queue = JobQueue(engine: engine)
+        for (number, letter) in ["\u{E4}", "a\u{308}", "\u{5BB6}"].enumerated() {
             let parent = folder.folder("\(number)")
-            let file = parent.appending(exactName: "\(letter)1.txt")
-            XCTAssertGreaterThanOrEqual(close(open(file.exactPath, O_CREAT | O_WRONLY, 0o644)), 0)
+            let file = parent.appending(exactName: "\(letter).txt")
+            XCTAssertEqual(close(open(file.exactPath, O_CREAT | O_WRONLY, 0o644)), 0)
             await send(.add7z, [file])
             await queue.waitUntilFinished()
-            let archive = parent.appending(exactName: "\(letter)1.7z")
+            let archive = parent.appending(exactName: "\(letter).7z")
+            let entries = try await engine.list(archive, password: nil).entries
+            XCTAssertEqual(entries.map { Array($0.path.utf8) }, [Array("\(letter).txt".utf8)])
+            await send(.test, [archive])
             await send(.extractToFolder, [archive])
             await queue.waitUntilFinished()
             for job in queue.jobs { guard case .done = job.state else { return XCTFail("\(job.state)") } }
-            let names = folder.names(in: parent).map { Array($0.utf8) }
-            for name in ["\(letter)1", "\(letter)1.7z", "\(letter)1.txt"] {
-                XCTAssertTrue(names.contains(Array(name.utf8)), name)
-            }
-            let inside = folder.names(in: parent.appending(exactName: "\(letter)1"))
-            XCTAssertEqual(inside.map { Array($0.utf8) }, [Array("\(letter)1.txt".utf8)])
+            XCTAssertEqual(Set(folder.names(in: parent).map { Array($0.utf8) }),
+                           Set(["\(letter)", "\(letter).7z", "\(letter).txt"].map { Array($0.utf8) }))
+            let inside = folder.names(in: parent.appending(exactName: letter))
+            XCTAssertEqual(inside.map { Array($0.utf8) }, [Array("\(letter).txt".utf8)])
         }
     }
 

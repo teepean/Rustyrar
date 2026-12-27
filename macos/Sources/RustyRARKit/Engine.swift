@@ -25,7 +25,7 @@ public protocol ArchiveEngine: Sendable {
     /// `conflict` may block. The extraction waits for it, also when it is cancelled.
     func extract(_ request: ExtractRequest, job: EngineJob, progress: @escaping @Sendable (ProgressEvent) -> Void,
                  conflict: @escaping @Sendable (URL) -> ConflictChoice) async throws -> OperationSummary
-    /// Replaces an older file at the output path.
+    /// Replaces an older file at the output path only if the request says so.
     func create(_ request: CreateRequest, job: EngineJob,
                 progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> OperationSummary
     func test(_ path: URL, password: String?, job: EngineJob,

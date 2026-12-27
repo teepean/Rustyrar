@@ -32,11 +32,11 @@ final class EngineTests: XCTestCase {
             try FileHandle(fileDescriptor: descriptor, closeOnDealloc: true).write(contentsOf: Data(letter.utf8))
 
             let events = Shared<[ProgressEvent]>([])
-            let request = CreateRequest(inputs: [source], outputPath: folder.url.appending(exactName: "\(letter)\(number).7z"),
+            let request = CreateRequest(inputs: [source], outputPath: folder.url.appending(exactName: "\(number)\(letter).7z"),
                                         format: .sevenZ, password: "s\u{E4}")
             let created = try await engine.create(request, job: EngineJob(), progress: { event in events.change { $0.append(event) } })
             XCTAssertEqual(events.value.last?.operation, "create")
-            XCTAssertTrue(folder.names.contains { Array($0.utf8) == Array("\(letter)\(number).7z".utf8) })
+            XCTAssertTrue(folder.names.contains { Array($0.utf8) == Array("\(number)\(letter).7z".utf8) })
 
             let archive = created.outputPath
             let listing = try await engine.list(archive, password: "s\u{E4}")

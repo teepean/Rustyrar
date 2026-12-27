@@ -35,7 +35,8 @@ func archiveFolderStem(_ url: URL) -> String {
             stem = name
         }
     }
-    return ["", ".", ".."].contains(stem) || stem.utf8.contains(UInt8(ascii: "/")) ? "archive" : stem
+    let isHidden = stem.unicodeScalars.allSatisfy { $0 == "." || $0 == " " }
+    return isHidden || stem.utf8.contains(UInt8(ascii: "/")) ? "archive" : stem
 }
 
 /// `a.7z.001` is `a.7z`; `a.part2.rar` and `a.r00` are `a.rar`.

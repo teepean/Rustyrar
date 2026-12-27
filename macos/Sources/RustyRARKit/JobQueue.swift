@@ -81,8 +81,8 @@ import Foundation
         if let running, running.id == id {
             cancel(running)
         } else {
-            change(id) { if $0.state == .waiting { $0.state = .cancelled } }
-            forgetOld()
+            guard jobs.contains(where: { $0.id == id && $0.state == .waiting }) else { return }
+            finish(id, .cancelled)
         }
     }
 
@@ -90,10 +90,7 @@ import Foundation
     public func cancelAll() async {
         // Again if a job was added in the meantime.
         while true {
-            for index in jobs.indices where jobs[index].state == .waiting {
-                jobs[index].state = .cancelled
-            }
-            forgetOld()
+            for job in jobs where job.state == .waiting { finish(job.id, .cancelled) }
             guard let running else { return }
             cancel(running)
             await running.task?.value
@@ -110,6 +107,16 @@ import Foundation
 
     private func change(_ id: Job.ID, _ change: (inout Job) -> Void) {
         if let index = jobs.lastIndex(where: { $0.id == id }) { change(&jobs[index]) }
+    }
+
+    private func finish(_ id: Job.ID, _ state: State, _ result: JobResult? = nil) {
+        change(id) { job in
+            job.work.forgetPassword()
+            job.result = result
+            job.skipped = result?.summary?.skipped ?? []
+            job.state = state
+        }
+        forgetOld()
     }
 
     private func forgetOld() {
@@ -134,20 +141,13 @@ import Foundation
     private func run(_ work: JobWork, _ running: Running) async {
         do {
             let result = try await perform(work, running)
-            change(running.id) { job in
-                job.result = result
-                job.skipped = result.summary?.skipped ?? []
-                job.state = .done(result.userText)
-            }
-            if case .create(_, thenEmail: true) = work, let summary = result.summary, !running.isCancelled {
-                email(summary)
-            }
+            finish(running.id, .done(result.userText), result)
+            if case .create(_, thenEmail: true) = work, let summary = result.summary { email(summary) }
         } catch {
             let isCancelled = running.isCancelled || error is CancellationError || (error as? EngineError)?.code == "cancelled"
-            change(running.id) { $0.state = isCancelled ? .cancelled : .failed(error.localizedDescription) }
+            finish(running.id, isCancelled ? .cancelled : .failed(error.localizedDescription))
         }
         self.running = nil
-        forgetOld()
         startNext()
     }
 
@@ -165,9 +165,9 @@ import Foundation
         case .extract(let request):
             try await check([request.archivePath], running)
             return .extracted(try await extract(request, running, progress))
-        case .create(let request, _):
+        case .create(let request, let thenEmail):
             try await check(request.inputs, running)
-            return .created(try await create(request, running, progress))
+            return .created(try await create(request, thenEmail, running, progress))
         case .test(let archive):
             try await check([archive], running)
             var password: String?
@@ -235,19 +235,36 @@ import Foundation
         }
     }
 
-    private func create(_ request: CreateRequest, _ running: Running,
+    private func create(_ request: CreateRequest, _ thenEmail: Bool, _ running: Running,
                         _ progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> OperationSummary {
         var request = request
         let name = request.outputPath.lastPathComponent
         let folder = try await writableFolder(request.outputPath.deletingLastPathComponent(), running) { $0 }
         let split = request.volumeSize != nil
-        let output = try await onDisk { try ReservedOutput(folder.appending(exactName: name), split: split) }
+        let newFolders = try await onDisk { try NewFolders(folder) }
         do {
-            try stopIfCancelled(running)
-            request.outputPath = output.url
-            return try await engine.create(request, job: running.engineJob, progress: progress)
+            request.overwrite = false
+            var taken: Set<String> = []
+            while true {
+                request.outputPath = try await onDisk { [taken] in
+                    freeOutput(folder.appending(exactName: name), split: split, taken: taken)
+                }
+                try stopIfCancelled(running)
+                do {
+                    let summary = try await engine.create(request, job: running.engineJob, progress: progress)
+                    // Too late to stop it, but nobody will send it or look for it in a temporary folder.
+                    if thenEmail, running.isCancelled {
+                        try await onDisk { deleteArchive(summary, split: split) }
+                        throw CancellationError()
+                    }
+                    return summary
+                } catch let error as EngineError where error.code == "already_exists" {
+                    // Taken in the meantime.
+                    taken.insert(request.outputPath.exactPath)
+                }
+            }
         } catch {
-            try await onDisk { output.release() }
+            try await onDisk { newFolders.remove() }
             throw error
         }
     }

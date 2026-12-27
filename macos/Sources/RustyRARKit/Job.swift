@@ -9,6 +9,20 @@ public enum JobWork: Equatable, Sendable {
     case checksum([URL], [ChecksumKind])
 }
 
+extension JobWork {
+    mutating func forgetPassword() {
+        switch self {
+        case .extract(var request):
+            request.password = nil
+            self = .extract(request)
+        case .create(var request, let thenEmail):
+            request.password = nil
+            self = .create(request, thenEmail: thenEmail)
+        case .test, .checksum: break
+        }
+    }
+}
+
 public enum JobResult: Equatable, Sendable {
     case extracted(OperationSummary)
     case created(OperationSummary)
@@ -18,7 +32,8 @@ public enum JobResult: Equatable, Sendable {
 
 public struct Job: Identifiable, Sendable {
     public let id = UUID()
-    public let work: JobWork
+    /// Without its password when the job has finished.
+    public internal(set) var work: JobWork
     public internal(set) var state = JobQueue.State.waiting
     public internal(set) var progress: ProgressEvent?
     /// What was left out or altered.

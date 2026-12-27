@@ -158,6 +158,58 @@ final class JobQueueTests: XCTestCase {
         guard case .done = queue.jobs[0].state else { return XCTFail() }
     }
 
+    /// The answer comes while the job is paused, and the work then waits.
+    func testPauseWhileAQuestionIsOpen() async throws {
+        let archive = folder.url.appending(exactName: "a.zip")
+        _ = try await RustEngine().create(CreateRequest(inputs: [try folder.file("a.txt")], outputPath: archive, format: .zip,
+                                                        password: "p"), job: EngineJob(), progress: { _ in })
+        let asked = Signal(), go = Signal()
+        prompter.onPassword = { _ in asked.set(); await go.wait(); return "p" }
+        queue = makeQueue(RustEngine())
+        queue.add(extraction(archive))
+        let id = queue.jobs[0].id
+        await asked.wait()
+        queue.pause(id)
+        go.set()
+        await queue.wait { $0[0].progress?.paused == true }
+        XCTAssertEqual(queue.jobs[0].state, .paused)
+        queue.resume(id)
+        await queue.waitUntilFinished()
+        guard case .done = queue.jobs[0].state else { return XCTFail("\(queue.jobs[0].state)") }
+        XCTAssertEqual(read(folder.url.appending(exactName: "a").appending(exactName: "a.txt")), "hello")
+    }
+
+    func testCancelAllOnAPausedJob() async throws {
+        let work = try creation()
+        queue = makeQueue(RustEngine())
+        queue.add(work)
+        queue.pause(queue.jobs[0].id)
+        await queue.wait { $0[0].progress?.paused == true }
+        await queue.cancelAll()
+        XCTAssertEqual(queue.jobs[0].state, .cancelled)
+        XCTAssertEqual(folder.names, ["input"])
+    }
+
+    func testWithoutAPrompterAQuestionCancels() async throws {
+        let archive = try folder.file("a.zip")
+        queue.prompter = nil
+        let choice = Shared<ConflictChoice?>(nil)
+        engine.onExtract = { request, call in
+            let answer = call.conflict(request.archivePath)
+            choice.change { $0 = answer }
+            // The engine would notice the cancel now.
+            call.cancelled.wait()
+            throw cancelled
+        }
+        queue.add(extraction(archive))
+        await queue.waitUntilFinished()
+        XCTAssertEqual(choice.value, .skip)
+        engine.onList = { _, _ in throw passwordRequired }
+        queue.add(extraction(archive))
+        await queue.waitUntilFinished()
+        XCTAssertEqual(queue.jobs.map(\.state), [.cancelled, .cancelled])
+    }
+
     func testFinishedJobsDoNotPileUp() async throws {
         let archive = try folder.file("a")
         (0..<(JobQueue.finishedLimit + 20)).forEach { _ in queue.add(.test(archive)) }
@@ -214,6 +266,31 @@ final class JobQueueTests: XCTestCase {
         await queue.waitUntilFinished()
         XCTAssertEqual(prompter.asked, ["password", "wrong password", "password", "wrong password"])
         for job in queue.jobs { guard case .done = job.state else { return XCTFail("\(job.state)") } }
+    }
+
+    /// The old encryption of ZIP lets one wrong password in 256 through its first check, like an
+    /// older RAR does with all of them. That must still be a question, not a damaged archive.
+    func testTestAsksAgainWithOldEncryption() async throws {
+        try folder.file("a.txt", noise(1000))
+        let archive = folder.url.appending(exactName: "old.zip")
+        let zip = Process()
+        zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        zip.arguments = ["-q", "-j", "-P", "right", archive.exactPath, folder.url.exactPath + "/a.txt"]
+        try zip.run()
+        zip.waitUntilExit()
+        XCTAssertEqual(zip.terminationStatus, 0)
+
+        var tries = 0
+        prompter.onPassword = { wrong in
+            XCTAssertEqual(wrong, tries > 0)
+            tries += 1
+            return tries > 600 ? "right" : "wrong\(tries)"
+        }
+        queue = makeQueue(RustEngine())
+        queue.add(.test(archive))
+        await queue.waitUntilFinished()
+        XCTAssertEqual(tries, 601)
+        XCTAssertEqual(queue.jobs[0].state, .done("No problems were found."))
     }
 
     func testCancelAtPasswordLeavesNothing() async throws {
@@ -354,6 +431,8 @@ final class JobQueueTests: XCTestCase {
         // 10 GB is not over 10 GB.
         found = await warning(total: 10_000_000_000, free: .max)
         XCTAssertNil(found)
+        found = await warning(total: 1000, free: 0)
+        XCTAssertEqual(found, .lowSpace(needed: 1000, free: 0))
         // Unknown sizes.
         found = await warning(total: 0, free: 0)
         XCTAssertNil(found)
@@ -416,28 +495,70 @@ final class JobQueueTests: XCTestCase {
         XCTAssertEqual(made.outputPath.lastPathComponent, "new 4.7z")
     }
 
-    /// Many at once, so that names are taken between looking and creating.
-    func testReservedNamesAreNeverShared() async throws {
-        let wanted = folder.url.appending(exactName: "a.7z")
-        let outputs = Shared<[URL]>([])
-        DispatchQueue.concurrentPerform(iterations: 64) { _ in
-            if let output = try? ReservedOutput(wanted, split: false) { outputs.change { $0.append(output.url) } }
-        }
-        XCTAssertEqual(outputs.value.count, 64)
-        XCTAssertEqual(Set(outputs.value.map(\.exactPath)).count, 64)
-        XCTAssertEqual(folder.names.count, 64)
+    private func split(_ name: String) throws -> JobWork {
+        try folder.file("big", noise(20_000))
+        return .create(CreateRequest(inputs: [folder.url.appending(exactName: "big")],
+                                     outputPath: folder.url.appending(exactName: name),
+                                     format: .sevenZ, volumeSize: 8192), thenEmail: false)
     }
 
+    /// Volumes that are left over from a longer set would look like a part of the new one.
     func testSplitArchivesDoNotTouchOtherVolumes() async throws {
-        try folder.file("new.7z.003")
-        try folder.file("big", noise(20_000))
+        for (number, old) in ["new.7z.003", "NEW.7z.0009", "new.7z.001"].enumerated() {
+            folder = try TestFolder()
+            try folder.file(old)
+            queue = makeQueue(RustEngine())
+            queue.add(try split("new.7z"))
+            await queue.waitUntilFinished()
+            XCTAssertEqual(Set(folder.names), ["big", "new 2.7z.001", "new 2.7z.002", "new 2.7z.003", old], "\(number)")
+            XCTAssertEqual(read(folder.url.appending(exactName: old)), "hello")
+        }
+    }
+
+    /// The engine takes a `.001` off, so `old.7z.001` means the set `old.7z`.
+    func testSplitOutputThatEndsLikeAVolume() async throws {
+        try folder.file("old.7z.001")
+        try folder.file("old.7z.002")
         queue = makeQueue(RustEngine())
-        queue.add(.create(CreateRequest(inputs: [folder.url.appending(exactName: "big")],
-                                        outputPath: folder.url.appending(exactName: "new.7z"),
-                                        format: .sevenZ, volumeSize: 8192), thenEmail: false))
+        queue.add(try split("old.7z.001"))
         await queue.waitUntilFinished()
-        XCTAssertEqual(folder.names, ["big", "new 2.7z.001", "new 2.7z.002", "new 2.7z.003", "new.7z.003"])
-        XCTAssertEqual(read(folder.url.appending(exactName: "new.7z.003")), "hello")
+        XCTAssertEqual(folder.names, ["big", "old 2.7z.001", "old 2.7z.002", "old 2.7z.003", "old.7z.001", "old.7z.002"])
+        for name in ["old.7z.001", "old.7z.002"] { XCTAssertEqual(read(folder.url.appending(exactName: name)), "hello") }
+        XCTAssertEqual(queue.jobs[0].state, .done("Created \"old 2.7z.001\"."))
+        guard case .created(let made)? = queue.jobs[0].result else { return XCTFail() }
+        XCTAssertEqual(made.outputPath, folder.url.appending(exactName: "old 2.7z.001"))
+    }
+
+    /// The other file comes when the engine has begun.
+    func testANameTakenAtTheLastMoment() async throws {
+        for (work, late, made) in [(try creation(), "new.7z", ["new 2.7z"]),
+                                   (try split("new.7z"), "new.7z.005", ["new 2.7z.001", "new 2.7z.002", "new 2.7z.003"])] {
+            queue = makeQueue(RustEngine())
+            let before = folder.names
+            queue.add(work)
+            let id = queue.jobs[0].id
+            queue.pause(id)
+            await queue.wait { $0[0].progress?.paused == true }
+            try folder.file(late)
+            queue.resume(id)
+            await queue.waitUntilFinished()
+            XCTAssertEqual(Set(folder.names), Set(before + [late] + made))
+            XCTAssertEqual(read(folder.url.appending(exactName: late)), "hello")
+        }
+    }
+
+    func testAlreadyExistsLeadsToTheNextName() async throws {
+        // A name that only the engine sees as taken.
+        engine.onCreate = { request, _ in
+            XCTAssertFalse(request.overwrite)
+            let name = request.outputPath.lastPathComponent
+            if name != "new 3.7z" { throw EngineError(code: "already_exists", message: name) }
+            return summary(request.outputPath)
+        }
+        queue.add(try creation())
+        await queue.waitUntilFinished()
+        XCTAssertEqual(engine.created.value.map(\.outputPath.lastPathComponent), ["new.7z", "new 2.7z", "new 3.7z"])
+        XCTAssertEqual(queue.jobs[0].state, .done("Created \"new 3.7z\"."))
     }
 
     func testAFailedOrCancelledCreationLeavesNothing() async throws {
@@ -445,8 +566,7 @@ final class JobQueueTests: XCTestCase {
         let before = folder.names
         let started = Signal()
         engine.onCreate = { request, call in
-            // The name is taken from the start.
-            XCTAssertEqual(access(request.outputPath.exactPath, F_OK), 0)
+            XCTAssertEqual(access(request.outputPath.deletingLastPathComponent().exactPath, F_OK), 0)
             started.set()
             call.cancelled.wait()
             throw cancelled
@@ -473,6 +593,54 @@ final class JobQueueTests: XCTestCase {
         XCTAssertEqual(emailed.map(\.lastPathComponent), ["1.7z"])
     }
 
+    /// The engine can be ready just when the user cancels.
+    func testALateCancelOfAnEmailRemovesTheArchive() async throws {
+        for volumes in [1, 2] {
+            let started = Signal()
+            engine.onCreate = { request, call in
+                started.set()
+                call.cancelled.wait()
+                let output = request.outputPath.exactPath
+                let files = volumes == 1 ? [output] : [output + ".001", output + ".002"]
+                for file in files { close(open(file, O_CREAT | O_EXCL | O_WRONLY, 0o644)) }
+                var made = summary(URL(exactPath: files[0]))
+                made.volumeCount = volumes
+                return made
+            }
+            guard case .create(var request, _) = try creation("mail/1/a.7z") else { return XCTFail() }
+            request.volumeSize = volumes == 1 ? nil : 4096
+            queue.add(.create(request, thenEmail: true))
+            await started.wait()
+            await queue.cancelAll()
+            XCTAssertEqual(queue.jobs.last?.state, .cancelled)
+            XCTAssertNil(queue.jobs.last?.result)
+            XCTAssertEqual(folder.names, ["input"])
+        }
+        XCTAssertEqual(emailed, [])
+    }
+
+    func testPasswordsAreForgotten() async throws {
+        let archive = try folder.file("a.zip")
+        guard case .create(var secret, _) = try creation() else { return XCTFail() }
+        secret.password = "p"
+        let extract = JobWork.extract(ExtractRequest(archivePath: archive, target: .here, password: "p"))
+        engine.onCreate = { _, _ in throw EngineError(code: "io", message: "") }
+        // One that is done, one that failed, and two that never began.
+        [extract, .create(secret, thenEmail: false), extract, extract].forEach { queue.add($0) }
+        queue.cancel(queue.jobs[2].id)
+        await queue.wait { $0[0].state.isFinished }
+        await queue.cancelAll()
+        XCTAssertEqual(engine.extracted.value.first?.password, "p")
+        for job in queue.jobs {
+            XCTAssertTrue(job.state.isFinished)
+            switch job.work {
+            case .extract(let request): XCTAssertNil(request.password)
+            case .create(let request, _): XCTAssertNil(request.password)
+            default: XCTFail()
+            }
+        }
+    }
+
     func testChecksumsAreKept() async throws {
         let file = try folder.file("a")
         let sums = [FileChecksums(path: file, size: 5, values: [.init(kind: .md5, value: "00")])]
@@ -485,5 +653,11 @@ final class JobQueueTests: XCTestCase {
     func testFreeSpaceIsKnown() throws {
         let missing = folder.url.appending(exactName: "not/yet")
         XCTAssertGreaterThan(try XCTUnwrap(freeSpace(at: missing)), 0)
+        // A full disk is not an unknown one.
+        XCTAssertEqual(freeSpace(plain: 0, important: 0), 0)
+        XCTAssertEqual(freeSpace(plain: 0, important: nil), 0)
+        XCTAssertEqual(freeSpace(plain: 5, important: 0), 5)
+        XCTAssertEqual(freeSpace(plain: 5, important: 7), 7)
+        XCTAssertNil(freeSpace(plain: nil, important: nil))
     }
 }

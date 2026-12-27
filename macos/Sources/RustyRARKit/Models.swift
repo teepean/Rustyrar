@@ -175,9 +175,12 @@ public struct CreateRequest: Codable, Equatable, Sendable {
     public var volumeSize: UInt64?
     /// Only for 7Z. Without it, the level decides.
     public var advanced: SevenZAdvanced?
+    /// Without it, a taken name gives `already_exists`. In a job it is always false.
+    public var overwrite: Bool
 
     public init(inputs: [URL], outputPath: URL, format: ArchiveFormat, level: CompressionLevel = .normal,
-                password: String? = nil, threads: Int = 0, volumeSize: UInt64? = nil, advanced: SevenZAdvanced? = nil) {
+                password: String? = nil, threads: Int = 0, volumeSize: UInt64? = nil, advanced: SevenZAdvanced? = nil,
+                overwrite: Bool = false) {
         self.inputs = inputs
         self.outputPath = outputPath
         self.format = format
@@ -186,6 +189,7 @@ public struct CreateRequest: Codable, Equatable, Sendable {
         self.threads = threads
         self.volumeSize = volumeSize
         self.advanced = advanced
+        self.overwrite = overwrite
     }
 }
 
