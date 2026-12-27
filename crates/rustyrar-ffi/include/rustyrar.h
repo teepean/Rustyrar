@@ -62,7 +62,8 @@
  * is `cancelled`. `path` is where a file was, and `now` where it is: beside that with a number, or with
  * a hidden name (.rustyrar-XXXXXX.tmp) if that was not possible either. If `now` is null, an empty file
  * of the extraction may be left at `path`. The message names the first 20 of them too. After a success
- * they are in `skipped` instead, and `reason` there tells both names.
+ * they are in `skipped` instead, and `reason` there tells both names. So is a file that a link has
+ * replaced and that could not be deleted: it still takes space under its hidden name.
  *
  *   left files reply: {"error": {"code": "cancelled", "message": "operation cancelled by user (the old '/tmp/out/a' is now '/tmp/out/a 2': another file has its name)", "leftFiles": [{"path": "/tmp/out/a", "now": "/tmp/out/a 2", "reason": "another file has its name"}]}}
  *
@@ -307,8 +308,9 @@ enum {
  * The extraction waits for the answer. Cancelling does not interrupt the callback, but takes effect
  * as soon as it returns, whatever the answer is.
  *
- * If the file changes while the question is open, it is asked once more. If that happens again, both are
- * kept without a third question.
+ * If the file changes while the question is open, or before the new one is complete, that answer does not
+ * count. Without rr_replace_cb the question comes once more, and if the file changes again, both are kept
+ * without a third one. With it, both are kept at once.
  */
 typedef int32_t (*RR_SENDABLE rr_conflict_cb)(void *RR_NULLABLE ctx, const char *RR_NONNULL path);
 

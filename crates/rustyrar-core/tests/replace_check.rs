@@ -682,6 +682,64 @@ mod links {
         assert_eq!((fx.read("a"), fx.read("z")), ("the user's".into(), "old z".into()));
     }
 
+    fn chmod(path: &Path, mode: u32) {
+        fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Replace `first` and then `z/last` by links, and call `act` when the second one is asked about.
+    fn succeed(fx: &Fixture, first: &str, act: impl Fn() + Sync) -> OperationSummary {
+        fs::create_dir(fx.dest.join("z")).unwrap();
+        fs::write(fx.dest.join("z/last"), "old last").unwrap();
+        let check = |p: &Path| {
+            if p.ends_with("last") {
+                act();
+            }
+            true
+        };
+        let ex = fx.open(true, None, Some(&check));
+        ex.symlink(first, "t").unwrap();
+        ex.symlink("z/last", "t").unwrap();
+        let summary = done(ex);
+        assert!(fx.dest.join("z/last").is_symlink());
+        summary
+    }
+
+    /// The file was to be replaced, so it does not get a visible name, but it takes space.
+    #[test]
+    fn a_replaced_file_that_cannot_be_deleted_is_reported() {
+        let fx = Fixture::new(&["b"]);
+        let summary = succeed(&fx, "b", || chmod(&fx.dest, 0o555));
+        chmod(&fx.dest, 0o755);
+        let names = fx.names();
+        assert_eq!((names.len(), &names[1..]), (3, &["b".to_owned(), "z".to_owned()][..]));
+        assert_eq!(fx.read(&names[0]), "old b");
+        assert!(fx.dest.join("b").is_symlink());
+        assert_eq!(skipped(&summary), ["b"]);
+        let reason = &summary.skipped[0].reason;
+        for part in ["b", &names[0]].map(|name| format!("'{}'", fx.dest.join(name).display())) {
+            assert!(reason.contains(&part), "{reason}");
+        }
+        assert!(reason.contains("could not be deleted"), "{reason}");
+    }
+
+    /// Another program moves the folder away and leaves a link. The old file is still in the folder.
+    #[test]
+    fn a_replaced_file_in_a_folder_that_was_moved_is_reported() {
+        let fx = Fixture::new(&[]);
+        fs::create_dir(fx.dest.join("d")).unwrap();
+        fs::write(fx.dest.join("d/b"), "old b").unwrap();
+        let (moved, outside) = (fx.parent.join("moved"), fx.parent.join("outside"));
+        fs::create_dir(&outside).unwrap();
+        let summary = succeed(&fx, "d/b", || {
+            fs::rename(fx.dest.join("d"), &moved).unwrap();
+            std::os::unix::fs::symlink(&outside, fx.dest.join("d")).unwrap();
+        });
+        assert_eq!(skipped(&summary), ["d/b"]);
+        assert!(summary.skipped[0].reason.contains("moved"), "{:?}", summary.skipped);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&moved).unwrap().count(), 2);
+    }
+
     /// How the call ends after `b.tar` was replaced and before `c.tar` is.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum End {

@@ -632,10 +632,13 @@ impl<'a> Extractor<'a> {
         self.create_links(&mut state)?;
         let path = state.find_wanted()?;
         // Nothing can fail from here on. This changes folder dates, so it comes before those.
-        state.set_aside.clear();
-        for (entry, file) in settle(&mut state, |_| true) {
+        let is_reached = self.reach();
+        let mut left = self.delete_replaced(&mut state, &is_reached);
+        left.extend(settle(&mut state, &is_reached));
+        for (entry, file) in left {
             state.report(&entry, file.to_string());
         }
+        drop(is_reached);
         restore_dirs(&mut state);
         if self.quarantine_lost.load(Ordering::Relaxed) {
             let dest = self.dest.display().to_string();
@@ -908,12 +911,7 @@ impl<'a> Extractor<'a> {
         let new_dirs = std::mem::take(&mut state.new_dirs);
         let set_aside = std::mem::take(&mut state.set_aside);
 
-        let dest_moved = !fs::canonicalize(&self.dest).is_ok_and(|now| now == self.root);
-        let is_reached = |path: &Path| match path.strip_prefix(&self.dest) {
-            Ok(inside) if inside.as_os_str().is_empty() => true,
-            Ok(inside) => !dest_moved && !self.passes_a_link(parent_of(inside)),
-            Err(_) => true, // A folder above the destination.
-        };
+        let is_reached = self.reach();
         // A link can have replaced an earlier link, so the last one goes first.
         for SetAside { path, link, mut old, is_ours } in set_aside.into_iter().rev() {
             old.disable_cleanup(!is_ours);
@@ -938,6 +936,45 @@ impl<'a> Extractor<'a> {
             if is_reached(&path) && id_of(&path).is_ok_and(|now| now == id) {
                 let _ = fs::remove_dir(&path);
             }
+        }
+    }
+
+    /// Delete the files of the user that links have replaced, now that nothing can fail any more.
+    /// Returns those that are still there, with the entry that replaced them.
+    fn delete_replaced(
+        &self,
+        state: &mut State,
+        is_reached: impl Fn(&Path) -> bool,
+    ) -> Vec<(String, LeftFile)> {
+        let mut left = Vec::new();
+        for SetAside { path, mut old, is_ours, .. } in std::mem::take(&mut state.set_aside) {
+            if is_ours {
+                continue; // Dropping it is enough.
+            }
+            old.disable_cleanup(true);
+            let problem = if !is_reached(&path) {
+                "its folder was moved or replaced, and it is there with this name".to_owned()
+            } else {
+                match fs::remove_file(&old) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => e.to_string(),
+                    _ => continue,
+                }
+            };
+            let entry = path.strip_prefix(&self.dest).unwrap_or(&path).to_string_lossy().into_owned();
+            let reason = format!("it was replaced, but could not be deleted: {problem}");
+            left.push((entry, LeftFile { path, now: Some(old.to_path_buf()), reason }));
+        }
+        left
+    }
+
+    /// Tells whether a path of this extraction still leads where it did, and not through a folder
+    /// that was moved or replaced by a link.
+    fn reach(&self) -> impl Fn(&Path) -> bool {
+        let dest_moved = !fs::canonicalize(&self.dest).is_ok_and(|now| now == self.root);
+        move |path| match path.strip_prefix(&self.dest) {
+            Ok(inside) if inside.as_os_str().is_empty() => true,
+            Ok(inside) => !dest_moved && !self.passes_a_link(parent_of(inside)),
+            Err(_) => true, // A folder above the destination.
         }
     }
 
@@ -1541,6 +1578,39 @@ mod tests {
                     assert!(e.to_string().contains(&told), "{e}");
                 }
             }
+        }
+    }
+
+    /// The link that took the place of the folder leads outside, to a file with the same hidden name.
+    #[test]
+    fn nothing_is_renamed_through_a_swapped_folder() {
+        for cancels in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (dest, outside) = (tmp.path().join("dest"), tmp.path().join("outside"));
+            fs::create_dir_all(dest.join("d")).unwrap();
+            fs::create_dir(&outside).unwrap();
+            let path = dest.join("d/a");
+            fs::write(&path, "old").unwrap();
+            let (tracker, cancel) = (ProgressTracker::noop("extract"), CancelToken::new());
+            let ex = Extractor::new(&dest, true, None, &tracker, &cancel).unwrap();
+            let old = move_aside(&path).unwrap();
+            let name = old.file_name().unwrap().to_owned();
+            fs::write(&path, "the user's").unwrap();
+            put_back(&mut ex.lock(), &slot(&path), old, &path);
+            fs::rename(dest.join("d"), tmp.path().join("moved")).unwrap();
+            make_symlink("../outside", &dest.join("d")).unwrap();
+            fs::write(outside.join(&name), "other").unwrap();
+            if cancels {
+                cancel.cancel();
+            }
+            let told = match ex.finish(ArchiveFormat::Tar, 1) {
+                Ok(summary) => summary.skipped[0].reason.clone(),
+                Err(e) => e.to_string(),
+            };
+            assert!(told.contains("moved or replaced"), "{told}");
+            let names: Vec<_> =
+                fs::read_dir(&outside).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert_eq!(names, [name], "cancels {cancels}");
         }
     }
 

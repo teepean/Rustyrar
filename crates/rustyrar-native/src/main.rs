@@ -460,6 +460,29 @@ fn merge_split_paths(raw: Vec<PathBuf>) -> Vec<PathBuf> {
 /// Result of "compress and delete" when the job was cancelled at the end.
 const SOURCE_KEPT: &str = "Archive created. The original files were not deleted.";
 const DELETE_FAILED: &str = "Archive created, but the source was not deleted";
+/// Start of an extraction error that names files that are not where they were.
+const LEFT_FILES: &str = "Some files were left behind";
+
+/// What to show for an error after the user has cancelled.
+fn after_cancel(error: String, lang: Language) -> String {
+    // A cancel can arrive when the archive is already complete.
+    if error == i18n::tr(lang, SOURCE_KEPT) || stays_visible(&error) {
+        return error;
+    }
+    i18n::tr(lang, "Operation cancelled").to_owned()
+}
+
+/// Whether this is an error that the quick window shows as one also after a cancel.
+fn stays_visible(message: &str) -> bool {
+    message.starts_with(DELETE_FAILED) || message.starts_with(LEFT_FILES)
+}
+
+fn extract_error(error: RustyRarError) -> String {
+    match error {
+        RustyRarError::FilesLeft { .. } => format!("{LEFT_FILES}: {error}"),
+        _ => error.to_string(),
+    }
+}
 
 enum OpResult {
     Extract(Result<OperationSummary, String>),
@@ -1217,7 +1240,7 @@ impl RustyRarApp {
                 selected_entries,
                 overwrite,
             };
-            let res = extract_archive(&opts, 0, &tracker, &cancel).map_err(|e| e.to_string());
+            let res = extract_archive(&opts, 0, &tracker, &cancel).map_err(extract_error);
             let mut s = shared.lock().unwrap();
             s.busy = false;
             s.done = true;
@@ -1732,18 +1755,14 @@ impl RustyRarApp {
         };
         if let Some(res) = taken {
             match res {
-                OpResult::Extract(Err(_)) | OpResult::Create(Err(_)) | OpResult::Test(Err(_))
+                OpResult::Extract(Err(e)) | OpResult::Create(Err(e)) | OpResult::Test(Err(e))
                     if self.cancel.is_cancelled() =>
                 {
-                    // A cancel can arrive when the archive is already complete.
-                    let kept = i18n::tr(self.language, SOURCE_KEPT);
-                    let msg = match res {
-                        OpResult::Create(Err(e)) if e == kept || e.starts_with(DELETE_FAILED) => e,
-                        _ => i18n::tr(self.language, "Operation cancelled").to_owned(),
-                    };
+                    let msg = after_cancel(e, self.language);
                     self.shared.lock().unwrap().status = msg.clone();
+                    // An error stays until it is dismissed.
+                    self.last_error = msg.starts_with(LEFT_FILES).then(|| msg.clone());
                     self.toast = Some(msg);
-                    self.last_error = None;
                 }
                 OpResult::Extract(Ok(sum)) => {
                     self.toast = Some(i18n::trf(
@@ -1896,7 +1915,7 @@ impl RustyRarApp {
         let lang = self.language;
         let asking = self.password_prompt.is_some();
         let cancelled = self.cancel.is_cancelled();
-        let failed = had_error && !asking && (!cancelled || status.starts_with(DELETE_FAILED));
+        let failed = had_error && !asking && (!cancelled || stays_visible(&status));
         let paused = busy && self.cancel.is_paused();
 
         // Close by itself after a success. On an error or a cancel the window stays open,
@@ -4114,6 +4133,27 @@ mod dir_view_tests {
         let rows = build_dir_view(&entries, "TryLook.app", "icon");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].display_name, "TryLook.app/Contents/Resources/icon.icns");
+    }
+
+    /// A file of the user can be under another name after a cancel, and they have to know where.
+    #[test]
+    fn a_cancel_tells_where_files_are() {
+        let shown = |error| after_cancel(extract_error(error), Language::En);
+        assert_eq!(shown(RustyRarError::Cancelled), "Operation cancelled");
+        assert_eq!(shown(RustyRarError::Other("x".to_owned())), "Operation cancelled");
+        let file = rustyrar_core::LeftFile {
+            path: "/d/a".into(),
+            now: Some("/d/a 2".into()),
+            reason: "taken".to_owned(),
+        };
+        // The cancel can also come just after another error.
+        for error in [RustyRarError::Cancelled, RustyRarError::Other("x".to_owned())] {
+            let error = RustyRarError::FilesLeft { error: Box::new(error), files: vec![file.clone()] };
+            let text = shown(error);
+            assert!(text.contains("'/d/a'") && text.contains("'/d/a 2'"), "{text}");
+            assert!(stays_visible(&text));
+        }
+        assert!(stays_visible(DELETE_FAILED) && !stays_visible("Operation cancelled"));
     }
 
     #[test]
