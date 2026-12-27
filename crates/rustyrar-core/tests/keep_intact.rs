@@ -1106,13 +1106,17 @@ fn is_refused(error: &RustyRarError) -> bool {
 /// A ZIP with the old encryption. The files hold `LOCKED`, and the password of `b` is "other".
 fn old_zip(fx: &Fixture, archive: &str, names: [&str; 2], password_of_a: &str) -> PathBuf {
     for name in names {
-        let password = if name == "a" { password_of_a } else { "other" };
-        fx.write(name, LOCKED);
-        let args = ["-q", "-P", password, archive, name];
-        let tool = Command::new("/usr/bin/zip").args(args).current_dir(fx.tmp.path()).status();
-        assert!(tool.unwrap().success());
+        add_to_old_zip(fx, archive, name, if name == "a" { password_of_a } else { "other" });
     }
     fx.path(archive)
+}
+
+/// Add the file `name` with `LOCKED` to a ZIP with the old encryption.
+fn add_to_old_zip(fx: &Fixture, archive: &str, name: &str, password: &str) {
+    fx.write(name, LOCKED);
+    let args = ["-q", "-P", password, archive, name];
+    let tool = Command::new("/usr/bin/zip").args(args).current_dir(fx.tmp.path()).status();
+    assert!(tool.unwrap().success());
 }
 
 /// Archives where the password of `a` is "right", and that of `b` is "other".
@@ -1200,6 +1204,239 @@ fn an_old_zip_with_two_passwords_never_depends_on_chance() {
     }
 }
 
+/// Twelve entries `r00` and so on with the password "right", and before or after them `others`
+/// entries `o00` and so on with "other". All hold `LOCKED`, each in a block of its own.
+fn many_with_two_passwords(fx: &Fixture, kind: &str, others: usize, right_first: bool) -> PathBuf {
+    let right = (0..12).map(|i| (format!("r{i:02}"), "right"));
+    let other = (0..others).map(|i| (format!("o{i:02}"), "other"));
+    let entries: Vec<(String, &str)> = match right_first {
+        true => right.chain(other).collect(),
+        false => other.chain(right).collect(),
+    };
+    let archive = format!("{others}-{right_first}-{kind}");
+    let path = fx.path(&archive);
+    match kind {
+        "old.zip" => {
+            for (name, password) in &entries {
+                add_to_old_zip(fx, &archive, name, password);
+            }
+        }
+        "aes.zip" => {
+            let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+            for (name, password) in &entries {
+                let options = SimpleFileOptions::default();
+                let options = options.with_aes_encryption(zip::AesMode::Aes256, password);
+                zip.start_file(name.as_str(), options).unwrap();
+                zip.write_all(LOCKED).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        "7z" => {
+            let mut writer = sevenz_rust2::ArchiveWriter::create(&path).unwrap();
+            writer.set_encrypt_header(false);
+            for (name, password) in &entries {
+                let aes = sevenz_rust2::encoder_options::AesEncoderOptions::new((*password).into());
+                let methods = vec![aes.into(), sevenz_rust2::EncoderMethod::LZMA2.into()];
+                writer.set_content_methods(methods);
+                let entry = sevenz_rust2::ArchiveEntry::new_file(name);
+                writer.push_archive_entry(entry, Some(LOCKED)).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        "old.rar" => {
+            let files: Vec<Rar4File<'_>> = entries
+                .iter()
+                .map(|(name, password)| match *password {
+                    "right" => Rar4File::locked(name),
+                    _ => Rar4File { stored: &OTHER_RAR4, ..Rar4File::locked(name) },
+                })
+                .collect();
+            fx.write(&archive, &rar4(0, &files, 0));
+        }
+        "new.rar" => {
+            let files: Vec<RarEntry<'_>> = entries
+                .iter()
+                .map(|(name, password)| RarEntry {
+                    other: *password == "other",
+                    ..RarEntry::locked(name)
+                })
+                .collect();
+            fx.write(&archive, &rar5(&files));
+        }
+        _ => unreachable!(),
+    }
+    path
+}
+
+/// Extract `selected`, or everything, into a new folder. Returns the result and what is there then.
+fn extract_some(
+    archive: &Path,
+    password: &str,
+    selected: &[String],
+) -> (Result<OperationSummary, RustyRarError>, Vec<String>) {
+    let out = TempDir::new().unwrap();
+    let opts = ExtractOptions {
+        archive_path: archive.to_owned(),
+        target: ExtractTarget::Custom(out.path().to_owned()),
+        password: Some(password.to_owned()),
+        selected_entries: selected.to_vec(),
+        overwrite: false,
+    };
+    let tracker = ProgressTracker::noop("extract");
+    let result = extract_archive_with(&opts, 1, &tracker, &CancelToken::new(), None);
+    (result, names_in(out.path()))
+}
+
+/// Opening an entry of a ZIP is cheap, so every requested one is asked, however many refuse.
+#[test]
+fn many_zip_entries_with_another_password_are_no_wrong_password() {
+    let fx = Fixture::new();
+    for kind in ["aes.zip", "old.zip"] {
+        for right_first in [true, false] {
+            for others in [8, 30] {
+                let archive = many_with_two_passwords(&fx, kind, others, right_first);
+                let context = archive.display();
+                for password in ["right", "other"] {
+                    assert_test(&archive, password, is_refused);
+                    let (result, names) = extract_some(&archive, password, &[]);
+                    assert!(result.as_ref().is_err_and(is_refused), "{context}: {result:?}");
+                    assert!(names.is_empty(), "{context} {password}: {names:?}");
+                }
+                assert_test(&archive, "neither", is_wrong_password);
+                let (result, names) = extract_some(&archive, "neither", &[]);
+                assert!(result.as_ref().is_err_and(is_wrong_password), "{context}: {result:?}");
+                assert!(names.is_empty(), "{context}: {names:?}");
+
+                // Only the entries that were asked for count.
+                let selected: Vec<String> = (0..others).map(|i| format!("o{i:02}")).collect();
+                let (result, names) = extract_some(&archive, "right", &selected);
+                assert!(result.as_ref().is_err_and(is_wrong_password), "{context}: {result:?}");
+                assert!(names.is_empty(), "{context}: {names:?}");
+                let (result, names) = extract_some(&archive, "other", &selected);
+                assert!(result.is_ok(), "{context}: {result:?}");
+                assert_eq!(names, selected, "{context}");
+            }
+        }
+    }
+}
+
+/// In a RAR and a 7Z every entry that refuses the password costs a key and the reading, so only a
+/// few are tried. Up to that limit the order does not matter.
+#[test]
+fn a_few_entries_with_another_password_are_no_wrong_password() {
+    let fx = Fixture::new();
+    for kind in ["old.rar", "new.rar", "7z"] {
+        for right_first in [true, false] {
+            let archive = many_with_two_passwords(&fx, kind, 7, right_first);
+            assert_test(&archive, "right", is_refused);
+            let (result, _) = extract_some(&archive, "right", &[]);
+            assert!(result.as_ref().is_err_and(is_refused), "{}: {result:?}", archive.display());
+            let (result, names) = extract_some(&archive, "neither", &[]);
+            assert!(result.as_ref().is_err_and(is_wrong_password), "{kind}: {result:?}");
+            assert!(names.is_empty(), "{kind}: {names:?}");
+        }
+    }
+}
+
+/// Entries of the same size are tried in the order of the archive, so the answer and the files that
+/// are replaced before it are the same every time.
+#[test]
+fn a_rar_with_two_passwords_never_depends_on_chance() {
+    let fx = Fixture::new();
+    // Extract everything over an older `r00`. Returns the result, and whether that was replaced.
+    let run = |archive: &Path| {
+        let out = TempDir::new().unwrap();
+        fs::write(out.path().join("r00"), "old").unwrap();
+        let mut opts = fx.opts(archive, Some("right"));
+        opts.target = ExtractTarget::Custom(out.path().to_owned());
+        let tracker = ProgressTracker::noop("extract");
+        let result = extract_archive_with(&opts, 1, &tracker, &CancelToken::new(), None);
+        (result, fs::read(out.path().join("r00")).unwrap() != b"old")
+    };
+    for kind in ["old.rar", "new.rar"] {
+        // The first entry proves the password, so the extraction starts.
+        let archive = many_with_two_passwords(&fx, kind, 30, true);
+        for i in 0..150 {
+            let (result, is_replaced) = run(&archive);
+            assert!(result.as_ref().is_err_and(is_refused), "{kind}, run {i}: {result:?}");
+            assert!(is_replaced, "{kind}, run {i}");
+        }
+        // The first ones refuse it, and after a few of them it is taken for a wrong password.
+        let archive = many_with_two_passwords(&fx, kind, 30, false);
+        for i in 0..150 {
+            let (result, is_replaced) = run(&archive);
+            assert!(result.as_ref().is_err_and(is_wrong_password), "{kind}, run {i}: {result:?}");
+            assert!(!is_replaced, "{kind}, run {i}");
+        }
+    }
+}
+
+/// Reading encrypted names proves the password, so what refuses it later is damaged.
+#[test]
+fn damage_in_a_7z_with_encrypted_names_is_damage() {
+    let fx = Fixture::new();
+    for encrypt_names in [false, true] {
+        for damaged in ["first", "second"] {
+            let path = fx.path(&format!("{encrypt_names}-{damaged}.7z"));
+            let mut writer = sevenz_rust2::ArchiveWriter::create(&path).unwrap();
+            writer.set_encrypt_header(encrypt_names);
+            for name in ["first", "second"] {
+                let aes = sevenz_rust2::encoder_options::AesEncoderOptions::new("right".into());
+                let methods = vec![aes.into(), sevenz_rust2::EncoderMethod::LZMA2.into()];
+                writer.set_content_methods(methods);
+                let entry = sevenz_rust2::ArchiveEntry::new_file(name);
+                writer.push_archive_entry(entry, Some(LOCKED)).unwrap();
+            }
+            writer.finish().unwrap();
+            // The packed streams start after the first header, and each has 16 bytes.
+            let mut bytes = fs::read(&path).unwrap();
+            bytes[if damaged == "first" { 33 } else { 32 + 16 + 1 }] ^= 1;
+            fs::write(&path, bytes).unwrap();
+
+            let context = path.display();
+            assert_test(&path, "right", is_refused);
+            let (result, _) = extract_some(&path, "right", &[]);
+            assert!(result.as_ref().is_err_and(is_refused), "{context}: {result:?}");
+            // Alone, only the names can prove the password.
+            let alone: Check = if encrypt_names { is_refused } else { is_wrong_password };
+            assert_alone(&path, damaged, "right", alone);
+            assert_error(&path, damaged, "wrong", is_wrong_password);
+        }
+    }
+}
+
+/// An entry that needs no password is damaged whatever the password is, also when it is asked for
+/// alone.
+#[test]
+fn damage_in_an_open_entry_of_a_zip_is_damage() {
+    let fx = Fixture::new();
+    for aes in [false, true] {
+        let path = fx.path(&format!("{aes}.zip"));
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        let stored = zip::CompressionMethod::Stored;
+        let stored = SimpleFileOptions::default().compression_method(stored);
+        zip.start_file("a", stored).unwrap();
+        zip.write_all(b"open content").unwrap();
+        if aes {
+            let locked = stored.with_aes_encryption(zip::AesMode::Aes256, "right");
+            zip.start_file("b", locked).unwrap();
+            zip.write_all(LOCKED).unwrap();
+        }
+        zip.finish().unwrap();
+        if !aes {
+            add_to_old_zip(&fx, "false.zip", "b", "right");
+        }
+        let mut bytes = fs::read(&path).unwrap();
+        let at = bytes.windows(12).position(|w| w == b"open content").unwrap();
+        bytes[at] ^= 1;
+        let archive = fx.write("damaged.zip", &bytes);
+        for password in ["right", "wrong"] {
+            assert_alone(&archive, "a", password, is_damage);
+        }
+        assert_test(&archive, "right", is_damage);
+    }
+}
+
 /// With AES the password was checked on its own, so a wrong checksum is damage.
 #[test]
 fn damage_in_an_aes_entry_is_damage() {
@@ -1247,8 +1484,9 @@ fn a_wrong_password_for_an_older_rar_is_no_damage() {
         let archive = fx.write("open.rar", &rar4(flags, &files, 0));
         assert_error(&archive, "a", "right", is_damage);
         assert_test(&archive, "wrong", is_damage);
-        // A solid one is checked from the start, also for one entry.
-        assert_extract(&archive, "a", "wrong", true, is_damage);
+        // A solid one is checked from the start, also for one entry. So are a preview and
+        // `extract_entry_to`.
+        assert_alone(&archive, "a", "wrong", is_damage);
         // The password is checked first. In a solid archive that reads `a` too.
         let whole = if flags == SOLID { is_damage } else { is_wrong_password };
         assert_extract(&archive, "a", "wrong", false, whole);

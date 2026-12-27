@@ -1,6 +1,6 @@
 use std::any::Any;
 use std::cell::{Cell, UnsafeCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 #[cfg(not(windows))]
 use std::ffi::{CStr, OsStr};
@@ -19,7 +19,7 @@ use unrar_sys as sys;
 
 use crate::extract_out::{EntryMeta, Extractor, OutFile};
 use crate::formats::{
-    MAX_REFUSALS, PASSWORD_CHECK_LEN, build_listing_from_volumes, entry_refused,
+    MAX_REFUSALS, PASSWORD_CHECK_LEN, build_listing_from_volumes, entry_refused, refusal,
     from_windows_time, make_entry, matches_selection,
     rar_end::{TOO_EARLY, ends_too_early},
 };
@@ -755,9 +755,7 @@ pub fn extract_rar(
     }
     let verified = Cell::new(verified);
     let refused = |e| match e {
-        RustyRarError::InvalidPassword if verified.get() >= PASSWORD_CHECK_LEN => {
-            entry_refused("RAR")
-        }
+        RustyRarError::InvalidPassword => refusal("RAR", verified.get()),
         e => e,
     };
     // If the headers cannot be read to the end, the extraction fails too.
@@ -902,7 +900,8 @@ fn check_password(
     }
     let _phase = tracker.enter_phase(ProgressPhase::CheckingPassword);
     let is_unchecked = encrypted.iter().any(|entry| entry.is_written && !entry.is_checked);
-    let mut left: HashMap<usize, Locked> = encrypted.into_iter().map(|e| (e.index, e)).collect();
+    // In the order of the archive, so that entries of the same size are always tried in that order.
+    let mut left: BTreeMap<usize, Locked> = encrypted.into_iter().map(|e| (e.index, e)).collect();
     // All that matched, and what of it was selected.
     let mut verified = Proof::default();
     let (mut read, mut refusals) = (0u64, 0);
@@ -938,11 +937,7 @@ fn check_password(
         }
     }
     if refusals > 0 {
-        return Err(if verified.selected >= PASSWORD_CHECK_LEN {
-            entry_refused("RAR")
-        } else {
-            RustyRarError::InvalidPassword
-        });
+        return Err(refusal("RAR", verified.selected));
     }
     // Without any content the password makes no difference. But here a wrong one could replace files
     // with noise, and nothing would show it.
@@ -969,8 +964,7 @@ fn refused(
     }
     match check_password(source, password, &[], tracker, cancel) {
         // The entry is not among the smallest, which prove the password.
-        Ok(PASSWORD_CHECK_LEN..) => entry_refused("RAR"),
-        Ok(_) => RustyRarError::InvalidPassword,
+        Ok(proved) => refusal("RAR", proved),
         Err(e) => e,
     }
 }

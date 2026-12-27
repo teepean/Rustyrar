@@ -16,7 +16,7 @@ use crate::formats::sevenz_plan::{
 };
 use crate::formats::{
     InputFile, InputItem, Inputs, ItemKind, MAX_REFUSALS, PASSWORD_CHECK_LEN, ReadProblem,
-    add_symlink, build_listing_from_volumes, collect_input_items, entry_refused,
+    add_symlink, build_listing_from_volumes, collect_input_items, refusal,
     format_unix_timestamp, from_windows_time,
     is_symlink_mode, make_entry, matches_selection, read_link_target, read_problem, unix_seconds,
 };
@@ -102,11 +102,7 @@ impl<R: Read + Seek> Reader<R> {
 
     /// What it means that an entry refuses the password.
     fn refused(&self) -> RustyRarError {
-        if self.verified >= PASSWORD_CHECK_LEN {
-            entry_refused("7z")
-        } else {
-            RustyRarError::InvalidPassword
-        }
+        refusal("7z", self.verified)
     }
 
     fn for_each_wanted(
@@ -269,8 +265,12 @@ impl<R: Read + Seek> Reader<R> {
             }
             checks.push((checked < PASSWORD_CHECK_LEN, read, index, last));
         }
-        // Then opening the archive has already proved the password.
-        if checks.is_empty() || has_encrypted_header(&mut self.source, self.limit_kb) {
+        if checks.is_empty() {
+            return Ok(true);
+        }
+        // Then opening the archive has already proved the password, as the names could be read.
+        if has_encrypted_header(&mut self.source, self.limit_kb) {
+            self.verified = PASSWORD_CHECK_LEN;
             return Ok(true);
         }
         let _phase = tracker.enter_phase(ProgressPhase::CheckingPassword);

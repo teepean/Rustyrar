@@ -681,11 +681,25 @@ pub(crate) fn add_symlink(
 pub(crate) const PASSWORD_CHECK_LEN: u64 = 8;
 
 /// An entry can have another password than the rest. So when one refuses the password, other
-/// requested ones can still prove it. This many are tried, as mostly the password is just wrong.
+/// requested ones can still prove it. This many refusals are paid for, as mostly the password is
+/// just wrong. Only those count that cost something: content that was read, or a key that was made
+/// for it. A refusal that the format gives for nearly nothing, like a ZIP when an entry is opened,
+/// never counts, so there every requested entry is asked.
 pub(crate) const MAX_REFUSALS: usize = 8;
 
-/// For an entry that refuses a password that others in the same request have proved. Another
-/// password would not help the whole request, so this is no `InvalidPassword`.
+/// The rule for an entry that refuses the password. `proved` tells how much content of entries in
+/// the same request has matched its checksums. If that proves the password, another one would not
+/// help the whole request, and it is the error of `entry_refused`. Else the user is asked again.
+pub(crate) fn refusal(format: &str, proved: u64) -> RustyRarError {
+    if proved >= PASSWORD_CHECK_LEN {
+        entry_refused(format)
+    } else {
+        RustyRarError::InvalidPassword
+    }
+}
+
+/// For an entry that refuses a password that others in the same request have proved. This is no
+/// `InvalidPassword`, see `refusal`.
 pub(crate) fn entry_refused(format: &str) -> RustyRarError {
     RustyRarError::Damaged(format!(
         "{format} archive error: an encrypted entry is damaged, or has another password"

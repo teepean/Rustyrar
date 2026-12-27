@@ -64,9 +64,16 @@
  *                      A damaged entry can look like a wrong password: a RAR of the older format, a
  *                      ZIP with the old encryption and a 7Z do not store whether a password is right.
  *                      A ZIP with AES and a RAR 5 do. If their password is right and the content is
- *                      not, it is always `damaged`, and also in an older RAR with encrypted names.
- *                      Limits: only a few entries are read to look for the proof, up to 32 MiB, and
- *                      it takes 8 bytes of content. Without a proof it is `invalid_password`.
+ *                      not, it is always `damaged`. So it is in an older RAR and a 7Z with encrypted
+ *                      names: reading the names has proved the password, also for a preview or one
+ *                      entry that is asked for alone.
+ *                      Limits: a proof takes 8 bytes of content, and after a refusal at most 32 MiB
+ *                      are read to look for it. In a ZIP every requested entry is asked. In a RAR
+ *                      and a 7Z each refusal costs a key and the reading, so the search ends after 8
+ *                      of them, smallest entries first and then in the order of the archive. If
+ *                      that many refuse before one proves the password, the answer is
+ *                      `invalid_password`, as it is without a proof. Then another password or
+ *                      fewer entries can help.
  *   cancelled          The job was cancelled.
  *   already_exists     A file is in the way, `overwrite` is false and nobody could be asked. For
  *                      `create` it can also be a volume of an older archive.
