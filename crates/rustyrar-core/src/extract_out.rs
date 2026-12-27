@@ -57,6 +57,8 @@ pub struct Extractor<'a> {
     quarantine: Option<Vec<u8>>,
     /// Set when the mark could not be read or set.
     quarantine_lost: AtomicBool,
+    /// Set when there is a mark, and the disk keeps the attributes of `x` in a file `._x`.
+    attributes_beside: bool,
     /// Set when nothing can fail any more, so that the result is kept.
     succeeded: bool,
 }
@@ -249,6 +251,7 @@ impl<'a> Extractor<'a> {
             #[cfg(target_os = "macos")]
             quarantine: None,
             quarantine_lost: AtomicBool::new(false),
+            attributes_beside: false,
             succeeded: false,
         };
         ex.make_dest()?;
@@ -262,6 +265,8 @@ impl<'a> Extractor<'a> {
     pub fn with_quarantine(mut self, value: Option<Vec<u8>>) -> Self {
         #[cfg(target_os = "macos")]
         {
+            self.attributes_beside =
+                value.as_deref().is_some_and(|v| keeps_attributes_beside(&self.root, v));
             self.quarantine = value;
             // The destination may have been made already.
             for (path, _) in &self.lock().new_dirs {
@@ -302,31 +307,29 @@ impl<'a> Extractor<'a> {
     #[cfg(not(target_os = "macos"))]
     fn mark_dir(&self, _path: &Path) {}
 
-    /// On a disk without extended attributes, macOS keeps those of `x` in a file `._x`. Whether
-    /// `path` is such a file with the mark in it, which an entry must not replace.
+    /// Look for the mark on a file that was just put in place.
     #[cfg(target_os = "macos")]
-    fn holds_mark(&self, path: &Path) -> bool {
-        use std::io::Read;
-        let Some(value) = self.quarantine.as_deref().filter(|v| !v.is_empty()) else {
-            return false;
-        };
-        let is_store_name =
-            path.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b"._"));
-        if !is_store_name || !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
-            return false;
+    fn check_mark(&self, path: &Path) {
+        let Some(value) = &self.quarantine else { return };
+        match xattr::get(path, QUARANTINE) {
+            Ok(Some(found)) if found == *value => {}
+            // A mode can forbid reading it, which does not say that it is gone.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+            _ => self.quarantine_lost(),
         }
-        // The attributes are at the start of the file.
-        let mut start = Vec::new();
-        let read = File::open(path).and_then(|f| f.take(64 * 1024).read_to_end(&mut start));
-        // The magic number of an AppleDouble file.
-        read.is_ok()
-            && start.starts_with(&[0, 5, 22, 7])
-            && start.windows(value.len()).any(|part| part == value)
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn holds_mark(&self, _path: &Path) -> bool {
-        false
+    fn check_mark(&self, _path: &Path) {}
+
+    /// Where the disk keeps attributes beside files, an entry named `._x`, or below a folder of
+    /// that name, could change or remove the mark. Reports such an entry.
+    fn refuses(&self, state: &mut State, name: &str) -> bool {
+        let refused = self.attributes_beside && name.split('/').any(|part| part.starts_with("._"));
+        if refused {
+            state.skip(name, "not extracted: this disk keeps file attributes in '._' files");
+        }
+        refused
     }
 
     /// Like `create_dir_all`, but notes which folders are new.
@@ -353,6 +356,9 @@ impl<'a> Extractor<'a> {
         self.cancel.check()?;
         let name = clean_entry_path(raw)?;
         let mut state = self.lock();
+        if self.refuses(&mut state, &name) {
+            return Ok(());
+        }
         if let Some(path) = self.enter(&mut state, &name, &name)? {
             let id = id_of(&path)?;
             if state.written.contains(&id) {
@@ -483,6 +489,9 @@ impl<'a> Extractor<'a> {
         name: String,
         is_link: bool,
     ) -> Result<Option<Slot>, RustyRarError> {
+        if self.refuses(state, &name) {
+            return Ok(None);
+        }
         let (folder, leaf) = name.rsplit_once('/').unwrap_or(("", &name));
         let Some(folder) = self.enter(state, folder, &name)? else {
             return Ok(None);
@@ -550,11 +559,6 @@ impl<'a> Extractor<'a> {
     /// Decide what happens to an entry. Called when it is opened and again when it is put in
     /// place, because another entry or program may have taken the name in between.
     fn decide(&self, state: &mut State, slot: &Slot) -> Result<Decision, RustyRarError> {
-        if self.holds_mark(&slot.path) {
-            let reason = "this disk keeps the \"downloaded from the internet\" mark in this file";
-            state.skip(&slot.name, reason);
-            return Ok(Decision::Skip);
-        }
         // The same name again: the last one wins.
         if let Some(placed) = state.placed.get(&slot.key) {
             return Ok(Decision::Replace(placed.path.clone()));
@@ -610,6 +614,8 @@ impl<'a> Extractor<'a> {
         if state.placed.get(&slot.key).is_some_and(|p| p.seq > slot.seq) {
             return Ok(None);
         }
+        // The system moves the attributes with a file, but leaves them behind if it cannot.
+        let beside = self.attributes_beside.then(|| attributes_file(&temp));
         let mut replaced = None;
         let path = loop {
             let path = match self.decide(state, slot)? {
@@ -638,6 +644,9 @@ impl<'a> Extractor<'a> {
                 Some(back) => temp = back,
             }
         };
+        if let Some(beside) = beside {
+            let _ = fs::remove_file(beside);
+        }
         let landed = state.add_file(&path, replaced.as_ref())?;
         if slot.is_link
             && replaced.is_some()
@@ -926,9 +935,10 @@ impl OutFile<'_> {
         let temp = temp.into_temp_path();
 
         let mut state = extractor.lock();
-        if extractor.place(&mut state, &self.slot, temp)?.is_none() {
+        let Some(landed) = extractor.place(&mut state, &self.slot, temp)? else {
             return Ok(());
-        }
+        };
+        extractor.check_mark(&landed.path);
         if let Err(e) = details {
             report_details(&mut state, &self.slot.name, &e);
         }
@@ -946,6 +956,25 @@ fn temp_builder() -> tempfile::Builder<'static, 'static> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(".rustyrar-").suffix(".tmp");
     builder
+}
+
+/// The file that holds the attributes of `path` on a disk that cannot hold them itself.
+fn attributes_file(path: &Path) -> PathBuf {
+    let mut name = std::ffi::OsString::from("._");
+    name.push(path.file_name().unwrap_or_default());
+    path.with_file_name(name)
+}
+
+/// Whether macOS keeps the attributes of files in `folder` in files beside them, found by marking
+/// a temporary file there. Nothing is left behind.
+#[cfg(target_os = "macos")]
+fn keeps_attributes_beside(folder: &Path, value: &[u8]) -> bool {
+    use xattr::FileExt;
+    let Ok(probe) = temp_builder().tempfile_in(folder) else {
+        return false;
+    };
+    probe.as_file().set_xattr(QUARANTINE, value).is_ok()
+        && attributes_file(probe.path()).is_file()
 }
 
 fn exists(path: &Path) -> io::Result<bool> {

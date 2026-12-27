@@ -2,10 +2,12 @@
 #![cfg(target_os = "macos")]
 
 use rustyrar_core::{
-    ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, ExtractOptions, ExtractTarget,
-    OperationSummary, ProgressTracker, create_archive, extract_archive,
+    ArchiveFormat, CancelToken, CompressionLevel, ConflictChoice, CreateOptions, EntryMeta,
+    ExtractOptions, ExtractTarget, Extractor, OperationSummary, ProgressTracker, create_archive,
+    extract_archive, resolve_volume_set,
 };
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -246,61 +248,274 @@ fn a_mark_that_cannot_be_read_is_reported_once() {
     assert_eq!(fs::read_to_string(dest.join(FILES[2])).unwrap(), FILES[2]);
 }
 
-/// An ExFAT disk image, detached when dropped.
-struct ExFat {
+/// A disk image without extended attributes, detached when dropped. There macOS keeps those of
+/// `x` in a file `._x`, which an archive can name.
+struct Disk {
     mount: PathBuf,
     _tmp: TempDir,
 }
 
-impl ExFat {
-    fn new() -> Self {
+/// The file systems to try, with an image size that each accepts.
+const DISKS: [(&str, &str); 2] = [("ExFAT", "20m"), ("MS-DOS FAT32", "40m")];
+
+impl Disk {
+    /// `None`, with a message, if this system cannot make or attach such an image.
+    fn new((file_system, size): (&str, &str)) -> Option<Self> {
         let tmp = TempDir::new().unwrap();
         let image = tmp.path().join("disk.dmg");
         let mount = tmp.path().join("mnt");
         fs::create_dir(&mount).unwrap();
-        let run = |command: &mut Command| assert!(command.status().unwrap().success());
-        run(Command::new("hdiutil")
-            .args(["create", "-quiet", "-size", "20m", "-fs", "ExFAT", "-volname", "RRTEST"])
-            .arg(&image));
-        run(Command::new("hdiutil")
-            .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
-            .arg(&mount)
-            .arg(&image));
-        Self { mount, _tmp: tmp }
+        let run = |command: &mut Command| command.status().is_ok_and(|status| status.success());
+        let made = run(Command::new("hdiutil")
+            .args(["create", "-quiet", "-size", size, "-fs", file_system, "-volname", "RRTEST"])
+            .arg(&image))
+            && run(Command::new("hdiutil")
+                .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
+                .arg(&mount)
+                .arg(&image));
+        if !made {
+            // Written directly, so that the test runner does not hide it.
+            let message = "hdiutil cannot make or attach an image";
+            let _ = writeln!(std::io::stderr(), "NOT TESTED on {file_system}: {message}");
+            return None;
+        }
+        Some(Self { mount, _tmp: tmp })
     }
 }
 
-impl Drop for ExFat {
+impl Drop for Disk {
     fn drop(&mut self) {
-        let _ = Command::new("hdiutil").args(["detach", "-quiet", "-force"]).arg(&self.mount).status();
+        let status =
+            Command::new("hdiutil").args(["detach", "-quiet", "-force"]).arg(&self.mount).status();
+        if !status.is_ok_and(|status| status.success()) {
+            let message = format!("a test image is still mounted at {}", self.mount.display());
+            // A second panic would abort without the first one's message.
+            assert!(std::thread::panicking(), "{message}");
+            eprintln!("{message}");
+        }
     }
 }
 
-/// There macOS keeps the attributes of `x` in a file `._x`, which an archive can name.
+fn disks() -> impl Iterator<Item = Disk> {
+    DISKS.into_iter().filter_map(Disk::new)
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    File,
+    Folder,
+    Symlink,
+    Hardlink,
+}
+
+fn tar_of(path: &Path, entries: &[(Kind, &str)]) {
+    let mut tar = tar::Builder::new(fs::File::create(path).unwrap());
+    for &(kind, name) in entries {
+        let mut header = tar::Header::new_ustar();
+        header.set_mode(0o755);
+        header.set_size(0);
+        match kind {
+            Kind::File => {
+                header.set_size(4);
+                tar.append_data(&mut header, name, b"junk".as_slice()).unwrap();
+            }
+            Kind::Folder => {
+                header.set_entry_type(tar::EntryType::Directory);
+                tar.append_data(&mut header, name, b"".as_slice()).unwrap();
+            }
+            Kind::Symlink => {
+                header.set_entry_type(tar::EntryType::Symlink);
+                tar.append_link(&mut header, name, "a").unwrap();
+            }
+            Kind::Hardlink => {
+                header.set_entry_type(tar::EntryType::Link);
+                tar.append_link(&mut header, name, "a").unwrap();
+            }
+        }
+    }
+    tar.finish().unwrap();
+}
+
+fn names_below(root: &Path) -> Vec<String> {
+    walkdir::WalkDir::new(root)
+        .min_depth(1)
+        .into_iter()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+fn assert_no_stray(root: &Path) {
+    let names = names_below(root);
+    assert!(!names.iter().any(|n| n.starts_with("._.rustyrar-")), "{names:?}");
+}
+
 #[test]
 fn an_entry_cannot_take_the_mark_away_on_a_disk_without_attributes() {
-    let disk = ExFat::new();
-    let tmp = TempDir::new().unwrap();
-    let cases: [&[&str]; 3] = [
-        &["d/a", "d/._a", "._d"],
-        &["d/._a", "d/a"],
-        &["d/._a", "d/a", "d/._a"],
+    use Kind::{File, Folder, Hardlink, Symlink};
+    let cases: [&[(Kind, &str)]; 6] = [
+        &[(File, "d/a"), (File, "d/._a"), (File, "._d")],
+        &[(File, "d/._a"), (File, "d/a")],
+        &[(File, "d/._a"), (File, "d/a"), (File, "d/._a")],
+        &[(File, "._a/x"), (File, "a")],
+        &[(File, "._b"), (File, "._B"), (File, "b 2"), (File, "._B")],
+        &[(Folder, "._e"), (File, "a"), (Symlink, "._l"), (Hardlink, "._h"), (File, "d/._f/g")],
     ];
-    for (i, names) in cases.iter().enumerate() {
-        let path = tmp.path().join(format!("{i}.tar"));
-        let mut tar = tar::Builder::new(fs::File::create(&path).unwrap());
-        for name in *names {
-            let mut header = tar::Header::new_ustar();
-            header.set_size(4);
-            header.set_mode(0o644);
-            tar.append_data(&mut header, name, b"junk".as_slice()).unwrap();
-        }
-        tar.finish().unwrap();
-        set_mark(&path, MARK);
+    for disk in disks() {
+        let tmp = TempDir::new().unwrap();
+        for (i, entries) in cases.iter().enumerate() {
+            let path = tmp.path().join(format!("{i}.tar"));
+            tar_of(&path, entries);
+            set_mark(&path, MARK);
 
-        let dest = disk.mount.join(i.to_string());
-        extract(&path, &dest);
-        assert_eq!(mark_of(&dest.join("d/a")).as_deref(), Some(MARK), "{names:?}");
-        assert_eq!(mark_of(&dest.join("d")).as_deref(), Some(MARK), "{names:?}");
+            let dest = disk.mount.join(i.to_string());
+            let summary = extract(&path, &dest);
+
+            let mut refused = Vec::new();
+            for &(_, name) in *entries {
+                if name.split('/').any(|part| part.starts_with("._")) {
+                    refused.push(name);
+                    continue;
+                }
+                assert_eq!(mark_of(&dest.join(name)).as_deref(), Some(MARK), "case {i}: {name}");
+                if let Some((folder, _)) = name.split_once('/') {
+                    assert_eq!(mark_of(&dest.join(folder)).as_deref(), Some(MARK), "case {i}");
+                }
+            }
+            let skipped: Vec<&str> = summary.skipped.iter().map(|s| s.path.as_str()).collect();
+            assert_eq!(skipped, refused, "case {i}");
+            assert_no_stray(&dest);
+        }
+    }
+}
+
+#[test]
+fn an_entry_cannot_take_away_the_mark_of_a_file_that_was_there() {
+    for disk in disks() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("t.tar");
+        tar_of(&path, &[(Kind::File, "._a")]);
+        set_mark(&path, MARK);
+        fs::write(disk.mount.join("a"), "mine").unwrap();
+        set_mark(&disk.mount.join("a"), b"0081;00000000;Mine;");
+
+        let summary = extract(&path, &disk.mount);
+        assert_eq!(summary.skipped.len(), 1);
+        assert_eq!(mark_of(&disk.mount.join("a")).as_deref(), Some(&b"0081;00000000;Mine;"[..]));
+    }
+}
+
+#[test]
+fn an_unmarked_archive_keeps_its_dot_files() {
+    for disk in disks() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("t.tar");
+        tar_of(&path, &[(Kind::File, "._x/y")]);
+
+        let summary = extract(&path, &disk.mount.join("dest"));
+        assert_eq!(reasons(&summary), [""; 0]);
+        assert_eq!(fs::read(disk.mount.join("dest/._x/y")).unwrap(), b"junk");
+    }
+}
+
+/// The user's own folder `._a` is where the mark of `a` would go.
+#[test]
+fn a_mark_that_the_disk_loses_is_reported() {
+    for disk in disks() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("t.tar");
+        tar_of(&path, &[(Kind::File, "a")]);
+        set_mark(&path, MARK);
+        fs::create_dir(disk.mount.join("._a")).unwrap();
+
+        let summary = extract(&path, &disk.mount);
+        assert_eq!(reasons(&summary), [LOST]);
+        assert_eq!(fs::read(disk.mount.join("a")).unwrap(), b"junk");
+        assert_no_stray(&disk.mount);
+    }
+}
+
+#[test]
+fn nothing_is_left_behind_without_success() {
+    for disk in disks() {
+        let tracker = ProgressTracker::noop("extract");
+        let cancel = CancelToken::new();
+        let dest = disk.mount.join("dest");
+        fs::create_dir(&dest).unwrap();
+        let before = names_below(&disk.mount);
+        let ex = Extractor::new(&dest, false, None, &tracker, &cancel)
+            .unwrap()
+            .with_quarantine(Some(MARK.to_vec()));
+        // Looking at the disk left nothing.
+        assert_eq!(names_below(&disk.mount), before);
+
+        let put = |name: &str| {
+            let mut out = ex.file(name, EntryMeta::default()).unwrap().unwrap();
+            out.write_all(b"text").unwrap();
+            out
+        };
+        put("d/done").commit().unwrap();
+        drop(put("d/dropped"));
+        let open = put("d/cancelled");
+        cancel.cancel();
+        assert!(open.commit().is_err());
+        drop(ex);
+        assert_eq!(names_below(&disk.mount), before);
+    }
+}
+
+#[test]
+fn a_mark_that_is_gone_after_placing_is_reported() {
+    let tmp = TempDir::new().unwrap();
+    let dest = tmp.path().to_path_buf();
+    // Asked at commit, when the temporary file is marked and not yet in place.
+    let ask = |_: &Path| {
+        for entry in fs::read_dir(&dest).unwrap().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(".rustyrar-") {
+                xattr::remove(entry.path(), NAME).unwrap();
+            }
+        }
+        ConflictChoice::Replace
+    };
+    let tracker = ProgressTracker::noop("extract");
+    let cancel = CancelToken::new();
+    let ex = Extractor::new(&dest, false, Some(&ask), &tracker, &cancel)
+        .unwrap()
+        .with_quarantine(Some(MARK.to_vec()));
+    let out = ex.file("a", EntryMeta::default()).unwrap().unwrap();
+    fs::write(dest.join("a"), "appeared").unwrap();
+    out.commit().unwrap();
+
+    assert_eq!(reasons(&ex.finish(ArchiveFormat::Tar, 1).unwrap()), [LOST]);
+}
+
+#[test]
+fn a_file_without_any_permission_is_not_reported() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("t.tar");
+    let mut tar = tar::Builder::new(fs::File::create(&path).unwrap());
+    let mut header = tar::Header::new_ustar();
+    header.set_size(1);
+    header.set_mode(0);
+    tar.append_data(&mut header, "a", b"a".as_slice()).unwrap();
+    tar.finish().unwrap();
+    set_mark(&path, MARK);
+
+    let dest = tmp.path().join("dest");
+    let summary = extract(&path, &dest);
+    assert_eq!(reasons(&summary), [""; 0]);
+    mode(&dest.join("a"), 0o600);
+    assert_eq!(mark_of(&dest.join("a")).as_deref(), Some(MARK));
+}
+
+/// The mark is read from the first volume, so it must be found from any other.
+#[test]
+fn the_first_rar_volume_is_found_from_a_later_one() {
+    let tmp = TempDir::new().unwrap();
+    for name in ["new.part1.rar", "new.part2.rar", "old.rar", "old.r00"] {
+        fs::write(tmp.path().join(name), name).unwrap();
+    }
+    for (opened, first) in [("new.part2.rar", "new.part1.rar"), ("old.r00", "old.rar")] {
+        let set = resolve_volume_set(&tmp.path().join(opened)).unwrap();
+        assert_eq!(set.first_volume, tmp.path().join(first));
     }
 }
