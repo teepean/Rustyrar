@@ -10,6 +10,16 @@
 	<string>RustyRAR</string>
 	<key>CFBundleIconFile</key>
 	<string>RustyRAR</string>
+	<!-- For Finder, which gives the disks that the extension watches an icon of the app. This one looks
+	     like that of a disk. The icon of the app itself is CFBundleIconFile. -->
+	<key>CFBundleIcons</key>
+	<dict>
+		<key>CFBundlePrimaryIcon</key>
+		<dict>
+			<key>CFBundleSymbolName</key>
+			<string>externaldrive</string>
+		</dict>
+	</dict>
 	<key>CFBundleIdentifier</key>
 	<string>dev.rustyrar.native</string>
 	<key>CFBundleInfoDictionaryVersion</key>
