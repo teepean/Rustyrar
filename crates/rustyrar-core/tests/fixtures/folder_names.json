@@ -1,0 +1,29 @@
+[
+  ["a.zip", "a"],
+  ["a.tar.gz", "a"],
+  ["b.part1.rar", "b"],
+  ["c.7z.001", "c"],
+  ["d.r00", "d"],
+  ["e.TAR.XZ", "e"],
+  ["f.v2.zip", "f.v2"],
+  ["g.tbz2", "g"],
+  ["h.zstd", "h"],
+  ["data.001", "data"],
+
+  ["Vol. 1 final.001", "Vol"],
+  ["a.b c.001", "a"],
+  ["a. b.001", "a"],
+  ["a.b c.r00", "a.b c"],
+  [".env.001", ".env"],
+  ["a\n.001", "a\n"],
+  ["a.001\n", "a"],
+  [".zip", ".zip"],
+
+  ["...zip", "archive"],
+  ["..zip", "archive"],
+  ["..a.001", "archive"],
+  ["...001", "archive"],
+  ["...tar.gz", "archive"],
+  ["...part1.rar", "archive"],
+  ["....001", "archive"]
+]
