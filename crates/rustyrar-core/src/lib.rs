@@ -1,3 +1,4 @@
+pub mod checksum;
 pub mod detect;
 pub mod extract_out;
 pub mod formats;
@@ -10,6 +11,7 @@ pub mod volume;
 
 use thiserror::Error;
 
+pub use checksum::{ChecksumKind, FileChecksums, checksum_files};
 pub use detect::{archive_folder_stem, detect_by_extension, detect_format};
 pub use extract_out::{ConflictHandler, EntryMeta, Extractor, OutFile};
 pub use formats::sevenz_plan::sevenz_defaults;
@@ -19,8 +21,8 @@ pub use model::{
     SkippedEntry, TestSummary,
 };
 pub use ops::{
-    create_archive, extract_archive, extract_archive_with, list_archive, preview_entry,
-    resolve_extract_destination, test_archive, zip_bomb_ratio,
+    create_archive, extract_archive, extract_archive_with, extract_entry_to, list_archive,
+    preview_entry, resolve_extract_destination, test_archive, zip_bomb_ratio,
 };
 pub use progress::{CancelToken, ProgressEvent, ProgressTracker};
 pub use security::normalize_archive_entry_path;

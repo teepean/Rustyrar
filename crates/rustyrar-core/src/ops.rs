@@ -6,11 +6,12 @@ use crate::extract_out::QUARANTINE;
 use crate::extract_out::{ConflictHandler, Extractor};
 use crate::formats::{libarchive_fmt, rar_fmt, sevenz_fmt, tar_fmt, zip_fmt, zstd_fmt};
 use crate::model::{
-    ArchiveFormat, ArchiveListing, CreateOptions, ExtractOptions, ExtractTarget, OperationSummary,
-    PreviewContent, TestSummary,
+    ArchiveFormat, ArchiveListing, ConflictChoice, CreateOptions, ExtractOptions, ExtractTarget,
+    OperationSummary, PreviewContent, TestSummary,
 };
 use crate::progress::{CancelToken, ProgressTracker};
-use crate::volume::resolve_volume_set;
+use crate::security::normalize_archive_entry_path;
+use crate::volume::{VolumeSet, resolve_volume_set};
 use crate::RustyRarError;
 
 /// Inspect an archive's contents without extracting it to disk.
@@ -97,17 +98,69 @@ pub fn extract_archive_with(
     let path = opts.archive_path.as_path();
     let format = detect_format(path)?;
     let volumes = resolve_volume_set(path)?;
-    let volume_count = volumes.volume_count();
     let dest_dir = resolve_extract_destination(path, &opts.target);
-    let pw = opts.password.as_deref().filter(|s| !s.is_empty());
+    let ex = Extractor::new(&dest_dir, opts.overwrite, on_conflict, tracker, cancel)?;
+    let password = opts.password.as_deref();
     let selected = &opts.selected_entries;
-    let mut ex = Extractor::new(&dest_dir, opts.overwrite, on_conflict, tracker, cancel)?;
+    let result = extract_into(ex, path, &volumes, format, password, selected, threads)
+        .and_then(|ex| ex.finish(format, volumes.volume_count()));
+    cancelled_or(result, cancel)
+}
+
+/// Extract one entry into `dir`, with the quarantine mark of the archive, and return its path. That
+/// is below `dir` as in the archive.
+///
+/// `entry` is the path as listed. A folder comes with everything in it. If the name occurs several
+/// times, the last entry wins.
+///
+/// Nothing is overwritten: a file whose name is taken gets a number, and a folder joins the one that
+/// is there. An entry that is missing or has to be skipped is an error, and so is a link that would
+/// lead nowhere. What is skipped inside a folder is not reported, nor that the mark could not be
+/// kept.
+pub fn extract_entry_to(
+    archive: &Path,
+    entry: &str,
+    password: Option<&str>,
+    dir: &Path,
+    tracker: &ProgressTracker,
+    cancel: &CancelToken,
+) -> Result<PathBuf, RustyRarError> {
+    let format = detect_format(archive)?;
+    let name = normalize_archive_entry_path(entry)?;
+    let is_one_file = matches!(
+        format,
+        ArchiveFormat::Gz | ArchiveFormat::Zst | ArchiveFormat::Bz2 | ArchiveFormat::Xz
+    );
+    // These formats ignore what is selected.
+    if name.is_empty()
+        || is_one_file && list_archive(archive, None)?.entries.iter().all(|e| e.path != name)
+    {
+        return Err(RustyRarError::EntryNotFound(entry.to_owned()));
+    }
+    let volumes = resolve_volume_set(archive)?;
+    let keep_both = |_: &Path| ConflictChoice::KeepBoth;
+    let selected = [name.clone()];
+    let ex = Extractor::new(dir, false, Some(&keep_both), tracker, cancel)?.for_entry(name);
+    let result = extract_into(ex, archive, &volumes, format, password, &selected, 0);
+    cancelled_or(result.and_then(Extractor::finish_entry), cancel)
+}
+
+/// Give the selected entries, or all, to `ex`, and return it to be finished.
+fn extract_into<'a>(
+    mut ex: Extractor<'a>,
+    path: &Path,
+    volumes: &VolumeSet,
+    format: ArchiveFormat,
+    password: Option<&str>,
+    selected: &[String],
+    threads: usize,
+) -> Result<Extractor<'a>, RustyRarError> {
+    let pw = password.filter(|s| !s.is_empty());
     match quarantine_of(&volumes.first_volume) {
         Ok(mark) => ex = ex.with_quarantine(mark),
         Err(_) => ex.quarantine_lost(),
     }
-
-    let result = match format {
+    match format {
         ArchiveFormat::Zip => zip_fmt::extract_zip(path, pw, selected, threads, &ex),
         ArchiveFormat::SevenZ => sevenz_fmt::extract_7z(path, pw, selected, &ex),
         ArchiveFormat::Rar => rar_fmt::extract_rar(path, pw, selected, &ex),
@@ -122,9 +175,8 @@ pub fn extract_archive_with(
         | ArchiveFormat::Iso
         | ArchiveFormat::Cab
         | ArchiveFormat::Lha => libarchive_fmt::extract(path, format, selected, &ex),
-    };
-    let result = result.and_then(|()| ex.finish(format, volume_count));
-    cancelled_or(result, cancel)
+    }?;
+    Ok(ex)
 }
 
 /// The "downloaded from the internet" mark of an archive.

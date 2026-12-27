@@ -152,7 +152,7 @@ pub(crate) fn input_error(path: &Path, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), message)
 }
 
-fn not_a_regular_file(path: &Path) -> RustyRarError {
+pub(crate) fn not_a_regular_file(path: &Path) -> RustyRarError {
     RustyRarError::InvalidInput(format!("'{}' is not a regular file", path.display()))
 }
 

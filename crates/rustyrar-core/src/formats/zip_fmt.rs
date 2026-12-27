@@ -8,7 +8,7 @@ use zip::read::ZipFile;
 use zip::write::{FileOptions, FullFileOptions, SimpleFileOptions};
 use zip::{AesMode, CompressionMethod, System, ZipArchive, ZipWriter};
 
-use crate::extract_out::{EntryMeta, Extractor, entry_key};
+use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::{
     InputFile, InputItem, Inputs, ItemKind, PASSWORD_CHECK_LEN, add_symlink,
     build_listing_from_volumes, collect_input_items, is_symlink_mode, make_entry,
@@ -314,7 +314,7 @@ pub fn extract_zip(
     let mut dirs: Vec<(String, EntryMeta)> = Vec::new();
     // Entries with the same name stay together, so that they are opened in archive order and the
     // last one wins.
-    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut groups: Vec<Vec<(u64, usize)>> = Vec::new();
     let mut group_of: HashMap<String, usize> = HashMap::new();
     let mut total_files = 0u64;
     let mut total_bytes = 0u64;
@@ -339,13 +339,17 @@ pub fn extract_zip(
         if entry.encrypted() {
             encrypted.push((entry.size(), i));
         }
-        let group = *group_of.entry(entry_key(&raw_name)).or_insert(groups.len());
+        let entry_start = entry.central_header_start();
+        let group = *group_of.entry(ex.key(&raw_name)).or_insert(groups.len());
         if group == groups.len() {
             groups.push(Vec::new());
         }
-        groups[group].push(i);
+        // The library gives a repeated name the place of the first entry and the rest of the last.
+        // The place in the index of the archive tells the real order.
+        groups[group].push((entry_start, i));
     }
 
+    groups.iter_mut().for_each(|group| group.sort_unstable());
     check_password(&mut index_archive, encrypted, password, ex.cancel)?;
     ex.tracker.set_totals(total_files, total_bytes);
     for (raw_name, meta) in dirs {
@@ -369,7 +373,7 @@ pub fn extract_zip(
                         *worker = Some((archive, vec![0u8; 1024 * 1024]));
                     }
                     let (archive, copy_buf) = worker.as_mut().expect("worker state");
-                    for &idx in group {
+                    for &(_, idx) in group {
                         ex.cancel.check()?;
                         extract_entry(open_entry(archive, idx, password)?, copy_buf, ex)?;
                     }

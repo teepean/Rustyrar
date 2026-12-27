@@ -21,7 +21,7 @@ use tempfile::{NamedTempFile, TempPath};
 use crate::RustyRarError;
 use crate::model::{ArchiveFormat, ConflictChoice, OperationSummary, SkippedEntry};
 use crate::progress::{CancelToken, ProgressTracker, TrackedWriter};
-use crate::security::clean_entry_path;
+use crate::security::{clean_entry_path, normalize_archive_entry_path};
 
 /// Gatekeeper warns before it runs a downloaded app. This marks one as downloaded.
 #[cfg(target_os = "macos")]
@@ -84,6 +84,20 @@ struct State {
     choices: HashMap<String, (Existing, ConflictChoice)>,
     links: Vec<Link>,
     skipped: Vec<SkippedEntry>,
+    /// Set when only one entry is extracted.
+    wanted: Option<Wanted>,
+}
+
+/// The one entry to extract. A folder comes with what is in it, and nothing else is given to the
+/// `Extractor`.
+struct Wanted {
+    /// The normalized path, as in a listing.
+    name: String,
+    /// What became of the last entry with this name so far, by its place in the archive: where it
+    /// is, or why it was skipped.
+    outcome: Option<(u64, Result<PathBuf, String>)>,
+    /// The folder with this name, which may have no entry of its own, or why it cannot be made.
+    folder: Option<Result<PathBuf, String>>,
 }
 
 /// A folder, with the details to set at the end.
@@ -180,13 +194,48 @@ fn id_of(path: &Path) -> io::Result<FileId> {
     file_id(path, &fs::symlink_metadata(path)?)
 }
 
-/// Entries with the same key are the same file, and the last one wins.
-pub(crate) fn entry_key(raw: &str) -> String {
+fn entry_key(raw: &str) -> String {
     let parts: Vec<&str> = raw.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
     parts.join("/")
 }
 
 impl State {
+    /// Entries with the same key are the same file, and the last one wins.
+    fn key(&self, raw: &str) -> String {
+        // A listing does not tell different spellings of one path apart, so one entry that was
+        // chosen there means all of them.
+        let listed = self.wanted.as_ref().and_then(|_| normalize_archive_entry_path(raw).ok());
+        listed.unwrap_or_else(|| entry_key(raw))
+    }
+
+    /// Note what became of an entry, if it is the one that is wanted. A later one counts more.
+    fn note(&mut self, name: &str, seq: u64, outcome: Result<PathBuf, String>) {
+        if let Some(wanted) = self.wanted.as_mut().filter(|wanted| wanted.name == name)
+            && wanted.outcome.as_ref().is_none_or(|(earlier, _)| *earlier <= seq)
+        {
+            wanted.outcome = Some((seq, outcome));
+        }
+    }
+
+    /// Where the wanted entry is. Call when everything is in place.
+    fn find_wanted(&mut self) -> Result<Option<PathBuf>, RustyRarError> {
+        let Some(Wanted { name, outcome, folder }) = self.wanted.take() else {
+            return Ok(None);
+        };
+        let failed = |reason| RustyRarError::Other(format!("'{name}' was not extracted: {reason}"));
+        let Some(found) = outcome.map(|(_, outcome)| outcome).or(folder) else {
+            return Err(RustyRarError::EntryNotFound(name));
+        };
+        let path = found.map_err(failed)?;
+        if let Ok(target) = fs::read_link(&path)
+            && fs::metadata(&path).is_err()
+        {
+            let target = target.display();
+            return Err(failed(format!("link to '{target}', which is not there")));
+        }
+        Ok(Some(path))
+    }
+
     fn add_dir(&mut self, path: &Path) -> io::Result<()> {
         let id = id_of(path)?;
         self.written.insert(id.clone());
@@ -210,7 +259,20 @@ impl State {
         Ok(file)
     }
 
+    /// Report the current entry of the archive as skipped.
     fn skip(&mut self, name: &str, reason: impl Into<String>) {
+        self.skip_at(name, self.next_seq, reason);
+    }
+
+    /// Like `skip`, for an entry that may have been opened before others.
+    fn skip_at(&mut self, name: &str, seq: u64, reason: impl Into<String>) {
+        let reason = reason.into();
+        self.note(name, seq, Err(reason.clone()));
+        self.report(name, reason);
+    }
+
+    /// Report something that does not say that an entry was skipped.
+    fn report(&mut self, name: &str, reason: impl Into<String>) {
         self.skipped.push(SkippedEntry {
             path: name.to_owned(),
             reason: reason.into(),
@@ -274,6 +336,18 @@ impl<'a> Extractor<'a> {
             }
         }
         self
+    }
+
+    /// Extract only the entry with this normalized path, and use `finish_entry()` at the end.
+    /// Entries that are neither that nor below it must not be given.
+    pub(crate) fn for_entry(self, name: String) -> Self {
+        self.lock().wanted = Some(Wanted { name, outcome: None, folder: None });
+        self
+    }
+
+    /// Entries with the same key are the same file, and the last one wins.
+    pub(crate) fn key(&self, raw: &str) -> String {
+        self.lock().key(raw)
     }
 
     /// The archive is marked, or may be, and what is extracted will not be.
@@ -360,6 +434,8 @@ impl<'a> Extractor<'a> {
             return Ok(());
         }
         if let Some(path) = self.enter(&mut state, &name, &name)? {
+            let seq = state.next_seq;
+            state.note(&name, seq, Ok(path.clone()));
             let id = id_of(&path)?;
             if state.written.contains(&id) {
                 state.dirs.insert(id, Dir { path, name, meta });
@@ -371,13 +447,13 @@ impl<'a> Extractor<'a> {
     /// Report an entry that a format cannot extract.
     pub(crate) fn skip(&self, raw: &str, reason: &str) -> Result<(), RustyRarError> {
         let name = clean_entry_path(raw)?;
-        self.report(&name, reason);
+        self.lock().skip(&name, reason);
         Ok(())
     }
 
     /// Report something that was left out and is not an entry.
     pub(crate) fn report(&self, name: &str, reason: &str) {
-        self.lock().skip(name, reason);
+        self.lock().report(name, reason);
     }
 
     /// Open a file for writing. `None` means that the entry is skipped, and already reported.
@@ -432,7 +508,8 @@ impl<'a> Extractor<'a> {
             return Ok(());
         };
         if !hard && (target.is_empty() || !self.stays_inside(parent_of(&slot.path), target)) {
-            state.skip(&slot.name, format!("link to '{target}' leads outside the destination"));
+            let reason = format!("link to '{target}' leads outside the destination");
+            state.skip_at(&slot.name, slot.seq, reason);
             return Ok(());
         }
         state.links.push(Link {
@@ -445,28 +522,15 @@ impl<'a> Extractor<'a> {
 
     /// Create the links, set the folder details and report the result.
     pub fn finish(
-        mut self,
+        self,
         format: ArchiveFormat,
         volume_count: usize,
     ) -> Result<OperationSummary, RustyRarError> {
-        self.cancel.check()?;
-        let mut state = self.lock();
-        self.create_links(&mut state)?;
-        // Nothing can fail from here on. This changes folder dates, so it comes before those.
-        state.set_aside.clear();
-        restore_dirs(&mut state);
-        if self.quarantine_lost.load(Ordering::Relaxed) {
-            let dest = self.dest.display().to_string();
-            state.skip(&dest, "the \"downloaded from the internet\" mark could not be kept");
-        }
-        let skipped = std::mem::take(&mut state.skipped);
-        drop(state);
-        self.succeeded = true;
-
-        self.tracker.finish();
-        let snap = self.tracker.snapshot();
+        let (tracker, output_path) = (self.tracker, self.dest.clone());
+        let (skipped, _) = self.complete()?;
+        let snap = tracker.snapshot();
         Ok(OperationSummary {
-            output_path: self.dest.clone(),
+            output_path,
             format,
             files_processed: snap.files_done,
             bytes_processed: snap.bytes_done,
@@ -475,6 +539,33 @@ impl<'a> Extractor<'a> {
             volume_count,
             skipped,
         })
+    }
+
+    /// Like `finish()`, for the entry given to `for_entry()`. Returns where it is. It is an error
+    /// if it was skipped or not found.
+    pub(crate) fn finish_entry(self) -> Result<PathBuf, RustyRarError> {
+        let (_, path) = self.complete()?;
+        path.ok_or_else(|| RustyRarError::Other("no entry was chosen".to_owned()))
+    }
+
+    fn complete(mut self) -> Result<(Vec<SkippedEntry>, Option<PathBuf>), RustyRarError> {
+        self.cancel.check()?;
+        let mut state = self.lock();
+        self.create_links(&mut state)?;
+        let path = state.find_wanted()?;
+        // Nothing can fail from here on. This changes folder dates, so it comes before those.
+        state.set_aside.clear();
+        restore_dirs(&mut state);
+        if self.quarantine_lost.load(Ordering::Relaxed) {
+            let dest = self.dest.display().to_string();
+            state.report(&dest, "the \"downloaded from the internet\" mark could not be kept");
+        }
+        let skipped = std::mem::take(&mut state.skipped);
+        drop(state);
+        self.succeeded = true;
+
+        self.tracker.finish();
+        Ok((skipped, path))
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -497,7 +588,7 @@ impl<'a> Extractor<'a> {
             return Ok(None);
         };
         let slot = Slot {
-            key: entry_key(raw),
+            key: state.key(raw),
             path: folder.join(leaf),
             seq: state.next_seq,
             is_link,
@@ -521,6 +612,7 @@ impl<'a> Extractor<'a> {
         entry: &str,
     ) -> Result<Option<PathBuf>, RustyRarError> {
         let mut path = self.dest.clone();
+        let mut entered = String::new();
         for part in folder.split('/').filter(|p| !p.is_empty()) {
             path.push(part);
             let is_dir = match fs::symlink_metadata(&path) {
@@ -545,11 +637,20 @@ impl<'a> Extractor<'a> {
                 }
                 Err(e) => return Err(e.into()),
             };
+            let reason = || format!("'{}' exists and is not a folder", path.display());
+            if let Some(wanted) = &mut state.wanted {
+                entered = if entered.is_empty() { part.to_owned() } else { entered + "/" + part };
+                if is_dir && entered == wanted.name {
+                    wanted.folder = Some(Ok(path.clone()));
+                } else if !is_dir && Path::new(&wanted.name).starts_with(&entered) {
+                    wanted.folder = Some(Err(reason()));
+                }
+            }
             if !is_dir {
                 if !self.overwrite && self.on_conflict.is_none() {
                     return Err(RustyRarError::AlreadyExists(path.display().to_string()));
                 }
-                state.skip(entry, format!("'{}' exists and is not a folder", path.display()));
+                state.skip(entry, reason());
                 return Ok(None);
             }
         }
@@ -598,7 +699,7 @@ impl<'a> Extractor<'a> {
             ConflictChoice::Replace => Decision::Replace(slot.path.clone()),
             ConflictChoice::KeepBoth => Decision::KeepBoth,
             ConflictChoice::Skip => {
-                state.skip(&slot.name, reason);
+                state.skip_at(&slot.name, slot.seq, reason);
                 Decision::Skip
             }
         })
@@ -659,6 +760,7 @@ impl<'a> Extractor<'a> {
             id: landed.id.clone(),
             seq: slot.seq,
         };
+        state.note(&slot.name, slot.seq, Ok(placed.path.clone()));
         state.placed.insert(slot.key.clone(), placed);
         Ok(Some(landed))
     }
@@ -768,7 +870,7 @@ impl<'a> Extractor<'a> {
                     None => fs::remove_file(&landed.path)?,
                 }
                 let reason = format!("link to '{}' leads outside the destination", link.target);
-                state.skip(&link.slot.name, reason);
+                state.skip_at(&link.slot.name, link.slot.seq, reason);
             }
         }
         self.tracker.inc_files(created.len() as u64);
@@ -792,9 +894,9 @@ impl<'a> Extractor<'a> {
     fn create_hardlink(&self, state: &mut State, link: &Link) -> Result<(), RustyRarError> {
         let slot = &link.slot;
         // Only files from this archive: never one that was here before.
-        let Some(source) = state.placed.get(&entry_key(&link.target)) else {
+        let Some(source) = state.placed.get(&state.key(&link.target)) else {
             let reason = format!("link to '{}', which was not extracted", link.target);
-            state.skip(&slot.name, reason);
+            state.skip_at(&slot.name, slot.seq, reason);
             return Ok(());
         };
         // Already the same file. Renaming one name of a file over another does nothing.
@@ -811,7 +913,10 @@ impl<'a> Extractor<'a> {
                     self.tracker.inc_files(1);
                 }
             }
-            Err(e) => state.skip(&slot.name, format!("the link could not be created: {e}")),
+            Err(e) => {
+                let reason = format!("the link could not be created: {e}");
+                state.skip_at(&slot.name, slot.seq, reason);
+            }
         }
         Ok(())
     }
@@ -826,7 +931,7 @@ impl<'a> Extractor<'a> {
             Ok(temp) => self.place(state, &link.slot, temp.into_temp_path()),
             Err(e) => {
                 let reason = format!("the link could not be created: {e}");
-                state.skip(&link.slot.name, reason);
+                state.skip_at(&link.slot.name, link.slot.seq, reason);
                 Ok(None)
             }
         }
@@ -1035,7 +1140,7 @@ fn restore_dirs(state: &mut State) {
 }
 
 fn report_details(state: &mut State, name: &str, error: &io::Error) {
-    state.skip(name, format!("extracted, but its permissions or date were not set: {error}"));
+    state.report(name, format!("extracted, but its permissions or date were not set: {error}"));
 }
 
 #[cfg(unix)]
