@@ -122,6 +122,30 @@ for signal in INT TERM HUP; do
   check "$signal while it uninstalls: no half app is left" holds "Other.app"
 done
 
+# While the menu is off for a moment.
+for when in 'plugins -e ignore' 'plugins -e use'; do
+  new_case "menu-${#when}"
+  run "$CASE" 'plugins() { note "plugins $*"; [[ "plugins $*" != "'"$when"'"* ]] || kill -INT $$; }; main'; code=$?
+  check "stops at: $when" [ "$code" -eq 130 ]
+  check "the app is installed" installed new
+  check "says that the menu may be off" said "The Finder menu may be off"
+  check "says how to repair it" said "Run install.sh again"
+done
+new_case menu-swap
+run "$CASE" 'say() { [[ "$1" != Installed* ]] || kill -INT $$; printf "%s\n" "$*"; }; main'
+check "also right after the swap" said "The Finder menu may be off"
+new_case menu-uninstall
+app "$CASE/Applications/RustyRAR.app" dev.rustyrar.native old
+run "$CASE" 'plugins() { note "plugins $*"; [[ "$1" != -r ]] || kill -INT $$; }; main uninstall'; code=$?
+check "stops while it uninstalls" [ "$code" -eq 130 ]
+check "the app is still there" installed old
+check "says that the menu may be off" said "The Finder menu may be off"
+check "says how to go on" said "install.sh uninstall"
+new_case menu-early
+run "$CASE" 'build_app() { kill -INT $$; }; main'
+check "says nothing about the menu before that" not said "The Finder menu may be off"
+check "but that it was interrupted" said "Interrupted."
+
 new_case leftovers
 mkdir "$CASE/Applications/.RustyRAR.old.1" "$CASE/Applications/.RustyRAR.new.2"
 run "$CASE" 'main'

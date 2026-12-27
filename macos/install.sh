@@ -76,6 +76,8 @@ remove_own() {
 
 # For Ctrl-C and the like: the old app comes back, or, once the new one is in place, goes away.
 UNINSTALLING=0
+# Set while the Finder menu may be off, although the app is there.
+MENU_UNSURE=0
 interrupted() {
   trap '' INT TERM HUP
   local target="$APPLICATIONS/RustyRAR.app" new="$APPLICATIONS/.RustyRAR.new.$$" old="$APPLICATIONS/.RustyRAR.old.$$"
@@ -88,6 +90,10 @@ interrupted() {
   fi
   remove_own "$new"
   say "Interrupted."
+  if [[ "$MENU_UNSURE" == 1 ]] && exists "$target"; then
+    say "The Finder menu may be off now. Run install.sh again to turn it on."
+    if [[ "$UNINSTALLING" == 1 ]]; then say "Or run install.sh uninstall again to remove RustyRAR."; fi
+  fi
   exit 130
 }
 
@@ -136,6 +142,8 @@ place_app() { # from, to
     remove_own "$new"
     fail "the new app could not be put in place."
   fi
+  # The new one is not registered yet.
+  MENU_UNSURE=1
   remove_own "$old" || say "The old app could not be removed. It is at $old."
 }
 
@@ -148,6 +156,7 @@ is_extension_on() { # extension
 
 enable_extension() { # app
   local extension="$1/Contents/PlugIns/RustyRARFinderSync.appex" try
+  MENU_UNSURE=1
   launch_services -f "$1" || say "The app could not be registered. Open it once instead."
   plugins -a "$extension" || true
   # Off and on, so that Finder does not go on with the extension of an older version.
@@ -155,6 +164,7 @@ enable_extension() { # app
   for try in 1 2 3 4 5 6 7 8 9 10; do
     plugins -e use -i "$EXTENSION_ID" || true
     if is_extension_on "$extension"; then
+      MENU_UNSURE=0
       say "The Finder menu is on."
       return 0
     fi
@@ -163,6 +173,8 @@ enable_extension() { # app
   say "The Finder menu could not be turned on here. Turn on RustyRAR in System Settings, under"
   say "General > Login Items & Extensions. What macOS knows now:"
   plugins -m -v -i "$EXTENSION_ID" || true
+  # The user has been told.
+  MENU_UNSURE=0
 }
 
 print_other_copies() { # app
@@ -216,6 +228,7 @@ uninstall_app() {
   quit_app "$target"
   if exists "$old"; then fail "$old is in the way. Nothing was changed."; fi
   UNINSTALLING=1
+  MENU_UNSURE=1
   # While it is still there, because both look at the path.
   plugins -e default -i "$EXTENSION_ID" || true
   plugins -r "$target/Contents/PlugIns/RustyRARFinderSync.appex" || true
