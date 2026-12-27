@@ -165,7 +165,7 @@ enum Commands {
         #[command(flatten)]
         advanced: AdvancedArgs,
     },
-    /// Extract an archive (.zip, .rar, .7z, .tar, .tar.gz, .gz, .zst, or multi-volume .001 / .part1.rar)
+    /// Extract an archive (.zip, .rar, .7z, .tar, .tar.gz, .tar.zst, .gz, .zst, or multi-volume .001 / .part1.rar; only on macOS also .bz2, .xz, .tar.bz2, .tar.xz, .iso, .cab, .lha, .lzh)
     Extract {
         archive: PathBuf,
         /// Extract directly beside the archive

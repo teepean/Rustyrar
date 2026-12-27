@@ -73,3 +73,17 @@ fn settings_that_store_ignores_are_reported() {
     let printed = stderr(dir, &[&create[..], &["--solid-block", "1M"]].concat());
     assert!(!printed.contains("note: "), "{printed}");
 }
+
+#[test]
+fn the_help_names_every_format_to_extract() {
+    let tmp = TempDir::new().unwrap();
+    let out = run(tmp.path(), &["extract", "--help"]);
+    let help = String::from_utf8(out.stdout).unwrap();
+    for format in [
+        ".zip", ".rar", ".7z", ".tar", ".tar.gz", ".tar.zst", ".gz", ".zst", ".bz2", ".xz",
+        ".tar.bz2", ".tar.xz", ".iso", ".cab", ".lha", ".lzh",
+    ] {
+        let is_named = [",", ")"].iter().any(|end| help.contains(&format!(" {format}{end}")));
+        assert!(is_named || help.contains(&format!("({format},")), "{format}: {help}");
+    }
+}

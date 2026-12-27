@@ -11,29 +11,58 @@ verified() { /usr/bin/codesign --verify --deep --strict "$1"; }
 signed_in_xattrs() { [ -n "$(xattr -r "$1" 2>/dev/null | grep 'com\.apple\.cs\.')" ]; }
 
 work=""
+# Stop a background job with everything that it has started. Each has its own process group.
+stop() {
+    local tries=0
+    kill -TERM -- "-$1" 2>/dev/null
+    wait "$1" 2>/dev/null
+    while kill -0 -- "-$1" 2>/dev/null; do
+        tries=$((tries + 1))
+        [ "$tries" -ne 50 ] || kill -KILL -- "-$1" 2>/dev/null
+        [ "$tries" -lt 100 ] || return
+        sleep 0.1
+    done
+}
+
+# Nothing here may change the exit code, or keep the folder from being removed.
 cleanup() {
-    if [ -n "$work" ] && [ -d "$work" ]; then
+    local status=$? job
+    set +e
+    trap '' HUP INT TERM
+    for job in $(jobs -p); do stop "$job"; done
+    case $work in
+    /*/rustyrar-roundtrip.??????)
         chmod -R u+w "$work"
-        rm -rf "$work"
-    fi
+        rm -rf "$work" || echo "could not remove $work" >&2
+        ;;
+    esac
+    exit "$status"
 }
 trap cleanup EXIT
-work=$(mktemp -d "${TMPDIR:-/tmp}/rustyrar-roundtrip.XXXXXX")
+# Without these, a signal would not wait for the command that is running.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+tmp=${TMPDIR:-/tmp}
+case $tmp in /*) ;; *) die "TMPDIR is not a full path: $tmp" ;; esac
+work=$(mktemp -d "$tmp/rustyrar-roundtrip.XXXXXX") || die "cannot make a temporary folder"
+[ -n "$work" ] && [ -d "$work" ] || die "cannot make a temporary folder"
+mkdir "$work/copies"
 
 # Some of Apple's own apps verify only where the system installed them, so that a plain copy
 # already fails. Such an app says nothing about RustyRAR.
 survives_copy() {
-    local copy
-    copy=$(mktemp -d "$work/copy.XXXXXX")
-    cp -R "$1" "$copy/" && verified "$copy/$(basename "$1")"
+    cp -R "$1" "${work:?}/copies/" && verified "$work/copies/$(basename "$1")"
 }
+has_links() { [ -n "$(find "$1" -type l 2>/dev/null)" ]; }
 
 # The first app under 50 MB that contains a symlink and has a signature that can be checked.
 pick_app() {
     local a
     for a in /Applications/*.app /System/Applications/Utilities/*.app; do
         [ -d "$a" ] && [ ! -L "$a" ] || continue
-        [ -n "$(find "$a" -type l 2>/dev/null)" ] || continue
+        has_links "$a" || continue
         [ "$(du -sk "$a" 2>/dev/null | cut -f1)" -lt 51200 ] || continue
         signed_in_xattrs "$a" && continue
         verified "$a" >/dev/null 2>&1 || continue
@@ -46,8 +75,9 @@ pick_app() {
 
 [ "$(uname)" = Darwin ] || die "this check needs macOS"
 if [ $# -gt 0 ]; then
-    app=$(cd "$1" && pwd -P) || die "$1: no such app"
+    [ -n "$1" ] && app=$(cd "$1" && pwd -P) || die "'$1': no such app"
     verified "$app" || die "$app: its signature is not valid before archiving"
+    has_links "$app" || die "$app: has no symlinks, so it cannot show that they survive; choose another app"
     ! signed_in_xattrs "$app" || die "$app: signed in extended attributes; choose another app"
     survives_copy "$app" || die "$app: a plain copy fails codesign already; choose another app"
 else
@@ -58,7 +88,9 @@ echo "app: $app ($(du -sh "$app" | cut -f1 | tr -d ' '), $(find "$app" -type l |
 
 cd "$(dirname "$0")/.."
 cargo build --release --quiet -p rustyrar-cli
-rustyrar="$PWD/target/release/rustyrar"
+target=${CARGO_TARGET_DIR:-target}
+case $target in /*) ;; *) target="$PWD/$target" ;; esac
+rustyrar="$target/release/rustyrar"
 
 # `diff -r` follows links and ignores modes, so both are listed separately.
 links() { (cd "$1" && find . -type l -exec stat -f '%N -> %Y' {} + | LC_ALL=C sort); }
@@ -123,10 +155,13 @@ roundtrip() {
 
 formats="zip 7z tar.gz"
 jobs=""
+# With job control, each job gets its own process group.
+set -m
 for format in $formats; do
-    roundtrip "$format" >"$work/$format.log" 2>&1 &
+    roundtrip "$format" >"$work/$format.log" 2>&1 </dev/null &
     jobs="$jobs $format:$!"
 done
+set +m
 
 result=0
 for job in $jobs; do
