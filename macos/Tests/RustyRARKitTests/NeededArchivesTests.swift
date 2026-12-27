@@ -110,6 +110,14 @@ import XCTest
         XCTAssertEqual(data(path("data"))?.count, 20_008)
     }
 
+    /// Without ".part", nothing in the names says that they belong together.
+    func testRenamedVolumesOfARAR() throws {
+        let needed = NeededArchives(), first = try folder.file("v1.rar"), last = try folder.file("V10.rar"), other = try folder.file("w2.rar")
+        needed.hold(UUID(), [first])
+        XCTAssertTrue(needed.contains(last))
+        XCTAssertFalse(needed.contains(other))
+    }
+
     /// A drag can replace a file in Finder too.
     func testADragDoesNotReplaceOneThatWaits() async throws {
         let first = try await archive("a.zip", with: ["b.zip"]), second = try await archive("b.zip", with: ["c.txt"]), before = data(second)
@@ -173,11 +181,15 @@ import XCTest
     }
 
     func testVolumeSets() {
-        for (a, b) in [("a.7z.001", "A.7z.002"), ("a.part1.rar", "a.PART12.rar"), ("a.rar", "a.r00"), ("a.r99", "a.s00"), ("a.7z.999", "a.7z.1000")] {
+        for (a, b) in [("a.7z.001", "A.7z.002"), ("a.part1.rar", "a.PART12.rar"), ("a.rar", "a.r00"), ("a.r99", "a.s00"), ("a.7z.999", "a.7z.1000"),
+                       // Renamed, but still in order. UnRAR counts up the last number, or the first of two.
+                       ("v1.rar", "V2.rar"), ("v9.rar", "v10.rar"), ("a.01.rar", "a.02.rar"), ("a 1 (x).rar", "a 2 (x).rar"),
+                       ("a.part1of3.rar", "a.part2of3.rar"), ("a.3of12.rar", "a.4of12.rar"), ("v1.rar", "v1.r00"), ("1.rar", "2.rar")] {
             XCTAssertNotNil(volumeSet(a))
             XCTAssertEqual(volumeSet(a), volumeSet(b), a)
         }
-        for (a, b) in [("a.7z.001", "b.7z.001"), ("a.part1.rar", "a.rar"), ("a.zip.001", "a.7z.001")] { XCTAssertNotEqual(volumeSet(a), volumeSet(b)) }
+        for (a, b) in [("a.7z.001", "b.7z.001"), ("a.part1.rar", "a.rar"), ("a.zip.001", "a.7z.001"), ("v1.rar", "w2.rar"), ("v1.rar", "v.rar"),
+                       ("v1.rar", "v1.001")] { XCTAssertNotEqual(volumeSet(a), volumeSet(b)) }
         for name in ["a.zip", "a.7z", "rar", ".rar", "a", "", "a.12", "a.r0x", "a.rtf"] { XCTAssertNil(volumeSet(name), name) }
     }
 

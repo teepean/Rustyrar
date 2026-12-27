@@ -40,8 +40,9 @@ public enum MailEnding: Sendable {
         self.patience = patience
     }
 
-    /// Returns when the mail app has the message, or the user has been told that it does not take it. The app must
-    /// not end before that.
+    /// Returns when the mail app has the message, or the user has been told that it does not take it, or `patience` is
+    /// over. Then nobody knows yet whether the mail app has it. If it refuses later, the user is still told, but only if
+    /// the app has not ended by then. The app must not end before this returns.
     public func compose(_ archive: URL) async {
         if let service = service(), service.canCompose([archive]), await handOver(archive, service) != .failed { return }
         await showInFinder(archive)

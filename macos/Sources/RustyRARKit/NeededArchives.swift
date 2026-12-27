@@ -92,8 +92,11 @@ public final class NeededArchives: @unchecked Sendable {
     }
 }
 
-/// The same for all volumes of an archive. Nil if the name is not that of a volume. A `.rar` can be the first one of
-/// `.r00`, `.r01` and so on.
+/// The same for all volumes of an archive. Nil if the name is not that of a volume.
+///
+/// A `.rar` can be the first one of `.r00`, `.r01` and so on, and any number in its name can be that of the volume:
+/// `a.part1.rar`, but also `v1.rar` after renaming, or `a.part1of3.rar`. So all RARs whose names differ only in
+/// numbers count as one set, also if they are not.
 func volumeSet(_ name: String) -> String? {
     let name = name.lowercased().precomposedStringWithCanonicalMapping
     func isNumber(_ text: Substring, _ length: ClosedRange<Int>) -> Bool {
@@ -102,13 +105,8 @@ func volumeSet(_ name: String) -> String? {
     guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return nil }
     let stem = name[..<dot], ending = name[name.index(after: dot)...]
     if isNumber(ending, 3...6) { return stem + "/number" }
-    if ending == "rar" {
-        if let part = stem.range(of: ".part", options: .backwards), part.lowerBound != stem.startIndex, isNumber(stem[part.upperBound...], 1...6) {
-            return stem[..<part.lowerBound] + "/part"
-        }
-        return stem + "/old"
-    }
     // After .r99 comes .s00.
-    if let first = ending.utf8.first, (UInt8(ascii: "r")...UInt8(ascii: "z")).contains(first), isNumber(ending.dropFirst(), 2...3) { return stem + "/old" }
-    return nil
+    let isOld = ending.utf8.first.map { (UInt8(ascii: "r")...UInt8(ascii: "z")).contains($0) } ?? false && isNumber(ending.dropFirst(), 2...3)
+    guard ending == "rar" || isOld else { return nil }
+    return stem.replacingOccurrences(of: "[0-9]+", with: "#", options: .regularExpression) + "/rar"
 }
