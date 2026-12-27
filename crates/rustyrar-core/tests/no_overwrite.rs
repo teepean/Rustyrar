@@ -257,8 +257,13 @@ fn a_new_set_replaces_all_of_the_old_one() {
 
 /// Such a volume would stay, and then the new archive could not be opened.
 #[test]
+#[cfg(unix)]
 fn an_old_volume_after_a_gap_is_refused() {
-    let cases: [(&[&str], &str); 8] = [
+    // A name that ends with a slash is a folder, and one with a star is a link that leads nowhere.
+    let cases: [(&[&str], &str); 11] = [
+        (&["t.x.007/"], "t.x.007"),
+        (&["t.x.001", "t.x.002", "t.x.005/"], "t.x.005"),
+        (&["t.x.001", "t.x.006*"], "t.x.006"),
         (&["t.x.001", "t.x.002", "t.x.003", "t.x.005"], "t.x.005"),
         (&["t.x.001", "t.x.002", "t.x.003", "t.x.004", "t.x.005", "t.x.007"], "t.x.007"),
         (&["t.x.005"], "t.x.005"),
@@ -272,19 +277,32 @@ fn an_old_volume_after_a_gap_is_refused() {
         for (old, named) in cases {
             let fx = Fixture::new();
             for name in old {
-                fs::write(fx.out.join(name), format!("old {name}")).unwrap();
+                let path = fx.out.join(name.trim_end_matches(['/', '*']));
+                if name.ends_with('/') {
+                    fs::create_dir(path).unwrap();
+                } else if name.ends_with('*') {
+                    std::os::unix::fs::symlink("nowhere", path).unwrap();
+                } else {
+                    fs::write(path, format!("old {name}")).unwrap();
+                }
             }
-            let before = contents(&fx.out);
+            let state = || {
+                let read = |n: String| (fs::read(fx.out.join(&n)).ok(), n);
+                names_in(&fx.out).into_iter().map(read).collect::<Vec<_>>()
+            };
+            let before = state();
             let mut opts = CreateOptions { overwrite: true, ..fx.options(format, SPLIT) };
             // Again with an input that is missing: this comes before the work.
             for _ in 0..2 {
                 let result = create(&opts);
                 assert!(
                     matches!(&result, Err(RustyRarError::InvalidInput(text))
-                        if text.contains(&format!("{named}'")) && text.contains("Move")),
+                        if text.contains(&format!("{named}'")) && text.contains("Move")
+                            // There may be no older archive.
+                            && !text.contains("old ")),
                     "{format:?} {old:?}: {result:?}"
                 );
-                assert_eq!(contents(&fx.out), before);
+                assert_eq!(state(), before);
                 opts.inputs = vec![fx.out.join("missing")];
             }
         }
@@ -315,7 +333,8 @@ fn other_files_and_folders_are_no_volumes() {
     for name in ["t.y.005", "t.x", "t.x.05", "t.x.000", "Ö.x.005"] {
         fs::write(fx.out.join(name), "other").unwrap();
     }
-    fs::create_dir(fx.out.join("t.x.007")).unwrap();
+    // No volume is written like this, and reading ignores folders.
+    fs::create_dir(fx.out.join("t.x.0007")).unwrap();
     let opts = CreateOptions { overwrite: true, ..fx.options(ArchiveFormat::Zip, SPLIT) };
     let made = create(&opts).unwrap();
     assert!(made.skipped.is_empty(), "{:?}", made.skipped);

@@ -55,13 +55,18 @@
  * The message is in English, for the user or a log, and never has a password in it. The codes:
  *
  *   password_required  The archive is encrypted, and no password was given.
- *   invalid_password   The password is wrong. A damaged encrypted archive can look the same: a RAR of
- *                      the older format, a ZIP with the old encryption and a 7Z do not store whether a
- *                      password is right. In the first two, it is `damaged` if other content has shown
- *                      that the password is right. `extract` and `test` follow the same rule. Two
- *                      limits: if the small files used for this check are damaged themselves, the
- *                      password looks wrong, and an entry that has another password than the others
- *                      can look damaged.
+ *   invalid_password   The password is wrong, and another one can help. It is `damaged` if other
+ *                      entries in the same request have proved the password: then this one is damaged,
+ *                      or has another password, and can be asked for alone. An entry that was not
+ *                      asked for never counts. So for one entry with another password than the rest,
+ *                      `extract`, `extract_entry` and a preview give `invalid_password`, and `test`
+ *                      or extracting everything gives `damaged`.
+ *                      A damaged entry can look like a wrong password: a RAR of the older format, a
+ *                      ZIP with the old encryption and a 7Z do not store whether a password is right.
+ *                      A ZIP with AES and a RAR 5 do. If their password is right and the content is
+ *                      not, it is always `damaged`, and also in an older RAR with encrypted names.
+ *                      Limits: only a few entries are read to look for the proof, up to 32 MiB, and
+ *                      it takes 8 bytes of content. Without a proof it is `invalid_password`.
  *   cancelled          The job was cancelled.
  *   already_exists     A file is in the way, `overwrite` is false and nobody could be asked. For
  *                      `create` it can also be a volume of an older archive.
@@ -80,7 +85,7 @@
  *   invalid_request    The operation or the request is wrong, or it names something that does not
  *                      exist: an entry or an input. Also when the first volume of a split archive or
  *                      one between others is missing, or if the password for a RAR has a zero byte.
- *                      For `create`, also when an old volume has to be moved first.
+ *                      For `create`, also when something has to be moved first.
  *   internal           Anything else: an entry that cannot be extracted alone, or a bug. The message
  *                      tells which. After a bug, stderr has its place in the source, but no data.
  *
@@ -127,10 +132,11 @@
  *   get hidden names first (.rustyrar-old.001.XXXXXX and so on), and are removed at the end. If the
  *   program crashes in that moment, they are still there. If some cannot be removed, `skipped` has
  *   the name of the new archive, with a reason that names them.
- *   A volume of the old archive that comes after a missing one, such as .005 without .004, is not
- *   replaced, as it can be anything. But it would look like a part of the new archive, so this is an
- *   `invalid_request` that names it, before the work or when the archive is put in place. It has to
- *   be moved first.
+ *   Only .001 and what follows without a gap is replaced. Anything else with the name of a volume,
+ *   such as .005 without .004, a folder, or "report.2024" for the new archive "report", can be
+ *   something of its own. But it would look like a part of the new archive or be in its way, so this
+ *   is an `invalid_request` that names it, before the work or when the archive is put in place. It
+ *   has to be moved first.
  *   With false, a name that is taken gives `already_exists`, and what is there stays as it is. For an
  *   archive that is split, every .001, .002 and so on with this name counts, also those beyond the
  *   new archive, as they would look like a part of it. The names are looked at when the work starts,

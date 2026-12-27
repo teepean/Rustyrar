@@ -19,12 +19,12 @@ use unrar_sys as sys;
 
 use crate::extract_out::{EntryMeta, Extractor, OutFile};
 use crate::formats::{
-    PASSWORD_CHECK_LEN, build_listing_from_volumes, from_windows_time, make_entry,
-    matches_selection,
+    MAX_REFUSALS, PASSWORD_CHECK_LEN, build_listing_from_volumes, entry_refused,
+    from_windows_time, make_entry, matches_selection,
     rar_end::{TOO_EARLY, ends_too_early},
 };
 use crate::model::{ArchiveFormat, ArchiveListing, PreviewContent, TestSummary};
-use crate::preview::build_preview;
+use crate::preview::{MAX_PASSWORD_CHECK_BYTES, build_preview};
 use crate::progress::{CancelToken, ProgressPhase, ProgressTracker, TrackedReader};
 use crate::security::normalize_archive_entry_path;
 use crate::volume::{MultiVolumeReader, VolumeKind, VolumeSet, resolve_volume_set};
@@ -373,6 +373,8 @@ unsafe fn change_volume(
 /// Unpacks the entry that the last header call selected, and streams the data to the sink.
 /// Test mode verifies the CRC and hands every block to the callback, so no buffer is built and the
 /// library writes no file.
+///
+/// The older format cannot tell a wrong password from damage, so that is `InvalidPassword` too.
 fn process_entry(
     handle: &RarHandle,
     meta: &RarEntryMeta,
@@ -380,6 +382,7 @@ fn process_entry(
 ) -> Result<(), RustyRarError> {
     match unpack_entry(handle, sink)? {
         sys::ERAR_SUCCESS => Ok(()),
+        sys::ERAR_BAD_DATA if is_old_locked(meta) => Err(RustyRarError::InvalidPassword),
         code => Err(unpack_error(code, meta)),
     }
 }
@@ -722,13 +725,12 @@ pub fn extract_rar(
 
     // Header-only pass for the totals. It reads no file data, so it is cheap.
     let (mut files, mut bytes, mut all_bytes) = (0, 0u64, 0u64);
-    let (mut solid, mut encrypted, mut old_locked) = (false, false, false);
+    let (mut solid, mut encrypted) = (false, false);
     let mut not_found: Vec<&String> = selected.iter().collect();
     let counted = walk_rar_archive(&source, password, sys::RAR_OM_LIST, ex.cancel, |handle, meta| {
         ex.cancel.check()?;
         solid = meta.archive_flags & sys::ROADF_SOLID != 0;
         encrypted |= meta.encrypted;
-        old_locked |= is_old_locked(meta);
         // The size of a link is not that of data in the archive.
         let size = if meta.is_dir || meta.redirect.is_some() { 0 } else { meta.size };
         all_bytes = all_bytes.saturating_add(size);
@@ -746,19 +748,18 @@ pub fn extract_rar(
     if counted.is_ok() {
         ex.tracker.set_totals(files, bytes);
     }
+    // How much content of selected entries has shown that the password is right.
+    let mut verified = 0;
     if counted.is_err() || encrypted {
-        match check_password(&source, password, selected, ex.tracker, ex.cancel) {
-            // The selected entries can be damaged, and others show that the password is right.
-            Err(RustyRarError::InvalidPassword) if old_locked && !selected.is_empty() => {
-                let damage = RustyRarError::Damaged(
-                    "RAR archive error: an encrypted entry is damaged, or has another password"
-                        .to_owned(),
-                );
-                return Err(password_or(damage, &source, password, ex.tracker, ex.cancel));
-            }
-            result => result?,
-        }
+        verified = check_password(&source, password, selected, ex.tracker, ex.cancel)?;
     }
+    let verified = Cell::new(verified);
+    let refused = |e| match e {
+        RustyRarError::InvalidPassword if verified.get() >= PASSWORD_CHECK_LEN => {
+            entry_refused("RAR")
+        }
+        e => e,
+    };
     // If the headers cannot be read to the end, the extraction fails too.
     let is_cut = match &counted {
         Ok(volumes) => ends_too_early(volumes, ex.cancel)?,
@@ -778,7 +779,7 @@ pub fn extract_rar(
         }
         let mut sink = StreamSink::new(&not_counted, ex.cancel, None);
         sink.position = position;
-        process_entry(handle, meta, &mut sink).map(|()| true)
+        process_entry(handle, meta, &mut sink).map_err(refused).map(|()| true)
     };
     walk_rar_archive(&source, password, sys::RAR_OM_EXTRACT, ex.cancel, |handle, meta| {
         ex.cancel.check()?;
@@ -799,7 +800,10 @@ pub fn extract_rar(
         };
         let mut sink = StreamSink::new(ex.tracker, ex.cancel, Some(out));
         sink.position = position;
-        process_entry(handle, meta, &mut sink)?;
+        process_entry(handle, meta, &mut sink).map_err(refused)?;
+        if meta.encrypted && meta.has_checksum {
+            verified.set(verified.get().saturating_add(sink.written));
+        }
         sink.writer.map_or(Ok(()), OutFile::commit)?;
         Ok(true)
     })?;
@@ -817,31 +821,48 @@ pub fn extract_rar(
 /// An encrypted entry, as its header describes it.
 struct Locked {
     index: usize,
+    /// How much a checksum covers, as the header says.
     size: u64,
+    /// Whether it was asked for, and is not only read because the archive is solid.
+    is_wanted: bool,
     /// Whether the library compares the content with a checksum.
     is_checked: bool,
     /// Whether it has content that would be written.
     is_written: bool,
 }
 
+/// How many bytes have matched their checksums, in all entries that were read and in selected ones.
+#[derive(Debug, Default)]
+struct Proof {
+    all: u64,
+    selected: u64,
+}
+
 /// Find a missing or wrong password before anything is written, replaced or asked.
+///
+/// If entries refuse the password, and other selected ones prove it, the error is that of
+/// `entry_refused`. Only a few more are read to find that out.
+///
+/// Returns how much content of selected entries has shown that the password is right.
 fn check_password(
     source: &Source,
     password: Option<&str>,
     selected: &[String],
     tracker: &ProgressTracker,
     cancel: &CancelToken,
-) -> Result<(), RustyRarError> {
+) -> Result<u64, RustyRarError> {
     let mut encrypted: Vec<Locked> = Vec::new();
     let mut solid = false;
     let mut index = 0;
     let mut goes_on = false;
     // Whether the last of `encrypted` is the entry that goes on.
     let mut is_listed = false;
+    let mut is_proved = false;
     walk_rar_archive(source, password, sys::RAR_OM_LIST_INCSPLIT, cancel, |handle, meta| {
         cancel.check()?;
         // Then the password was needed to get here.
         if meta.archive_flags & sys::ROADF_ENCHEADERS != 0 {
+            is_proved = true;
             return Ok(false);
         }
         solid = meta.archive_flags & sys::ROADF_SOLID != 0;
@@ -862,56 +883,96 @@ fn check_password(
                 let has_content = !meta.is_dir && meta.redirect.is_none() && meta.size > 0;
                 let is_checked = has_content && meta.has_checksum && is_tested(&meta.raw_name);
                 let is_written = has_content && !norm.is_empty();
-                encrypted.push(Locked { index, size: meta.size, is_checked, is_written });
+                let size = if is_checked { meta.size } else { 0 };
+                encrypted.push(Locked { index, size, is_wanted, is_checked, is_written });
             }
             index += 1;
         }
         goes_on = meta.goes_on;
         skip_entry(handle).map(|()| true)
     })?;
+    if is_proved {
+        return Ok(PASSWORD_CHECK_LEN);
+    }
     if encrypted.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     if password.is_none() {
         return Err(RustyRarError::PasswordRequired);
     }
     let _phase = tracker.enter_phase(ProgressPhase::CheckingPassword);
-    let checked = |entry: &Locked| (entry.index, entry.is_checked);
-    let mut left: HashMap<usize, bool> = encrypted.iter().map(checked).collect();
-    let mut verified = 0;
-    if !solid {
-        let size = |entry: &Locked| if entry.is_checked { entry.size } else { 0 };
-        let sizes = encrypted.iter().map(|entry| (size(entry), entry.index)).collect();
-        let cheapest = cheapest_to_check(sizes);
-        let chosen = cheapest.iter().filter_map(|index| left.remove_entry(index)).collect();
-        verified = test_entries(source, password, &chosen, solid, cancel)?;
-    }
+    let is_unchecked = encrypted.iter().any(|entry| entry.is_written && !entry.is_checked);
+    let mut left: HashMap<usize, Locked> = encrypted.into_iter().map(|e| (e.index, e)).collect();
+    // All that matched, and what of it was selected.
+    let mut verified = Proof::default();
+    let (mut read, mut refusals) = (0u64, 0);
     // In a solid archive everything before an entry has to be read, so the first ones are cheapest.
-    // In others, the headers have claimed more content than there is.
-    if verified < PASSWORD_CHECK_LEN {
-        verified += test_entries(source, password, &left, solid, cancel)?;
+    // In others, the headers can claim more content than there is, and then all the rest is read.
+    let mut is_cheap = !solid;
+    while !left.is_empty() && verified.all < PASSWORD_CHECK_LEN && refusals < MAX_REFUSALS {
+        let chosen: HashMap<usize, &Locked> = if is_cheap {
+            let sizes = left.values().map(|entry| (entry.size, entry.index)).collect();
+            cheapest_to_check(sizes).into_iter().map(|index| (index, &left[&index])).collect()
+        } else {
+            left.iter().map(|(index, entry)| (*index, entry)).collect()
+        };
+        read = chosen.values().fold(read, |sum, entry| sum.saturating_add(entry.size));
+        if refusals > 0 && read > MAX_PASSWORD_CHECK_BYTES {
+            break;
+        }
+        let (proof, refused) = test_entries(source, password, &chosen, solid, cancel)?;
+        let done: Vec<usize> = chosen.into_keys().collect();
+        match refused {
+            // The rest of a solid archive cannot be read without this entry.
+            Some(_) if solid => return Err(RustyRarError::InvalidPassword),
+            Some(index) => {
+                refusals += 1;
+                left.remove(&index);
+            }
+            None => {
+                verified.all = verified.all.saturating_add(proof.all);
+                verified.selected = verified.selected.saturating_add(proof.selected);
+                done.iter().for_each(|index| drop(left.remove(index)));
+                is_cheap = refusals > 0;
+            }
+        }
+    }
+    if refusals > 0 {
+        return Err(if verified.selected >= PASSWORD_CHECK_LEN {
+            entry_refused("RAR")
+        } else {
+            RustyRarError::InvalidPassword
+        });
     }
     // Without any content the password makes no difference. But here a wrong one could replace files
     // with noise, and nothing would show it.
-    if verified == 0 && encrypted.iter().any(|entry| entry.is_written && !entry.is_checked) {
+    if verified.all == 0 && is_unchecked {
         return Err(RustyRarError::UnsupportedFormat(
             "RAR whose password cannot be checked, as the encrypted files have no checksums"
                 .to_owned(),
         ));
     }
-    Ok(())
+    Ok(verified.selected)
 }
 
-/// What damage in an encrypted entry of the older format means, which cannot tell it from a wrong
-/// password: the same as for an extraction of everything.
-fn password_or(
-    damage: RustyRarError,
+/// What it means that an entry refuses the password when the whole archive was asked for, and
+/// `verified` bytes before it have matched their checksums.
+fn refused(
     source: &Source,
+    verified: u64,
     password: Option<&str>,
     tracker: &ProgressTracker,
     cancel: &CancelToken,
 ) -> RustyRarError {
-    check_password(source, password, &[], tracker, cancel).err().unwrap_or(damage)
+    if verified >= PASSWORD_CHECK_LEN {
+        return entry_refused("RAR");
+    }
+    match check_password(source, password, &[], tracker, cancel) {
+        // The entry is not among the smallest, which prove the password.
+        Ok(PASSWORD_CHECK_LEN..) => entry_refused("RAR"),
+        Ok(_) => RustyRarError::InvalidPassword,
+        Err(e) => e,
+    }
 }
 
 /// Whether the library tests an entry with this name. It removes dots and slashes from the start,
@@ -936,25 +997,26 @@ fn cheapest_to_check(mut encrypted: Vec<(u64, usize)>) -> Vec<usize> {
 }
 
 /// Unpack chosen entries to nowhere, until there was enough content to be sure of the password.
-/// They are given by index, with whether a checksum covers them. Returns how many bytes really came
-/// that one covers.
+/// They are given by index. Returns how much really matched a checksum, and the entry that refused the
+/// password, where this stops.
 fn test_entries(
     source: &Source,
     password: Option<&str>,
-    chosen: &HashMap<usize, bool>,
+    chosen: &HashMap<usize, &Locked>,
     solid: bool,
     cancel: &CancelToken,
-) -> Result<u64, RustyRarError> {
+) -> Result<(Proof, Option<usize>), RustyRarError> {
     let Some(last) = chosen.keys().max() else {
-        return Ok(0);
+        return Ok((Proof::default(), None));
     };
     // The numbers of the progress are those of the extraction, which has not started.
     let tracker = ProgressTracker::noop("check");
     let mut index = 0;
-    let mut verified = 0u64;
+    let mut verified = Proof::default();
+    let mut refused = None;
     // Set when an entry was skipped and its rest comes next. Unpacking also reads the rest.
     let mut goes_on = false;
-    walk_rar_archive(source, password, sys::RAR_OM_EXTRACT, cancel, |handle, meta| {
+    let result = walk_rar_archive(source, password, sys::RAR_OM_EXTRACT, cancel, |handle, meta| {
         cancel.check()?;
         if meta.is_rest || goes_on {
             goes_on = meta.goes_on && !solid;
@@ -966,22 +1028,28 @@ fn test_entries(
             skip_entry(handle)?;
         } else {
             let mut sink = StreamSink::new(&tracker, cancel, None);
-            match unpack_entry(handle, &mut sink)? {
-                sys::ERAR_SUCCESS => {}
-                // The older format cannot tell a wrong password from damage. RAR 5 can.
-                sys::ERAR_BAD_DATA if is_old_locked(meta) => {
-                    return Err(RustyRarError::InvalidPassword);
+            match process_entry(handle, meta, &mut sink) {
+                Err(e) => {
+                    refused = matches!(e, RustyRarError::InvalidPassword).then_some(index);
+                    // Then the walk makes sure that it is not the disk.
+                    return Err(e);
                 }
-                code => return Err(unpack_error(code, meta)),
+                Ok(()) => {}
             }
-            if chosen.get(&index) == Some(&true) {
-                verified = verified.saturating_add(sink.written);
+            if let Some(entry) = chosen.get(&index).filter(|entry| entry.is_checked) {
+                verified.all = verified.all.saturating_add(sink.written);
+                if entry.is_wanted {
+                    verified.selected = verified.selected.saturating_add(sink.written);
+                }
             }
         }
         index += 1;
-        Ok(index <= *last && verified < PASSWORD_CHECK_LEN)
-    })?;
-    Ok(verified)
+        Ok(index <= *last && verified.all < PASSWORD_CHECK_LEN)
+    });
+    match result {
+        Err(RustyRarError::InvalidPassword) if refused.is_some() => Ok((verified, refused)),
+        result => result.map(|_| (verified, None)),
+    }
 }
 
 /// Links are made by the output layer, never by the library, which would not check them.
@@ -1028,10 +1096,8 @@ pub fn test_rar(
         }
         let mut sink = StreamSink::new(tracker, cancel, None);
         match process_entry(handle, meta, &mut sink) {
-            Err(e @ RustyRarError::Damaged(_))
-                if is_old_locked(meta) && verified < PASSWORD_CHECK_LEN =>
-            {
-                return Err(password_or(e, &source, password, tracker, cancel));
+            Err(RustyRarError::InvalidPassword) => {
+                return Err(refused(&source, verified, password, tracker, cancel));
             }
             result => result?,
         }
@@ -1079,7 +1145,8 @@ pub fn preview_rar(
         if is_named && !meta.is_dir {
             left += 1;
             needs_too_much = is_too_large;
-            is_locked = is_old_locked(meta);
+            // With encrypted headers, the password is right.
+            is_locked = is_old_locked(meta) && meta.archive_flags & sys::ROADF_ENCHEADERS == 0;
         }
         skip_entry(handle).map(|()| true)
     })?;
@@ -1091,10 +1158,9 @@ pub fn preview_rar(
     if matches!(result, Err(RustyRarError::Damaged(_))) {
         source.check_disk(0, 0, None, &cancel)?;
     }
+    // The older format cannot tell them apart, and then the user can try another password.
     let result = result.map_err(|e| match e {
-        RustyRarError::Damaged(_) if is_locked => {
-            password_or(e, &source, password, &ProgressTracker::noop("preview"), &cancel)
-        }
+        RustyRarError::Damaged(_) if is_locked => RustyRarError::InvalidPassword,
         e => e,
     });
     match result? {
@@ -1257,8 +1323,12 @@ mod tests {
         fs::write(&path, archive).unwrap();
 
         let source = Source::open(&path, None).unwrap();
-        let chosen = HashMap::from([(0, true)]);
-        assert_eq!(test_entries(&source, None, &chosen, false, &CancelToken::new()).unwrap(), 100);
+        let entry =
+            Locked { index: 0, size: 100, is_wanted: true, is_checked: true, is_written: true };
+        let chosen = HashMap::from([(0, &entry)]);
+        let (proof, _) =
+            test_entries(&source, None, &chosen, false, &CancelToken::new()).unwrap();
+        assert_eq!((proof.all, proof.selected), (100, 100));
         // The first time, only the callback for the data can notice it.
         let cancel = CancelToken::new();
         cancel.cancel();

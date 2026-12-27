@@ -15,8 +15,9 @@ use crate::formats::sevenz_plan::{
     Block, Order, blocks_at_once, check_advanced, physical_memory, plan_blocks, settings,
 };
 use crate::formats::{
-    InputFile, InputItem, Inputs, ItemKind, PASSWORD_CHECK_LEN, ReadProblem, add_symlink,
-    build_listing_from_volumes, collect_input_items, format_unix_timestamp, from_windows_time,
+    InputFile, InputItem, Inputs, ItemKind, MAX_REFUSALS, PASSWORD_CHECK_LEN, ReadProblem,
+    add_symlink, build_listing_from_volumes, collect_input_items, entry_refused,
+    format_unix_timestamp, from_windows_time,
     is_symlink_mode, make_entry, matches_selection, read_link_target, read_problem, unix_seconds,
 };
 use crate::model::{
@@ -44,6 +45,8 @@ struct Reader<R> {
     password: Password,
     /// The limit for the memory of the library.
     limit_kb: usize,
+    /// How much content of wanted entries has shown that the password is right.
+    verified: u64,
 }
 
 fn open(
@@ -74,12 +77,39 @@ impl<R: Read + Seek> Reader<R> {
                 reading_error(&e, None)
             }
         })?;
-        Ok(Self { archive, source, password, limit_kb })
+        Ok(Self { archive, source, password, limit_kb, verified: 0 })
     }
 
     /// Give the entries that `wanted` accepts to `each`, which returns whether to go on. What it
     /// leaves of the data is skipped. Blocks without a wanted entry are not read.
     fn for_each(
+        &mut self,
+        cancel: &CancelToken,
+        wanted: impl Fn(&Entry) -> bool,
+        each: impl FnMut(&Entry, &mut dyn Read) -> Result<bool, EachError>,
+    ) -> Result<(), RustyRarError> {
+        match self.for_each_wanted(cancel, &wanted, each) {
+            // Another entry can come later that proves the password.
+            Err(RustyRarError::InvalidPassword) if self.verified < PASSWORD_CHECK_LEN => {
+                let tracker = ProgressTracker::noop("check");
+                self.check_password(&tracker, cancel, MAX_PASSWORD_CHECK_BYTES, wanted)?;
+                Err(self.refused())
+            }
+            Err(RustyRarError::InvalidPassword) => Err(self.refused()),
+            result => result,
+        }
+    }
+
+    /// What it means that an entry refuses the password.
+    fn refused(&self) -> RustyRarError {
+        if self.verified >= PASSWORD_CHECK_LEN {
+            entry_refused("7z")
+        } else {
+            RustyRarError::InvalidPassword
+        }
+    }
+
+    fn for_each_wanted(
         &mut self,
         cancel: &CancelToken,
         wanted: impl Fn(&Entry) -> bool,
@@ -121,11 +151,20 @@ impl<R: Read + Seek> Reader<R> {
             let first_wanted = entries.iter().position(&wanted).unwrap_or(last);
             let count = entries.len();
             let mut stopped = false;
-            self.read_block(index, first_wanted, |position, entry, data| {
+            let is_encrypted = is_encrypted(&self.archive.blocks[index]);
+            let mut verified = 0u64;
+            let result = self.read_block(index, first_wanted, |position, entry, data| {
                 cancel.check()?;
-                if wanted(entry) && !each(entry, data)? {
-                    stopped = true;
-                    return Ok(false);
+                if wanted(entry) {
+                    if !each(entry, data)? {
+                        stopped = true;
+                        return Ok(false);
+                    }
+                    // The checksum is compared at the end.
+                    skip(data, cancel)?;
+                    if is_encrypted {
+                        verified = verified.saturating_add(checked_len(entry));
+                    }
                 }
                 // The rest of the block is not needed. If this is its end, the library checks
                 // that.
@@ -135,7 +174,9 @@ impl<R: Read + Seek> Reader<R> {
                 // The next entry starts where this one ends.
                 skip(data, cancel)?;
                 Ok(true)
-            })?;
+            });
+            self.verified = self.verified.saturating_add(verified);
+            result?;
             if stopped {
                 return Ok(());
             }
@@ -194,6 +235,9 @@ impl<R: Read + Seek> Reader<R> {
     /// encrypted block with a wanted entry where the least has to be read to be sure, or of
     /// several if each holds only a few bytes. Nothing after the last wanted entry is read.
     ///
+    /// If blocks refuse the password, and other wanted entries prove it, the error is that of
+    /// `entry_refused`. Only a few more are read to find that out.
+    ///
     /// Returns false, and does not know, if that is more than `limit` bytes.
     fn check_password(
         &mut self,
@@ -232,22 +276,35 @@ impl<R: Read + Seek> Reader<R> {
         let _phase = tracker.enter_phase(ProgressPhase::CheckingPassword);
         checks.sort_unstable();
 
-        let (mut checked, mut total) = (0u64, 0u64);
+        // All that matched, and what of it was wanted.
+        let (mut checked, mut proof) = (0u64, 0u64);
+        let (mut total, mut refusals) = (0u64, 0);
         for (_, read, index, last) in checks {
-            if checked >= PASSWORD_CHECK_LEN {
+            if checked >= PASSWORD_CHECK_LEN || refusals >= MAX_REFUSALS {
                 break;
             }
             total = total.saturating_add(read);
+            if refusals > 0 && total > MAX_PASSWORD_CHECK_BYTES {
+                break;
+            }
             if total > limit {
                 return Ok(false);
             }
-            self.read_block(index, 0, |position, entry, data| {
+            let result = self.read_block(index, 0, |position, entry, data| {
                 skip(data, cancel)?;
                 checked = checked.saturating_add(checked_len(entry));
+                if wanted(entry) {
+                    proof = proof.saturating_add(checked_len(entry));
+                }
                 Ok(checked < PASSWORD_CHECK_LEN && position < last)
-            })?;
+            });
+            match result {
+                Err(RustyRarError::InvalidPassword) => refusals += 1,
+                result => result?,
+            }
         }
-        Ok(true)
+        self.verified = self.verified.max(proof);
+        if refusals > 0 { Err(self.refused()) } else { Ok(true) }
     }
 
     /// Fail if the name of any entry is unsafe.

@@ -854,8 +854,9 @@ fn old_volumes(base_path: &Path) -> Result<Vec<PathBuf>, RustyRarError> {
     Ok(found)
 }
 
-/// The volumes that a new set replaces. An error if there is another one, such as after a gap. It
-/// can be anything, so it is not replaced, but it would look like a part of the new archive.
+/// The volumes that a new set replaces. An error if something else has the name of a volume, such as
+/// after a gap. It can be anything, so it is not replaced, but it would be in the way, or look like a
+/// part of the new archive.
 fn replaceable_volumes(base_path: &Path) -> Result<Vec<PathBuf>, RustyRarError> {
     let old = old_volumes(base_path)?;
     let file = |path: &Path| fs::symlink_metadata(path).ok().map(|meta| Identity::of(&meta).file);
@@ -864,11 +865,13 @@ fn replaceable_volumes(base_path: &Path) -> Result<Vec<PathBuf>, RustyRarError> 
         let is_old = old.get(number as usize - 1).is_some_and(|old| {
             old.extension() == path.extension() && (*old == path || file(old) == file(&path))
         });
-        // Reading an archive ignores folders, and a first volume that is named in another way.
-        if !is_old && number > 1 && path.is_file() {
+        // Reading an archive ignores folders, but a volume cannot replace one. It also ignores a
+        // first volume that is named in another way.
+        let name = MultiVolumeWriter::format_part_path(base_path, number);
+        let is_in_the_way = path.is_file() || path.extension() == name.extension();
+        if !is_old && number > 1 && is_in_the_way {
             return Err(RustyRarError::InvalidInput(format!(
-                "'{}' would look like a part of the new archive, but does not belong to the old \
-                 one that it replaces. Move it to another folder first",
+                "'{}' would look like a volume of the new archive. Move it to another folder first",
                 path.display()
             )));
         }

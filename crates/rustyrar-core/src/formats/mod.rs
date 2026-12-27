@@ -680,6 +680,18 @@ pub(crate) fn add_symlink(
 /// a single byte matches by chance for one wrong password in 256.
 pub(crate) const PASSWORD_CHECK_LEN: u64 = 8;
 
+/// An entry can have another password than the rest. So when one refuses the password, other
+/// requested ones can still prove it. This many are tried, as mostly the password is just wrong.
+pub(crate) const MAX_REFUSALS: usize = 8;
+
+/// For an entry that refuses a password that others in the same request have proved. Another
+/// password would not help the whole request, so this is no `InvalidPassword`.
+pub(crate) fn entry_refused(format: &str) -> RustyRarError {
+    RustyRarError::Damaged(format!(
+        "{format} archive error: an encrypted entry is damaged, or has another password"
+    ))
+}
+
 /// 7Z and RAR count time in steps of 100 ns since 1601.
 pub(crate) fn from_windows_time(ticks: u64) -> Option<SystemTime> {
     const UNIX_EPOCH_SECS: u64 = 11_644_473_600;
