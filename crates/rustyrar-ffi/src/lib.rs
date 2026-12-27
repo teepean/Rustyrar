@@ -5,9 +5,11 @@
 #![allow(non_camel_case_types)]
 
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::io::{self, Write};
+use std::panic::{self, AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Once;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
@@ -15,7 +17,7 @@ use std::time::Duration;
 use rustyrar_core::{
     ArchiveListing, CancelToken, ChecksumKind, CompressionLevel, ConflictChoice, CreateOptions,
     ExtractOptions, ExtractTarget, ExtractedEntry, FileChecksums, OperationSummary, ProgressTracker,
-    RustyRarError, TestSummary, checksum_files, create_archive, extract_archive_with,
+    RustyRarError, THREAD_NAME, TestSummary, checksum_files, create_archive, extract_archive_with,
     extract_entry_to, list_archive, resolve_extract_destination, sevenz_defaults, test_archive,
     zip_bomb_ratio,
 };
@@ -44,6 +46,9 @@ pub struct rr_job {
 pub type rr_progress_cb = Option<unsafe extern "C" fn(ctx: *mut c_void, event_json: *const c_char)>;
 pub type rr_conflict_cb = Option<unsafe extern "C" fn(ctx: *mut c_void, path: *const c_char) -> i32>;
 
+const RR_CONFLICT_REPLACE: i32 = 0;
+const RR_CONFLICT_KEEP_BOTH: i32 = 1;
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rr_job_new() -> *mut rr_job {
     catch_unwind(|| {
@@ -67,6 +72,24 @@ pub unsafe extern "C" fn rr_job_cancel(job: *const rr_job) {
 pub unsafe extern "C" fn rr_job_set_paused(job: *const rr_job, paused: bool) {
     // Safe: the caller promises it.
     with_job(unsafe { job.as_ref() }, |job| job.cancel.set_paused(paused));
+}
+
+/// The threads of the engine. Rust would write the text of a panic to stderr, and it can have a
+/// password or another secret in it.
+fn hide_panic_texts() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let others = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            if thread::current().name() != Some(THREAD_NAME) {
+                return others(info);
+            }
+            // Only the place, to find the bug.
+            if let Some(place) = info.location() {
+                let _ = writeln!(io::stderr(), "RustyRAR: a bug at {place}");
+            }
+        }));
+    });
 }
 
 fn with_job(job: Option<&rr_job>, act: impl FnOnce(&rr_job)) {
@@ -300,8 +323,9 @@ impl Callbacks {
         };
         // Safe: the string lives until the callback returns.
         match unsafe { ask(self.ctx, path.as_ptr()) } {
-            0 => ConflictChoice::Replace,
-            1 => ConflictChoice::KeepBoth,
+            RR_CONFLICT_REPLACE => ConflictChoice::Replace,
+            RR_CONFLICT_KEEP_BOTH => ConflictChoice::KeepBoth,
+            // `RR_CONFLICT_SKIP`, and everything else.
             _ => ConflictChoice::Skip,
         }
     }
@@ -337,9 +361,10 @@ fn call(
     if cancel.is_cancelled() {
         return Err(failure(&RustyRarError::Cancelled));
     }
+    hide_panic_texts();
     let call = Call { op, cancel: &cancel, callbacks };
     thread::scope(|scope| {
-        let builder = thread::Builder::new().stack_size(STACK_SIZE);
+        let builder = thread::Builder::new().name(THREAD_NAME.to_owned()).stack_size(STACK_SIZE);
         let Ok(work) = builder.spawn_scoped(scope, || call.run(request)) else {
             return Err(Failure::internal());
         };
@@ -445,7 +470,8 @@ impl Call<'_> {
                     }
                     self.send_event(on_progress, tracker);
                 };
-                thread::Builder::new().spawn_scoped(scope, report)?;
+                let builder = thread::Builder::new().name(THREAD_NAME.to_owned());
+                builder.spawn_scoped(scope, report)?;
             }
             work(&tracker)
         });

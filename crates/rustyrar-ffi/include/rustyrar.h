@@ -5,7 +5,8 @@
  * and returns a reply in JSON. It blocks until the work is done, so call it from a background
  * thread.
  *
- * On macOS, link with -larchive -lc++ -liconv -framework CoreFoundation as well.
+ * On macOS, link with -larchive -lc++ -liconv -framework CoreFoundation as well. For Swift there is
+ * a module map beside this file, with the module CRustyRAR.
  *
  *
  * STRINGS
@@ -58,12 +59,16 @@
  *                      needs too much memory. The archive itself can be fine.
  *   unsafe_path        An entry would be written outside of the destination.
  *   damaged            The content of the archive is broken. In an encrypted RAR of the older format,
- *                      the password can also be wrong.
- *   io                 A problem with a disk or file: no space, no permission, file not found.
+ *                      the password can also be wrong. If the last volume of an archive that is split
+ *                      into .001, .002 and so on is missing, the archive just ends too early. Then the
+ *                      message names that volume, unless the sizes of the others do not show it.
+ *   io                 A problem with a disk or file: no space, no permission, a file that is not
+ *                      found or cannot be read. Also when the next .partN.rar of a RAR is missing.
  *   invalid_request    The operation or the request is wrong, or it names something that does not
- *                      exist: an entry, an input or a volume of a split archive.
+ *                      exist: an entry or an input. Also when the first volume of a split archive or
+ *                      one between others is missing, or if the password for a RAR has a zero byte.
  *   internal           Anything else: an entry that cannot be extracted alone, or a bug. The message
- *                      tells which.
+ *                      tells which. After a bug, stderr has its place in the source, but no data.
  *
  *
  * OPERATIONS
@@ -157,6 +162,16 @@
 #define RR_NONNULL
 #endif
 
+/* Swift must not think that a callback belongs to the main thread, where it may be written. */
+#if defined(__has_attribute)
+#if __has_attribute(swift_attr)
+#define RR_SENDABLE __attribute__((swift_attr("@Sendable")))
+#endif
+#endif
+#ifndef RR_SENDABLE
+#define RR_SENDABLE
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -176,16 +191,30 @@ typedef struct rr_job rr_job;
  *
  *   event: {"operation": "extract", "currentFile": "d/a.txt", "filesDone": 0, "filesTotal": 1, "bytesDone": 0, "bytesTotal": 5, "elapsedMs": 80, "etaMs": null, "speedMbS": 0.0, "percent": 0.0, "paused": false, "phase": "checking_password"}
  */
-typedef void (*rr_progress_cb)(void *RR_NULLABLE ctx, const char *RR_NONNULL event_json);
+typedef void (*RR_SENDABLE rr_progress_cb)(void *RR_NULLABLE ctx, const char *RR_NONNULL event_json);
+
+/* The answers of rr_conflict_cb. With Clang they have its type, also in Swift. */
+#ifdef __clang__
+enum : int32_t {
+#else
+enum {
+#endif
+    /* Replace the file that is there. */
+    RR_CONFLICT_REPLACE = 0,
+    /* Keep both. The new file gets a number. */
+    RR_CONFLICT_KEEP_BOTH = 1,
+    /* Leave the entry out. */
+    RR_CONFLICT_SKIP = 2
+};
 
 /*
- * Asked by `extract` what to do when `path` exists already. The answers are 0 to replace it, 1 to
- * keep both (the new file gets a number) and 2 to skip the entry. Everything else skips too.
+ * Asked by `extract` what to do when `path` exists already. The answer is one of RR_CONFLICT_*, and
+ * everything else skips the entry too.
  *
  * The extraction waits for the answer. Cancelling does not interrupt the callback, but takes effect
  * as soon as it returns, whatever the answer is.
  */
-typedef int32_t (*rr_conflict_cb)(void *RR_NULLABLE ctx, const char *RR_NONNULL path);
+typedef int32_t (*RR_SENDABLE rr_conflict_cb)(void *RR_NULLABLE ctx, const char *RR_NONNULL path);
 
 /* A new job. Free it with rr_job_free(). NULL only if something is badly wrong. */
 rr_job *RR_NULLABLE rr_job_new(void);

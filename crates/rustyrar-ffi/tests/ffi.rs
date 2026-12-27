@@ -284,7 +284,15 @@ fn every_problem_has_its_code() {
     fs::create_dir(fx.path("closed")).unwrap();
     fs::set_permissions(fx.path("closed"), fs::Permissions::from_mode(0o555)).unwrap();
     assert_code(&call("extract", request), "io");
-    assert_code(&call("list", json!({"path": fx.path("none.zip")})), "io");
+    // The name of a file that cannot be read does not matter.
+    let closed = fx.write("closed file", b"some data");
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    for path in [fx.path("none.zip"), fx.path("none"), closed] {
+        for op in ["list", "test"] {
+            assert_code(&call(op, json!({"path": path})), "io");
+        }
+        assert_code(&call("extract", fx.extract(&path)), "io");
+    }
     let sums = |path: &Path| call("checksum", json!({"paths": [path], "kinds": []}));
     assert_code(&sums(&fx.path("none")), "io");
     assert_code(&call("list", json!({"path": input})), "unsupported");
@@ -427,33 +435,132 @@ fn archives_that_ask_for_too_much_are_unsupported() {
     }
 }
 
+/// The library reads the missing part of a header as zeros.
+#[test]
+fn a_rar_cut_off_in_a_header_is_damaged() {
+    let block = |kind: u8, flags: u16, body: &[u8]| {
+        let size = (7 + body.len()) as u16;
+        let bytes = [&[kind][..], &flags.to_le_bytes(), &size.to_le_bytes(), body].concat();
+        [&crc32(&bytes).to_le_bytes()[..2], &bytes].concat()
+    };
+    let fx = Fixture::new();
+    let data = b"some data";
+    let size = (data.len() as u32).to_le_bytes();
+    let details = [&[3][..], &crc32(data).to_le_bytes(), &[0, 0, 0x21, 0x50, 29, 0x30, 1, 0]];
+    let file = [&size, &size, &details.concat()[..], &[0xa4, 0x81, 0, 0, b'a']].concat();
+    let header = block(0x74, 0x8000, &file);
+    let start = [b"Rar!\x1a\x07\0".to_vec(), block(0x73, 0, &[0; 6])].concat();
+    let whole = [&start[..], &header, data, &block(0x7b, 0x4000, b"")].concat();
+    ok(call("test", json!({"path": fx.write("t.rar", &whole)})));
+    for len in 1..header.len() {
+        let path = fx.write("cut.rar", &whole[..start.len() + len]);
+        for reply in [call("test", json!({"path": path})), call("extract", fx.extract(&path))] {
+            assert_eq!(reply["error"]["code"], "damaged", "{len}: {reply}");
+        }
+    }
+}
+
+#[test]
+fn a_missing_volume_is_named() {
+    let fx = Fixture::new();
+    let input = fx.write("a", &noise());
+    for (name, format) in
+        [("t.zip", "zip"), ("t.7z", "seven_z"), ("t.tar.gz", "tar_gz"), ("t.tar.zst", "tar_zst")]
+    {
+        let mut request = create(&[input.clone()], &fx.path(name), format);
+        request["volumeSize"] = json!(4096);
+        let summary = ok(call("create", request));
+        let count = summary["volumeCount"].as_u64().unwrap();
+        assert!(count > 3, "{name}: {count}");
+        let volume = |n: u64| fx.path(&format!("{name}.{n:03}"));
+        let replies = |lost: u64, code: &str| {
+            fs::rename(volume(lost), fx.path("lost")).unwrap();
+            let first = volume(1);
+            for reply in [call("test", json!({"path": first})), call("extract", fx.extract(&first))] {
+                assert_code(&reply, code);
+                let text = reply["error"]["message"].as_str().unwrap();
+                assert!(text.contains(&format!("{name}.{lost:03}")), "{text}");
+            }
+            fs::rename(fx.path("lost"), volume(lost)).unwrap();
+        };
+        // Only the size of the others tells that the last one is missing.
+        replies(count, "damaged");
+        replies(2, "invalid_request");
+        ok(call("test", json!({"path": volume(1)})));
+    }
+}
+
+#[test]
+fn a_password_can_have_a_zero_byte_unless_the_format_forbids_it() {
+    let fx = Fixture::new();
+    let password = "hunter2\0x";
+    for format in ["zip", "seven_z"] {
+        let archive = fx.pack(format, format, &[fx.write("a", b"some data")], Some(password));
+        ok(call("test", json!({"path": archive, "password": password})));
+        let wrong = json!({"path": archive, "password": "hunter2"});
+        assert_code(&call("test", wrong), "invalid_password");
+    }
+    let archive = fx.write("t.rar", &rar(0, b"some data"));
+    let mut extract = fx.extract(&archive);
+    extract["password"] = json!(password);
+    let entry = json!({"path": archive, "password": password, "entry": "a", "dir": fx.path("out")});
+    for reply in [
+        call("list", json!({"path": archive, "password": password})),
+        call("test", json!({"path": archive, "password": password})),
+        call("extract", extract),
+        call("extract_entry", entry),
+    ] {
+        assert_code(&reply, "invalid_request");
+        let text = reply["error"]["message"].as_str().unwrap();
+        assert!(text.contains("password") && !text.contains("hunter2"), "{text}");
+    }
+    assert!(fx.out().is_empty());
+}
+
 /// Data that hardly gets smaller.
 fn noise() -> Vec<u8> {
-    (0..100_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect()
+    let mut state = 1u32;
+    let next = |_| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state as u8
+    };
+    (0..100_000).map(next).collect()
 }
 
 /// A RAR 5 archive with the file `a`. `method` is the field for the version, the method and the
 /// dictionary of the compression. 0 means none.
 fn rar(method: usize, data: &[u8]) -> Vec<u8> {
-    let vint = |mut n: usize| {
-        let mut out = Vec::new();
-        while n > 0x7f {
-            out.push(n as u8 | 0x80);
-            n >>= 7;
-        }
-        out.push(n as u8);
-        out
-    };
-    let block = |header: &[u8]| {
-        let body = [vint(header.len()), header.to_vec()].concat();
-        [crc32(&body).to_le_bytes().to_vec(), body].concat()
-    };
     let size = vint(data.len());
     let file = [
         &[2, 2][..], &size, &[4], &size, &[0], &crc32(data).to_le_bytes(), &vint(method), &[1, 1, b'a'],
     ];
-    let start = b"Rar!\x1a\x07\x01\0".to_vec();
-    [start, block(&[1, 0, 0]), block(&file.concat()), data.to_vec(), block(&[5, 0, 0])].concat()
+    let start = [&b"Rar!\x1a\x07\x01\0"[..], &rar_block(&[1, 0, 0])].concat();
+    assert_eq!(start.len(), RAR_START);
+    [start, rar_block(&file.concat()), data.to_vec(), rar_end()].concat()
+}
+
+/// The size of what comes before the first file.
+const RAR_START: usize = 16;
+
+fn rar_end() -> Vec<u8> {
+    rar_block(&[5, 0, 0])
+}
+
+fn rar_block(header: &[u8]) -> Vec<u8> {
+    let body = [vint(header.len()), header.to_vec()].concat();
+    [crc32(&body).to_le_bytes().to_vec(), body].concat()
+}
+
+fn vint(mut n: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    while n > 0x7f {
+        out.push(n as u8 | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+    out
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -736,6 +843,36 @@ fn panic_becomes_internal() {
     ok(call_text("test", &json!({"path": archive}).to_string(), Some(&job), None));
 }
 
+/// The text of a panic can have a password in it.
+#[test]
+#[cfg(debug_assertions)]
+fn a_panic_does_not_print_its_text() {
+    const CHILD: &str = "RUSTYRAR_PANIC_TEST";
+    const NAME: &str = "a_panic_does_not_print_its_text";
+    if std::env::var_os(CHILD).is_some() {
+        assert_code(&call("__panic", json!({})), "internal");
+        // Also in the threads of the engine.
+        let fx = Fixture::new();
+        let archive = fx.pack("t.zip", "zip", &[fx.write("a", b"new")], None);
+        fx.write("out/a", b"old");
+        assert_code(&call("__panic", fx.extract(&archive)), "internal");
+        // Other code in the same process is left alone.
+        assert!(thread::spawn(|| panic!("from the app")).join().is_err());
+        return;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&child.stderr);
+    assert!(child.status.success(), "{text}");
+    assert!(!text.contains("asked for by a test"), "{text}");
+    // The place is still there, to find the bug.
+    assert_eq!(text.matches("src/lib.rs").count(), 2, "{text}");
+    assert!(text.contains("from the app"), "{text}");
+}
+
 /// The threads of Grand Central Dispatch have only 512 KB.
 #[test]
 fn a_small_stack_is_enough() {
@@ -752,14 +889,9 @@ fn a_small_stack_is_enough() {
 
 // ---- C ----
 
-/// The header works in C, and the library can be linked.
-#[test]
+/// Build `tests/c/list.c` with the library.
 #[cfg(target_os = "macos")]
-fn a_c_program_lists_an_archive() {
-    use std::process::Command;
-
-    let fx = Fixture::new();
-    let archive = fx.pack("t.zip", "zip", &[fx.write("a.txt", b"abc")], None);
+fn build_c_program(fx: &Fixture) -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     // Cargo puts it beside this test, with a hash in its name. The newest is from this build.
     let test = std::env::current_exe().unwrap();
@@ -768,15 +900,84 @@ fn a_c_program_lists_an_archive() {
         name.starts_with("librustyrar_ffi") && name.ends_with(".a")
     });
     let library = libraries.max_by_key(|e| e.metadata().unwrap().modified().unwrap()).unwrap();
-    let mut cc = Command::new("cc");
+    let program = fx.path("list");
+    let mut cc = std::process::Command::new("cc");
     cc.args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I"]).arg(root.join("include"));
     cc.arg(root.join("tests/c/list.c")).arg(library.path());
     cc.args(["-larchive", "-lc++", "-liconv", "-framework", "CoreFoundation"]);
-    cc.arg("-o").arg(fx.path("list"));
-    let built = cc.output().unwrap();
-    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
-    let run = Command::new(fx.path("list")).arg(&archive).output().unwrap();
-    let text = String::from_utf8(run.stdout).unwrap();
-    assert!(run.status.success(), "{text}");
+    run(cc.arg("-o").arg(&program));
+    program
+}
+
+#[cfg(target_os = "macos")]
+#[track_caller]
+fn run(command: &mut std::process::Command) {
+    let done = command.output().unwrap();
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+}
+
+/// The header works in C, and the library can be linked.
+#[test]
+#[cfg(target_os = "macos")]
+fn a_c_program_lists_an_archive() {
+    let fx = Fixture::new();
+    let archive = fx.pack("t.zip", "zip", &[fx.write("a.txt", b"abc")], None);
+    let done = std::process::Command::new(build_c_program(&fx)).arg(&archive).output().unwrap();
+    let text = String::from_utf8(done.stdout).unwrap();
+    assert!(done.status.success(), "{text}");
     assert!(text.lines().next().unwrap().contains(r#""path":"a.txt""#), "{text}");
+}
+
+/// UnRAR takes a file that cannot be read for one that is cut off there.
+#[test]
+#[cfg(target_os = "macos")]
+fn a_disk_error_in_a_rar_is_not_damage() {
+    let fx = Fixture::new();
+    let program = build_c_program(&fx);
+    let library = fx.path("eio.dylib");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/c/eio.c");
+    let mut cc = std::process::Command::new("cc");
+    run(cc.args(["-Wall", "-Wextra", "-Werror", "-dynamiclib", "-o"]).arg(&library).arg(source));
+
+    // Two archives with the same first header, joined to one with two files.
+    let whole = rar(0, &noise());
+    let first = &whole[..whole.len() - rar_end().len()];
+    let file = &first[RAR_START..];
+    let bytes = [first, file, &rar_end()].concat();
+    let path = fs::canonicalize(fx.write("t.rar", &bytes)).unwrap();
+    let replies = |at: usize| {
+        let done = std::process::Command::new(&program)
+            .arg(&path)
+            .env("DYLD_INSERT_LIBRARIES", &library)
+            .env("BAD_FILE", &path)
+            .env("BAD_BYTE", at.to_string())
+            .output()
+            .unwrap();
+        let text = String::from_utf8(done.stdout).unwrap();
+        let line = |n| -> Value { serde_json::from_str(text.lines().nth(n).unwrap()).unwrap() };
+        (line(0), line(1))
+    };
+    let (list, test) = replies(bytes.len());
+    assert_eq!((&ok(list)["entryCount"], &ok(test)["filesTested"]), (&json!(2), &json!(2)));
+    let second = first.len();
+    // In the signature, the headers, where the library would only see fewer files, and the data.
+    for at in [0, 5, 10, RAR_START, RAR_START + 5, second, second + 5, bytes.len() - 1] {
+        let (list, test) = replies(at);
+        assert_code(&list, "io");
+        assert_code(&test, "io");
+    }
+    for at in [1000, second - 1, second + 1000, bytes.len() - 100] {
+        assert_code(&replies(at).1, "io");
+    }
+}
+
+// ---- Swift ----
+
+#[test]
+#[cfg(target_os = "macos")]
+fn swift_can_import_the_module() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut swiftc = std::process::Command::new("swiftc");
+    swiftc.args(["-typecheck", "-swift-version", "6", "-warnings-as-errors", "-I"]);
+    run(swiftc.arg(root.join("include")).arg(root.join("tests/swift/use.swift")));
 }
