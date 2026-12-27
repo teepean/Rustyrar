@@ -309,6 +309,67 @@ final class RequestHandlerTests: XCTestCase {
         XCTAssertTrue(queue.jobs.isEmpty)
     }
 
+    // ---- Work that quitting would lose ----
+
+    func testRequestsCountAsWork() async throws {
+        let files = try ["1", "2"].map { try folder.file($0) }
+        let handler = handler()
+        XCTAssertFalse(handler.isWorking)
+        let urls = parts(files)
+        await handler.handle(urls[0])
+        XCTAssertTrue(handler.isWorking)
+
+        // While it looks at the files.
+        let request = FinderRequest(command: .addZip, paths: files.map(\.exactPath), token: "secret")
+        let adding = Task { await handler.handle(request.url) }
+        await handler.handle(urls[1])
+        await adding.value
+        XCTAssertFalse(handler.isWorking)
+        XCTAssertEqual(queue.jobs.count, 2)
+    }
+
+    func testAQuestionIsNoWork() async throws {
+        let archive = try folder.file("a.zip")
+        let asked = Signal(), go = Signal()
+        let handler = RequestHandler(token: "secret", queue: queue, confirm: { _, _ in
+            asked.set()
+            await go.wait()
+            return true
+        }, openWindow: { _, _ in }, showCompress: { _, _ in }, showError: { _ in })
+        let url = FinderRequest(command: .test, paths: [archive.exactPath]).url
+        let asking = Task { await handler.handle(url) }
+        await asked.wait()
+        XCTAssertFalse(handler.isWorking)
+        go.set()
+        await asking.value
+        XCTAssertEqual(queue.jobs.count, 1)
+    }
+
+    /// When the user quits, nothing may begin afterwards.
+    func testCancelAllStopsRequests() async throws {
+        let files = try (0..<200).map { try folder.file("\($0)") }
+        let handler = handler()
+        let urls = parts(Array(files.prefix(2)))
+        await handler.handle(urls[0])
+        let request = FinderRequest(command: .addZip, paths: files.map(\.exactPath), token: "secret")
+        let adding = Task { await handler.handle(request.url) }
+        // Until it has begun, and then waits for the disk.
+        while handler.acceptedRequests == 0 { await Task.yield() }
+        handler.cancelAll()
+        XCTAssertFalse(handler.isWorking)
+        await adding.value
+        // So this one must not keep the app from quitting either.
+        XCTAssertFalse(handler.canUse(try XCTUnwrap(FinderRequest(url: urls[1]))))
+        XCTAssertTrue(handler.canUse(request))
+        await handler.handle(urls[1])
+        XCTAssertFalse(handler.isWorking)
+        XCTAssertTrue(queue.jobs.isEmpty)
+        XCTAssertEqual(log, [])
+
+        await handler.handle(request.url)
+        XCTAssertEqual(queue.jobs.count, 1)
+    }
+
     // ---- The token ----
 
     func testTokenIsMadeOnce() throws {

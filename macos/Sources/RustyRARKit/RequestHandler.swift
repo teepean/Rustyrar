@@ -18,7 +18,22 @@ import Security
     private var incomplete: [String: Incomplete] = [:]
     /// Those that are done with, so that a part that comes late or twice does not begin them again.
     private var closed: [String] = []
-    public var isWaitingForParts: Bool { !incomplete.isEmpty }
+    var isWaitingForParts: Bool { !incomplete.isEmpty }
+
+    /// Requests that were trusted or confirmed, and still look at their files.
+    private(set) var acceptedRequests = 0
+    /// Changes when all requests are cancelled.
+    private var generation = 0
+
+    /// Whether there are requests that will become jobs. One that the user has not confirmed does not count.
+    public var isWorking: Bool { acceptedRequests > 0 || isWaitingForParts }
+
+    /// Requests that have come so far do nothing any more.
+    public func cancelAll() {
+        generation += 1
+        acceptedRequests = 0
+        Array(incomplete.keys).forEach(close)
+    }
 
     private var isConfirming = false
 
@@ -63,6 +78,11 @@ import Security
     /// Whether it comes from our Finder extension.
     public func isTrusted(_ request: FinderRequest) -> Bool { tokensMatch(token(), request.token) }
 
+    /// Trusted, and not a part of a request that is done with or cancelled.
+    public func canUse(_ request: FinderRequest) -> Bool {
+        isTrusted(request) && !(request.part.map { closed.contains($0.id) } ?? false)
+    }
+
     /// A URL that is not a request is ignored.
     public func handle(_ url: URL) async {
         guard var request = FinderRequest(url: url) else { return }
@@ -78,6 +98,9 @@ import Security
             guard await confirm(request.command, request.paths) else { return }
         }
 
+        let current = generation
+        acceptedRequests += 1
+        defer { if generation == current { acceptedRequests -= 1 } }
         let files = request.paths.map(URL.init(exactPath:))
         switch request.command {
         // In the queue, each job tells on its own if its file is missing.
@@ -139,13 +162,17 @@ import Security
     }
 
     private func allExist(_ files: [URL]) async -> Bool {
-        guard let missing = try? await onDisk({ firstMissing(of: files) }) else { return true }
+        let current = generation
+        let missing = try? await onDisk { firstMissing(of: files) }
+        guard generation == current else { return false }
+        guard let missing else { return true }
         showError(missingText(missing))
         return false
     }
 
     /// The queue adds a number if the name is taken when it begins.
     private func create(_ files: [URL], _ format: ArchiveFormat, _ suffix: String, thenEmail: Bool) async {
+        let current = generation
         guard await allExist(files) else { return }
         let name = try? await onDisk {
             archiveBaseName(for: files) { file in
@@ -153,7 +180,7 @@ import Security
                 return lstat(file.exactPath, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
             }
         }
-        guard let name else { return }
+        guard let name, generation == current else { return }
         let folder = thenEmail ? emailFolder.appending(exactName: UUID().uuidString) : files[0].deletingLastPathComponent()
         let output = folder.appending(exactName: name + "." + suffix)
         queue.add(.create(CreateRequest(inputs: files, outputPath: output, format: format), thenEmail: thenEmail))

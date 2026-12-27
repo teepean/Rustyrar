@@ -24,7 +24,7 @@ import RustyRARKit
     /// From the question until the app ends or goes on.
     private var isQuitting = false
     /// What came while the jobs were being cancelled in order to quit.
-    private var late: [URL]?
+    private var late: LateURLs?
 
     // ---- Starting and ending ----
 
@@ -60,7 +60,7 @@ import RustyRARKit
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard queue.jobs.contains(where: { !$0.state.isFinished }) else { return .terminateNow }
+        guard life.asksBeforeQuitting else { return .terminateNow }
         // The answer to the first one is still to come, and only one can be given.
         guard !isQuitting else { return .terminateCancel }
         isQuitting = true
@@ -70,17 +70,18 @@ import RustyRARKit
                 text: L("The work is cancelled, and unfinished files are removed."),
                 buttons: [L("Quit")], cancel: L("Don't Quit")))
             if answer != nil {
-                late = []
+                late = LateURLs()
+                requests.cancelAll()
                 await queue.cancelAll()
             }
-            let newer = late ?? []
+            let newer = late ?? LateURLs()
             late = nil
             isQuitting = false
-            NSApp.reply(toApplicationShouldTerminate: answer != nil && newer.isEmpty)
-            guard !newer.isEmpty else { return quitIfDone() }
+            NSApp.reply(toApplicationShouldTerminate: answer != nil && !newer.keepsAppRunning)
+            guard newer.keepsAppRunning else { return quitIfDone() }
             // The user has asked for something since. Afterwards the app quits, as wanted before.
             startedByRequest = true
-            application(NSApp, open: newer)
+            application(NSApp, open: newer.urls)
         }
         return .terminateLater
     }
@@ -98,12 +99,13 @@ import RustyRARKit
         progress.isOpen || startWindow.isOpen || NSApp.windows.contains { $0.isVisible || $0.isMiniaturized }
     }
 
+    private var life: AppLife {
+        AppLife(startedByRequest: startedByRequest,
+                isWorking: requests.isWorking || !queue.jobs.allSatisfy(\.state.isFinished),
+                isBusy: busy > 0, hasWindow: hasWindow, isQuitting: isQuitting)
+    }
+
     private func quitIfDone() {
-        let life = AppLife(
-            startedByRequest: startedByRequest,
-            hasWork: busy > 0 || requests.isWaitingForParts || !queue.jobs.allSatisfy(\.state.isFinished),
-            hasWindow: hasWindow,
-            isQuitting: isQuitting)
         if life.quitsByItself { NSApp.terminate(nil) }
     }
 
@@ -121,7 +123,7 @@ import RustyRARKit
 
     func application(_ application: NSApplication, open urls: [URL]) {
         guard late == nil else {
-            late?.append(contentsOf: urls)
+            urls.forEach { late?.add($0, isTrusted: requests.canUse) }
             return
         }
         let files = urls.filter(\.isFileURL)
