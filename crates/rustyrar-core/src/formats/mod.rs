@@ -4,7 +4,7 @@ pub mod tar_fmt;
 pub mod zip_fmt;
 pub mod zstd_fmt;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 use walkdir::WalkDir;
 
 use crate::extract_out::Extractor;
-use crate::model::{ArchiveEntry, ArchiveFormat, ArchiveListing};
+use crate::model::{ArchiveEntry, ArchiveFormat, ArchiveListing, SkippedEntry};
 use crate::security::normalize_archive_entry_path;
 use crate::volume::VolumeSet;
 use crate::RustyRarError;
@@ -66,9 +66,17 @@ impl InputItem {
             size: if kind == ItemKind::File { meta.len() } else { 0 },
             kind,
             mode,
-            modified: meta.modified().ok(),
+            modified: modified_as_packed(disk_path, meta),
         })
     }
+}
+
+/// The date to store. Where links are followed, it is that of the target, like the content.
+fn modified_as_packed(path: &Path, meta: &fs::Metadata) -> Option<SystemTime> {
+    if cfg!(not(unix)) && meta.is_symlink() {
+        return fs::metadata(path).ok()?.modified().ok();
+    }
+    meta.modified().ok()
 }
 
 /// An error about an input, with its name.
@@ -77,32 +85,203 @@ pub(crate) fn input_error(path: &Path, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), message)
 }
 
-/// Names the input file in the errors of reading it.
-pub(crate) struct InputReader<'a, R> {
-    inner: R,
-    path: &'a Path,
+fn not_a_regular_file(path: &Path) -> RustyRarError {
+    RustyRarError::InvalidInput(format!("'{}' is not a regular file", path.display()))
 }
 
-impl<'a, R> InputReader<'a, R> {
-    pub fn new(inner: R, path: &'a Path) -> Self {
-        Self { inner, path }
+/// A file that is being packed. Every format reads its input through this.
+///
+/// It gives as many bytes as the file had when it was opened: a file that has grown is cut there,
+/// and one that has become shorter is an error.
+pub(crate) struct InputFile {
+    data: io::Take<File>,
+    path: PathBuf,
+    size: u64,
+    modified: Option<SystemTime>,
+    /// The first error, for the libraries that pass errors on as text.
+    error: Option<(io::ErrorKind, String)>,
+}
+
+impl InputFile {
+    pub fn open(path: &Path) -> Result<Self, RustyRarError> {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        // Opening a pipe would otherwise wait for a writer.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+        let file = options.open(path).map_err(|e| match fs::metadata(path) {
+            // A socket cannot even be opened.
+            Ok(meta) if !meta.is_file() => not_a_regular_file(path),
+            _ => input_error(path, e).into(),
+        })?;
+        let meta = file.metadata().map_err(|e| input_error(path, e))?;
+        // It may have been replaced since it was found.
+        if !meta.is_file() {
+            return Err(not_a_regular_file(path));
+        }
+        Ok(Self {
+            data: file.take(meta.len()),
+            path: path.to_path_buf(),
+            size: meta.len(),
+            modified: meta.modified().ok(),
+            error: None,
+        })
+    }
+
+    /// The size when the file was opened.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn metadata(&self) -> io::Result<fs::Metadata> {
+        self.data.get_ref().metadata().map_err(|e| input_error(&self.path, e))
+    }
+
+    pub fn take_error(&mut self) -> Option<io::Error> {
+        self.error.take().map(|(kind, message)| io::Error::new(kind, message))
+    }
+
+    /// Call after reading. Reports the entry `name` if the file was written to meanwhile.
+    pub fn report_changes(
+        &self,
+        name: &str,
+        skipped: &mut Vec<SkippedEntry>,
+    ) -> io::Result<()> {
+        let meta = self.metadata()?;
+        if meta.len() != self.size || meta.modified().ok() != self.modified {
+            report(skipped, name, "changed while it was being read");
+        }
+        Ok(())
     }
 }
 
-impl<R: Read> Read for InputReader<'_, R> {
+impl Read for InputFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.inner.read(buf).map_err(|e| input_error(self.path, e))
+        let result = match self.data.read(buf) {
+            Ok(0) if !buf.is_empty() && self.data.limit() > 0 => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "it became shorter while it was being read",
+            )),
+            result => result,
+        };
+        result.map_err(|error| {
+            let error = input_error(&self.path, error);
+            if error.kind() != io::ErrorKind::Interrupted {
+                self.error.get_or_insert((error.kind(), error.to_string()));
+            }
+            error
+        })
     }
 }
 
-pub(crate) fn open_input(path: &Path) -> io::Result<InputReader<'_, File>> {
-    let file = File::open(path).map_err(|e| input_error(path, e))?;
-    Ok(InputReader::new(file, path))
+pub(crate) fn report(skipped: &mut Vec<SkippedEntry>, path: &str, reason: impl Into<String>) {
+    skipped.push(SkippedEntry {
+        path: path.to_owned(),
+        reason: reason.into(),
+    });
 }
 
 /// Seconds since 1970. Earlier dates become 1970.
 pub(crate) fn unix_seconds(time: SystemTime) -> u64 {
     time.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The path `relative` with `/` between its parts, and whether its last part had to be altered.
+///
+/// A backslash separates folders in archives, so one in a name becomes `_`. Parts that are not
+/// UTF-8 get the replacement character.
+#[cfg(unix)]
+fn archive_name(relative: &Path) -> (String, bool) {
+    use std::os::unix::ffi::OsStrExt;
+    let mut altered = false;
+    let parts: Vec<String> = relative
+        .components()
+        .map(|part| {
+            let bytes = part.as_os_str().as_bytes();
+            // The root is kept, so that it is rejected.
+            let name = match part {
+                std::path::Component::RootDir => return String::new(),
+                _ => String::from_utf8_lossy(bytes).replace('\\', "_"),
+            };
+            altered = name.as_bytes() != bytes;
+            name
+        })
+        .collect();
+    (parts.join("/"), altered)
+}
+
+#[cfg(not(unix))]
+fn archive_name(relative: &Path) -> (String, bool) {
+    (relative.to_string_lossy().replace('\\', "/"), false)
+}
+
+/// Whether two paths name the same file. A link at the end is not followed.
+fn same_path(a: &Path, b: &Path) -> bool {
+    let resolve = |path: &Path| match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            fs::canonicalize(parent).map(|parent| parent.join(name))
+        }
+        (Some(_), Some(name)) => fs::canonicalize(".").map(|parent| parent.join(name)),
+        _ => fs::canonicalize(path),
+    };
+    a == b || matches!((resolve(a), resolve(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// What `collect_input_items` found.
+pub struct Inputs {
+    pub items: Vec<InputItem>,
+    pub total_bytes: u64,
+    /// What is left out, or stored under another name.
+    pub skipped: Vec<SkippedEntry>,
+}
+
+/// The inputs while they are collected.
+#[derive(Default)]
+struct Collector {
+    items: Vec<InputItem>,
+    total_bytes: u64,
+    skipped: Vec<SkippedEntry>,
+    /// The path on the disk of each name in the archive.
+    names: HashMap<String, PathBuf>,
+}
+
+impl Collector {
+    /// Add `path`, found at `relative` below the folder of its input.
+    fn add(
+        &mut self,
+        path: &Path,
+        relative: &Path,
+        meta: &fs::Metadata,
+    ) -> Result<(), RustyRarError> {
+        let (name, altered) = archive_name(relative);
+        let archive_path = normalize_archive_entry_path(&name)?;
+        if archive_path.is_empty() {
+            return Ok(());
+        }
+        if cfg!(unix) && !(meta.is_file() || meta.is_dir() || meta.is_symlink()) {
+            report(&mut self.skipped, &archive_path, "not a regular file");
+            return Ok(());
+        }
+        if let Some(first) = self.names.get(&archive_path) {
+            if same_path(first, path) {
+                return Ok(());
+            }
+            return Err(RustyRarError::InvalidInput(format!(
+                "'{}' and '{}' would both be stored as '{archive_path}'",
+                first.display(),
+                path.display()
+            )));
+        }
+        self.names.insert(archive_path.clone(), path.to_path_buf());
+        if altered {
+            let original = relative.to_string_lossy();
+            report(&mut self.skipped, &original, format!("stored as \"{archive_path}\""));
+        }
+        let item = InputItem::new(path, archive_path, meta)?;
+        self.total_bytes = self.total_bytes.saturating_add(item.size);
+        self.items.push(item);
+        Ok(())
+    }
 }
 
 /// Recursively scan input paths with `walkdir` into clean relative archive entries.
@@ -114,7 +293,7 @@ pub(crate) fn unix_seconds(time: SystemTime) -> u64 {
 pub fn collect_input_items(
     inputs: &[PathBuf],
     output_path: &Path,
-) -> Result<(Vec<InputItem>, u64), RustyRarError> {
+) -> Result<Inputs, RustyRarError> {
     if inputs.is_empty() {
         return Err(RustyRarError::InvalidInput(
             "at least one input file or folder is required".to_owned(),
@@ -122,9 +301,7 @@ pub fn collect_input_items(
     }
 
     let old_archive = fs::canonicalize(output_path).ok();
-    let mut items = Vec::new();
-    let mut seen = HashSet::new();
-    let mut total_bytes = 0u64;
+    let mut found = Collector::default();
 
     for raw_input in inputs {
         let meta = if cfg!(unix) {
@@ -142,16 +319,13 @@ pub fn collect_input_items(
 
         let base_parent = raw_input.parent().unwrap_or_else(|| Path::new(""));
         if !meta.is_dir() {
+            if inputs.len() == 1 && !(meta.is_file() || meta.is_symlink()) {
+                return Err(not_a_regular_file(raw_input));
+            }
             let file_name = raw_input
                 .file_name()
-                .and_then(|s| s.to_str())
                 .ok_or_else(|| RustyRarError::InvalidInput("invalid input filename".to_owned()))?;
-            let archive_path = normalize_archive_entry_path(file_name)?;
-            if seen.insert(archive_path.clone()) {
-                let item = InputItem::new(raw_input, archive_path, &meta)?;
-                total_bytes = total_bytes.saturating_add(item.size);
-                items.push(item);
-            }
+            found.add(raw_input, Path::new(file_name), &meta)?;
             continue;
         }
 
@@ -171,26 +345,20 @@ pub fn collect_input_items(
             {
                 continue;
             }
-            let rel = entry
+            let relative = entry
                 .path()
                 .strip_prefix(base_parent)
                 .unwrap_or(entry.path());
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            let archive_path = normalize_archive_entry_path(&rel_str)?;
-            if archive_path.is_empty() {
-                continue;
-            }
-            if !seen.insert(archive_path.clone()) {
-                continue;
-            }
             let meta = entry.metadata().map_err(|e| RustyRarError::Io(e.into()))?;
-            let item = InputItem::new(entry.path(), archive_path, &meta)?;
-            total_bytes = total_bytes.saturating_add(item.size);
-            items.push(item);
+            found.add(entry.path(), relative, &meta)?;
         }
     }
 
-    Ok((items, total_bytes))
+    Ok(Inputs {
+        items: found.items,
+        total_bytes: found.total_bytes,
+        skipped: found.skipped,
+    })
 }
 
 /// Build an `ArchiveEntry` cleanly from normalized metadata.
@@ -373,4 +541,65 @@ pub(crate) fn from_windows_time(ticks: u64) -> Option<SystemTime> {
     SystemTime::UNIX_EPOCH
         .checked_sub(Duration::from_secs(UNIX_EPOCH_SECS))?
         .checked_add(since_1601)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+
+    /// An opened file with 100 bytes, and its path to write to.
+    fn input() -> (tempfile::TempDir, PathBuf, InputFile) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        fs::write(&path, [1; 100]).unwrap();
+        let input = InputFile::open(&path).unwrap();
+        (dir, path, input)
+    }
+
+    fn read(input: &mut InputFile) -> (io::Result<usize>, Vec<SkippedEntry>) {
+        let result = input.read_to_end(&mut Vec::new());
+        let mut skipped = Vec::new();
+        input.report_changes("a", &mut skipped).unwrap();
+        (result, skipped)
+    }
+
+    #[test]
+    fn a_shorter_input_is_an_error() {
+        let (_dir, path, mut input) = input();
+        fs::write(&path, [1; 10]).unwrap();
+        let error = read(&mut input).0.unwrap_err();
+        assert!(error.to_string().contains("became shorter"), "{error}");
+        assert_eq!(input.take_error().unwrap().to_string(), error.to_string());
+    }
+
+    #[test]
+    fn a_longer_input_is_cut_and_reported() {
+        let (_dir, path, mut input) = input();
+        File::options().append(true).open(path).unwrap().write_all(b"more").unwrap();
+        let (result, skipped) = read(&mut input);
+        assert_eq!(result.unwrap(), 100);
+        assert_eq!(skipped[0].reason, "changed while it was being read");
+    }
+
+    #[test]
+    fn an_unchanged_input_is_not_reported() {
+        let (_dir, _path, mut input) = input();
+        let (result, skipped) = read(&mut input);
+        assert_eq!(result.unwrap(), 100);
+        assert!(skipped.is_empty());
+    }
+
+    /// Not every file system takes such names, so this is tested without one.
+    #[test]
+    fn names_are_made_fit_for_an_archive() {
+        let name = |bytes| archive_name(Path::new(OsStr::from_bytes(bytes)));
+        assert_eq!(name(b"a/b"), ("a/b".to_owned(), false));
+        assert_eq!(name(b"a/b\\c"), ("a/b_c".to_owned(), true));
+        assert_eq!(name(b"a/\xffb"), ("a/\u{fffd}b".to_owned(), true));
+        // Only the altered part itself counts, not what is in an altered folder.
+        assert_eq!(name(b"a\\b/c"), ("a_b/c".to_owned(), false));
+    }
 }

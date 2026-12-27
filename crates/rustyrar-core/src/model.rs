@@ -205,7 +205,7 @@ pub enum ConflictChoice {
     Skip,
 }
 
-/// An entry that was not extracted, or not completely.
+/// An entry that was skipped or altered, when it was extracted or packed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkippedEntry {
@@ -225,6 +225,7 @@ pub struct OperationSummary {
     pub average_speed_mb_s: f64,
     #[serde(default = "default_volume_count")]
     pub volume_count: usize,
+    /// Entries that were skipped or altered.
     #[serde(default)]
     pub skipped: Vec<SkippedEntry>,
 }

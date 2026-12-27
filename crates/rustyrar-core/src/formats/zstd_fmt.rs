@@ -1,11 +1,10 @@
-use std::fs;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
 use tar::Builder;
 
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::{
-    build_listing_from_volumes, collect_input_items, input_error, make_entry, open_input,
+    InputFile, Inputs, build_listing_from_volumes, collect_input_items, make_entry,
     tar_fmt::write_tar_items,
 };
 use crate::model::{
@@ -63,17 +62,21 @@ pub fn create_zst(
 
     if !use_tar {
         let src = &inputs[0];
-        let total = fs::metadata(src).map_err(|e| input_error(src, e))?.len();
+        let mut input = InputFile::open(src)?;
+        let total = input.size();
+        let name = src.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let mut skipped = Vec::new();
         tracker.set_totals(1, total);
-        tracker.set_current_file(src.file_name().unwrap_or_default().to_string_lossy());
+        tracker.set_current_file(&name);
 
         let sink = ArchiveSink::create(output_path, volume_size)?;
         let mut encoder = zstd::stream::write::Encoder::new(sink, level.zstd_level())?;
         encoder.include_checksum(true)?;
         let _ = encoder.multithread(worker_count);
 
-        let mut reader = TrackedReader::new(BufReader::new(open_input(src)?), tracker, cancel);
+        let mut reader = TrackedReader::new(BufReader::new(&mut input), tracker, cancel);
         io::copy(&mut reader, &mut encoder)?;
+        input.report_changes(&name, &mut skipped)?;
         let sink = encoder.finish()?;
         let (final_path, volume_count) = sink.commit()?;
         tracker.inc_files(1);
@@ -88,11 +91,11 @@ pub fn create_zst(
             elapsed_ms: snap.elapsed_ms,
             average_speed_mb_s: snap.speed_mb_s,
             volume_count,
-            skipped: Vec::new(),
+            skipped,
         });
     }
 
-    let (items, total_bytes) = collect_input_items(inputs, output_path)?;
+    let Inputs { items, total_bytes, mut skipped } = collect_input_items(inputs, output_path)?;
     let file_count = items.iter().filter(|i| !i.is_dir()).count() as u64;
     tracker.set_totals(file_count, total_bytes);
 
@@ -102,7 +105,7 @@ pub fn create_zst(
     let _ = encoder.multithread(worker_count);
 
     let mut builder = Builder::new(encoder);
-    write_tar_items(&mut builder, &items, tracker, cancel)?;
+    write_tar_items(&mut builder, &items, &mut skipped, tracker, cancel)?;
     let encoder = builder.into_inner()?;
     let sink = encoder.finish()?;
     let (final_path, volume_count) = sink.commit()?;
@@ -117,7 +120,7 @@ pub fn create_zst(
         elapsed_ms: snap.elapsed_ms,
         average_speed_mb_s: snap.speed_mb_s,
         volume_count,
-        skipped: Vec::new(),
+        skipped,
     })
 }
 

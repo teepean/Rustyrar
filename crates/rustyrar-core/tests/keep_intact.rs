@@ -500,46 +500,299 @@ fn unreadable_input_names_the_file_and_keeps_the_old_archive() {
     }
 }
 
-/// Create an archive of `a` and `b`, and call `act` while the first of them is being read.
+/// Every format that RustyRAR creates.
+const CREATE_FORMATS: [ArchiveFormat; 7] = [
+    ArchiveFormat::Zip,
+    ArchiveFormat::SevenZ,
+    ArchiveFormat::Tar,
+    ArchiveFormat::TarGz,
+    ArchiveFormat::TarZst,
+    ArchiveFormat::Gz,
+    ArchiveFormat::Zst,
+];
+
+/// Larger ZIP inputs are read while the archive is written, smaller ones before.
+const LARGE: u64 = 17 * 1024 * 1024;
+
+/// A file that is large enough to be changed while it is read.
+fn first_len(format: ArchiveFormat) -> u64 {
+    if format == ArchiveFormat::Zip { LARGE } else { 8 * 1024 * 1024 }
+}
+
+struct Created {
+    fx: Fixture,
+    output: PathBuf,
+    result: Result<OperationSummary, RustyRarError>,
+}
+
+impl Created {
+    /// The job failed, and left the old archive and no other file behind.
+    fn failure(&self) -> String {
+        let message = self.result.as_ref().expect_err("success was reported").to_string();
+        assert_eq!(fs::read(&self.output).unwrap(), b"old");
+        assert_eq!(names_in(&self.fx.path("dest")).len(), 1);
+        message
+    }
+}
+
+/// Create an archive of `a.bin`, and of `b.bin` if `b_len` is given, and call `act` while the
+/// first of them is being read.
 fn create_while(
     format: ArchiveFormat,
-    b_len: u64,
+    b_len: Option<u64>,
     act: impl Fn(&Path, &Path) + Send + Sync + 'static,
-) -> String {
+) -> Created {
     let fx = Fixture::new();
-    let a = fx.write("a.bin", &noise(8 * 1024 * 1024));
+    let a = fx.path("a.bin");
+    File::create(&a).unwrap().set_len(first_len(format)).unwrap();
+    set_date(&a, SystemTime::UNIX_EPOCH + Duration::from_secs(DATE as u64));
     let b = fx.path("b.bin");
-    File::create(&b).unwrap().set_len(b_len).unwrap();
+    let mut inputs = vec![a.clone()];
+    if let Some(len) = b_len {
+        File::create(&b).unwrap().set_len(len).unwrap();
+        inputs.push(b.clone());
+    }
     fs::create_dir(fx.path("dest")).unwrap();
-    let output = fx.write("dest/old", b"old");
-    let inputs = [a.clone(), b.clone()];
+    let output = fx.write(&format!("dest/a.bin.{}", format.extension()), b"old");
     let (tracker, at) = act_mid_entry(move || act(&a, &b));
     let opts = create_opts(&output, format, &inputs, None);
-    let res = create_archive(&opts, &tracker, &CancelToken::new());
+    let result = create_archive(&opts, &tracker, &CancelToken::new());
     assert!(at.load(Ordering::SeqCst) > 0, "{format:?}: nothing was done to the files");
-    let message = res.expect_err(&format!("{format:?}")).to_string();
-    assert_eq!(fs::read(&output).unwrap(), b"old", "{format:?}");
-    assert_eq!(names_in(&fx.path("dest")), ["old"], "{format:?}");
-    message
+    Created { fx, output, result }
 }
 
 #[test]
 fn a_file_that_disappears_is_named() {
     for format in DETAIL_FORMATS {
         // Large enough that ZIP has not read it in advance.
-        let message = create_while(format, 17 * 1024 * 1024, |_, b| fs::remove_file(b).unwrap());
+        let job = create_while(format, Some(LARGE), |_, b| fs::remove_file(b).unwrap());
+        let message = job.failure();
         assert!(message.contains("b.bin"), "{format:?}: {message}");
     }
 }
 
 #[test]
-fn a_file_that_shrinks_while_tar_reads_it_is_named() {
-    let shrink = |a: &Path, _: &Path| {
-        File::options().write(true).open(a).unwrap().set_len(10).unwrap();
-    };
-    for format in [ArchiveFormat::Tar, ArchiveFormat::TarGz, ArchiveFormat::TarZst] {
-        let message = create_while(format, 1, shrink);
+fn a_file_that_shrinks_while_it_is_read_is_named() {
+    for format in CREATE_FORMATS {
+        let job = create_while(format, None, |a, _| {
+            File::options().write(true).open(a).unwrap().set_len(10).unwrap();
+        });
+        let message = job.failure();
         assert!(message.contains("a.bin"), "{format:?}: {message}");
+        assert!(message.contains("shorter"), "{format:?}: {message}");
+    }
+}
+
+#[test]
+fn a_file_that_changes_while_it_is_read_is_reported() {
+    let grow = |a: &Path| {
+        let mut file = File::options().append(true).open(a).unwrap();
+        file.write_all(b"more").unwrap();
+    };
+    let touch = |a: &Path| set_date(a, SystemTime::now());
+    for format in CREATE_FORMATS {
+        for (act, what) in [(grow as fn(&Path), "grown"), (touch as fn(&Path), "touched")] {
+            let job = create_while(format, None, move |a, _| act(a));
+            let summary = job.result.as_ref().unwrap();
+            let reported: Vec<_> =
+                summary.skipped.iter().map(|s| (s.path.as_str(), s.reason.as_str())).collect();
+            let expected = [("a.bin", "changed while it was being read")];
+            assert_eq!(reported, expected, "{format:?} {what}");
+            job.fx.extract(&job.output).unwrap();
+            let len = fs::metadata(job.fx.out().join("a.bin")).unwrap().len();
+            assert_eq!(len, first_len(format), "{format:?} {what}");
+        }
+    }
+}
+
+fn make_pipe(path: &Path) {
+    assert!(Command::new("/usr/bin/mkfifo").arg(path).status().unwrap().success());
+}
+
+/// Fails instead of hanging for ever if a pipe is read.
+fn create_in_time(opts: CreateOptions) -> Result<OperationSummary, RustyRarError> {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let tracker = ProgressTracker::noop("create");
+        send.send(create_archive(&opts, &tracker, &CancelToken::new())).ok();
+    });
+    receive.recv_timeout(Duration::from_secs(20)).expect("creation hangs")
+}
+
+fn reports(summary: &OperationSummary) -> Vec<(&str, &str)> {
+    let mut all: Vec<_> =
+        summary.skipped.iter().map(|s| (s.path.as_str(), s.reason.as_str())).collect();
+    all.sort();
+    all
+}
+
+fn listed(archive: &Path) -> Vec<String> {
+    let listing = list_archive(archive, None).unwrap();
+    let mut names: Vec<_> =
+        listing.entries.iter().map(|e| e.path.trim_end_matches('/').to_owned()).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn pipes_sockets_and_devices_are_left_out_and_reported() {
+    for format in CREATE_FORMATS {
+        if matches!(format, ArchiveFormat::Gz | ArchiveFormat::Zst) {
+            continue;
+        }
+        let fx = Fixture::new();
+        fs::create_dir(fx.path("src")).unwrap();
+        fx.write("src/a", b"a");
+        make_pipe(&fx.path("src/pipe"));
+        let _socket = std::os::unix::net::UnixListener::bind(fx.path("src/socket")).unwrap();
+        let output = fx.path(&format!("t.{}", format.extension()));
+        let inputs = [fx.path("src"), PathBuf::from("/dev/null")];
+        let summary = create_in_time(create_opts(&output, format, &inputs, None)).unwrap();
+        let expected = ["null", "src/pipe", "src/socket"].map(|name| (name, "not a regular file"));
+        assert_eq!(reports(&summary), expected, "{format:?}");
+        assert_eq!(listed(&output), ["src", "src/a"], "{format:?}");
+    }
+}
+
+#[test]
+fn a_pipe_as_the_only_input_is_an_error() {
+    for format in CREATE_FORMATS {
+        let fx = Fixture::new();
+        make_pipe(&fx.path("pipe"));
+        let output = fx.path("t");
+        let opts = create_opts(&output, format, &[fx.path("pipe")], None);
+        let message = create_in_time(opts).expect_err(&format!("{format:?}")).to_string();
+        assert!(message.contains("pipe' is not a regular file"), "{format:?}: {message}");
+        assert!(!output.exists(), "{format:?}");
+    }
+}
+
+#[test]
+fn a_file_swapped_for_a_pipe_is_named() {
+    for format in DETAIL_FORMATS {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let job = create_while(format, Some(LARGE), |_, b| {
+                fs::remove_file(b).unwrap();
+                make_pipe(b);
+            });
+            send.send(job).ok();
+        });
+        let job = receive.recv_timeout(Duration::from_secs(60)).expect("creation hangs");
+        let message = job.failure();
+        assert!(message.contains("b.bin' is not a regular file"), "{format:?}: {message}");
+    }
+}
+
+#[test]
+fn inputs_with_one_name_are_an_error() {
+    for format in CREATE_FORMATS {
+        if matches!(format, ArchiveFormat::Gz | ArchiveFormat::Zst) {
+            continue;
+        }
+        let fx = Fixture::new();
+        for dir in ["p/d", "q/d"] {
+            fs::create_dir_all(fx.path(dir)).unwrap();
+        }
+        fx.write("p/n.txt", b"first");
+        fx.write("q/n.txt", b"second");
+        let output = fx.path(&format!("t.{}", format.extension()));
+        for (first, second) in [("p/n.txt", "q/n.txt"), ("p/d", "q/d")] {
+            let inputs = [fx.path(first), fx.path(second)];
+            let res = fx.pack_own("t", format, &inputs, None);
+            let message = res.expect_err(&format!("{format:?}")).to_string();
+            for input in inputs {
+                assert!(message.contains(input.to_str().unwrap()), "{format:?}: {message}");
+            }
+            assert!(!fx.path("t").exists(), "{format:?}");
+        }
+        // The same file twice is one entry.
+        let inputs = [fx.path("p/n.txt"), fx.path("q/../p/n.txt"), fx.path("p/./n.txt")];
+        let archive = fx.pack_own(output.to_str().unwrap(), format, &inputs, None).unwrap();
+        assert_eq!(listed(&archive), ["n.txt"], "{format:?}");
+    }
+}
+
+#[test]
+fn a_backslash_in_a_name_is_replaced_and_reported() {
+    for format in CREATE_FORMATS {
+        if matches!(format, ArchiveFormat::Gz | ArchiveFormat::Zst) {
+            continue;
+        }
+        let fx = Fixture::new();
+        fs::create_dir_all(fx.path("c/a")).unwrap();
+        fx.write("c/a\\b", b"one");
+        fx.write("c/a/b", b"two");
+        fx.write("x\\y", b"three");
+        let output = fx.path(&format!("t.{}", format.extension()));
+        let inputs = [fx.path("c"), fx.path("x\\y")];
+        let tracker = ProgressTracker::noop("create");
+        let opts = create_opts(&output, format, &inputs, None);
+        let summary = create_archive(&opts, &tracker, &CancelToken::new()).unwrap();
+        let expected = [("c/a\\b", "stored as \"c/a_b\""), ("x\\y", "stored as \"x_y\"")];
+        assert_eq!(reports(&summary), expected, "{format:?}");
+        assert_eq!(listed(&output), ["c", "c/a", "c/a/b", "c/a_b", "x_y"], "{format:?}");
+
+        // The new name is taken.
+        fx.write("c/a_b", b"four");
+        let res = fx.pack_own("u", format, &[fx.path("c")], None);
+        let message = res.expect_err(&format!("{format:?}")).to_string();
+        assert!(message.contains("c/a\\b") && message.contains("c/a_b"), "{message}");
+        assert!(!fx.path("u").exists(), "{format:?}");
+    }
+}
+
+#[test]
+fn progress_reaches_all_files_also_with_links() {
+    for format in CREATE_FORMATS {
+        if matches!(format, ArchiveFormat::Gz | ArchiveFormat::Zst) {
+            continue;
+        }
+        let fx = Fixture::new();
+        let src = fx.source();
+        let last = Arc::new(std::sync::Mutex::new((0, 0)));
+        let seen = last.clone();
+        let tracker = ProgressTracker::new("create", 0, 0, move |ev| {
+            *seen.lock().unwrap() = (ev.files_done, ev.files_total);
+        });
+        let inputs = [src.join("run.sh"), src.join("link")];
+        let opts = create_opts(&fx.path("t"), format, &inputs, None);
+        create_archive(&opts, &tracker, &CancelToken::new()).unwrap();
+        assert_eq!(*last.lock().unwrap(), (2, 2), "{format:?}");
+    }
+}
+
+#[test]
+fn link_targets_are_stored_as_they_are() {
+    let long = format!("{}end/", "a//./".repeat(40));
+    let targets = ["a//b/./c/", "./x", long.as_str()];
+    for format in DETAIL_FORMATS {
+        let fx = Fixture::new();
+        fs::create_dir(fx.path("src")).unwrap();
+        // Also a name that needs the long form, together with a long target.
+        let names = ["1", "2", &"n".repeat(150)];
+        for (name, target) in names.iter().zip(targets) {
+            symlink(target, fx.path("src").join(name)).unwrap();
+        }
+        let output = format!("t.{}", format.extension());
+        let archive = fx.pack_own(&output, format, &[fx.path("src")], None).unwrap();
+        let dest = fx.path("system");
+        system_extract(&archive, format, &dest);
+        for (name, target) in names.iter().zip(targets) {
+            let found = fs::read_link(dest.join("src").join(name)).unwrap();
+            assert_eq!(found.to_str(), Some(target), "{format:?}");
+        }
+    }
+}
+
+#[test]
+fn a_missing_gz_input_is_named() {
+    let fx = Fixture::new();
+    for format in [ArchiveFormat::Gz, ArchiveFormat::Zst] {
+        let res = fx.pack_own("t", format, &[fx.path("absent.txt")], None);
+        let message = res.expect_err("missing").to_string();
+        assert!(message.contains("absent.txt"), "{format:?}: {message}");
+        assert!(message.contains("No such file"), "{format:?}: {message}");
     }
 }
 

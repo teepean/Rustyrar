@@ -2728,6 +2728,7 @@ dependencies = [
  "chrono",
  "crc32fast",
  "flate2",
+ "libc",
  "rayon",
  "serde",
  "sevenz-rust",

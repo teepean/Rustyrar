@@ -1,7 +1,6 @@
 use chrono::{Datelike, Timelike};
 use rayon::prelude::*;
 use std::collections::HashMap;
-use std::fs;
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -11,11 +10,13 @@ use zip::{AesMode, CompressionMethod, System, ZipArchive, ZipWriter};
 
 use crate::extract_out::{EntryMeta, Extractor, entry_key};
 use crate::formats::{
-    InputItem, ItemKind, add_symlink, build_listing_from_volumes, collect_input_items, input_error,
-    is_symlink_mode, make_entry, matches_selection, open_input, read_link_target, unix_seconds,
+    InputFile, InputItem, Inputs, ItemKind, add_symlink, build_listing_from_volumes,
+    collect_input_items, is_symlink_mode, make_entry, matches_selection, read_link_target,
+    unix_seconds,
 };
 use crate::model::{
-    ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent, TestSummary,
+    ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent, SkippedEntry,
+    TestSummary,
 };
 use crate::preview::{build_preview, max_preview_bytes_for_entry};
 use crate::progress::{CancelToken, ProgressTracker, TrackedWriter};
@@ -152,14 +153,14 @@ pub fn create_zip(
 ) -> Result<OperationSummary, RustyRarError> {
     cancel.check()?;
 
-    let (items, total_bytes) = collect_input_items(inputs, output_path)?;
+    let Inputs { items, total_bytes, mut skipped } = collect_input_items(inputs, output_path)?;
     let file_count = items.iter().filter(|i| !i.is_dir()).count() as u64;
     tracker.set_totals(file_count, total_bytes);
 
     let pool = build_rayon_pool(threads)?;
     const PARALLEL_READ_CAP: u64 = 16 * 1024 * 1024;
-    // The content of the small files. Larger ones are read while the archive is written.
-    let prepared: Vec<Option<Vec<u8>>> = pool.install(|| {
+    // The small files, already read. Larger ones are read while the archive is written.
+    let prepared: Vec<Option<(Vec<u8>, Vec<SkippedEntry>)>> = pool.install(|| {
         items
             .par_iter()
             .map(|item| {
@@ -167,8 +168,12 @@ pub fn create_zip(
                 if item.kind != ItemKind::File || item.size > PARALLEL_READ_CAP {
                     return Ok(None);
                 }
-                let path = &item.disk_path;
-                Ok(Some(fs::read(path).map_err(|e| input_error(path, e))?))
+                let mut input = InputFile::open(&item.disk_path)?;
+                let mut data = Vec::new();
+                input.read_to_end(&mut data)?;
+                let mut changed = Vec::new();
+                input.report_changes(&item.archive_path, &mut changed)?;
+                Ok(Some((data, changed)))
             })
             .collect::<Result<Vec<_>, RustyRarError>>()
     })?;
@@ -190,7 +195,7 @@ pub fn create_zip(
         base_options
     };
 
-    for (item, data) in items.iter().zip(prepared) {
+    for (item, read) in items.iter().zip(prepared) {
         cancel.check()?;
         tracker.set_current_file(&item.archive_path);
         let path = item.disk_path.as_path();
@@ -212,24 +217,25 @@ pub fn create_zip(
             }
             ItemKind::File => {
                 let options = with_details(file_options, item)?;
-                if let Some(data) = data {
+                if let Some((data, changed)) = read {
                     writer.start_file(&item.archive_path, options)?;
                     let mut tw = TrackedWriter::new(&mut writer, tracker, cancel);
                     tw.write_all(&data)?;
+                    skipped.extend(changed);
                 } else {
-                    let mut f = open_input(path)?;
-                    let len = fs::metadata(path).map_err(|e| input_error(path, e))?.len();
-                    let options = options.large_file(len > u32::MAX.into());
+                    let mut input = InputFile::open(path)?;
+                    let options = options.large_file(input.size() > u32::MAX.into());
                     writer.start_file(&item.archive_path, options)?;
                     let mut tw = TrackedWriter::new(&mut writer, tracker, cancel);
                     let mut buf = vec![0u8; 1024 * 1024];
                     loop {
-                        let n = f.read(&mut buf)?;
+                        let n = input.read(&mut buf)?;
                         if n == 0 {
                             break;
                         }
                         tw.write_all(&buf[..n])?;
                     }
+                    input.report_changes(&item.archive_path, &mut skipped)?;
                 }
             }
         }
@@ -249,7 +255,7 @@ pub fn create_zip(
         elapsed_ms: snap.elapsed_ms,
         average_speed_mb_s: snap.speed_mb_s,
         volume_count,
-        skipped: Vec::new(),
+        skipped,
     })
 }
 

@@ -9,8 +9,9 @@ use std::path::Path;
 
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::{
-    ItemKind, WholeEntry, add_symlink, build_listing_from_volumes, collect_input_items,
-    from_windows_time, is_symlink_mode, make_entry, matches_selection, open_input, read_link_target,
+    InputFile, Inputs, ItemKind, WholeEntry, add_symlink, build_listing_from_volumes,
+    collect_input_items, from_windows_time, is_symlink_mode, make_entry, matches_selection,
+    read_link_target,
 };
 use crate::model::{
     ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent, TestSummary,
@@ -74,7 +75,8 @@ pub fn create_7z(
 ) -> Result<OperationSummary, RustyRarError> {
     cancel.check()?;
 
-    let (items, mut total_bytes) = collect_input_items(inputs, output_path)?;
+    let Inputs { items, mut total_bytes, mut skipped } =
+        collect_input_items(inputs, output_path)?;
     // The writer stores what a link to a file points to, and cannot store any other link.
     for item in &items {
         if matches!(item.kind, ItemKind::Symlink(_)) {
@@ -119,10 +121,15 @@ pub fn create_7z(
                 .push_archive_entry::<File>(entry, None)
                 .map_err(|e| map_7z_error(e, false))?;
         } else {
-            let f = TrackedReader::new(open_input(&item.disk_path)?, tracker, cancel);
-            writer
-                .push_archive_entry(entry, Some(f))
-                .map_err(|e| map_7z_error(e, false))?;
+            let mut input = InputFile::open(&item.disk_path)?;
+            let data = TrackedReader::new(&mut input, tracker, cancel);
+            let pushed = writer.push_archive_entry(entry, Some(data)).map(drop);
+            // The library keeps only the text of an error.
+            if let Some(error) = input.take_error() {
+                return Err(error.into());
+            }
+            pushed.map_err(|e| map_7z_error(e, false))?;
+            input.report_changes(&item.archive_path, &mut skipped)?;
             tracker.inc_files(1);
         }
     }
@@ -139,7 +146,7 @@ pub fn create_7z(
         elapsed_ms: snap.elapsed_ms,
         average_speed_mb_s: snap.speed_mb_s,
         volume_count,
-        skipped: Vec::new(),
+        skipped,
     })
 }
 
