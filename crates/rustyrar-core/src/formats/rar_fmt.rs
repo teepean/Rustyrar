@@ -1,9 +1,13 @@
 use std::any::Any;
-use std::cell::Cell;
+use std::cell::{Cell, UnsafeCell};
 use std::collections::HashMap;
 use std::ffi::CString;
+#[cfg(not(windows))]
+use std::ffi::{CStr, OsStr};
+#[cfg(not(windows))]
+use std::os::unix::ffi::OsStrExt;
 #[cfg(windows)]
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::raw::{c_char, c_int, c_uint};
@@ -224,6 +228,8 @@ struct StreamSink<'a> {
     /// Where to count what the library unpacks, in a solid archive.
     position: Option<&'a Position<'a>>,
     failed: Option<io::Error>,
+    /// The volumes that the library has opened meanwhile.
+    opened: Vec<PathBuf>,
     /// A panic to continue once the library has returned.
     panicked: Option<Box<dyn Any + Send>>,
 }
@@ -235,7 +241,16 @@ impl<'a> StreamSink<'a> {
         cancel: &'a CancelToken,
         writer: Option<OutFile<'a>>,
     ) -> Self {
-        Self { tracker, cancel, writer, written: 0, position: None, failed: None, panicked: None }
+        Self {
+            tracker,
+            cancel,
+            writer,
+            written: 0,
+            position: None,
+            failed: None,
+            opened: Vec::new(),
+            panicked: None,
+        }
     }
 }
 
@@ -283,8 +298,8 @@ fn receive(
         return -1;
     }
     if msg == sys::UCM_CHANGEVOLUME || msg == sys::UCM_CHANGEVOLUMEW {
-        // Stop promptly if the next volume is missing (`RAR_VOL_ASK`), otherwise allow switch.
-        return if p2 == sys::RAR_VOL_ASK { -1 } else { 0 };
+        // SAFETY: these are the message and the values that UnRAR has given.
+        return unsafe { change_volume(&mut sink.opened, msg, p1, p2) };
     }
     if msg != sys::UCM_PROCESSDATA {
         return 0;
@@ -307,11 +322,59 @@ fn receive(
     0
 }
 
+/// Called by UnRAR between the entries, where it can go on with the next volume too.
+extern "C" fn volume_callback(
+    msg: sys::UINT,
+    user: sys::LPARAM,
+    p1: sys::LPARAM,
+    p2: sys::LPARAM,
+) -> c_int {
+    if msg != sys::UCM_CHANGEVOLUME && msg != sys::UCM_CHANGEVOLUMEW {
+        return 0;
+    }
+    // SAFETY: `user` is the list of the `RarHandle` that is in use, and nothing else uses the list
+    // during a call of the library. The other values come from UnRAR.
+    unsafe { change_volume(&mut *(user as *mut Vec<PathBuf>), msg, p1, p2) }
+}
+
+/// Stop promptly if the next volume is missing (`RAR_VOL_ASK`), otherwise note which one was opened.
+///
+/// # Safety
+/// `name` must be what UnRAR gives with the message `msg`, which must be one about volumes.
+unsafe fn change_volume(
+    opened: &mut Vec<PathBuf>,
+    msg: sys::UINT,
+    name: sys::LPARAM,
+    kind: sys::LPARAM,
+) -> c_int {
+    if kind == sys::RAR_VOL_ASK {
+        return -1;
+    }
+    // Both messages come for each volume, with the name in wide or in narrow characters.
+    #[cfg(windows)]
+    if msg == sys::UCM_CHANGEVOLUMEW {
+        let name = name as *const sys::WCHAR;
+        // SAFETY: the name ends with a zero.
+        let name = unsafe {
+            let len = (0..).take_while(|i| *name.add(*i) != 0).count();
+            std::slice::from_raw_parts(name, len)
+        };
+        opened.push(std::ffi::OsString::from_wide(name).into());
+    }
+    #[cfg(not(windows))]
+    if msg == sys::UCM_CHANGEVOLUME {
+        // SAFETY: the name ends with a zero.
+        let name = unsafe { CStr::from_ptr(name as *const c_char) };
+        opened.push(OsStr::from_bytes(name.to_bytes()).into());
+    }
+    0
+}
+
 /// Unpacks the entry that the last header call selected, and streams the data to the sink.
 /// Test mode verifies the CRC and hands every block to the callback, so no buffer is built and the
 /// library writes no file.
 fn process_entry(
-    handle: *const sys::Handle,
+    handle: &RarHandle,
     meta: &RarEntryMeta,
     sink: &mut StreamSink<'_>,
 ) -> Result<(), RustyRarError> {
@@ -333,20 +396,21 @@ fn unpack_error(code: c_int, meta: &RarEntryMeta) -> RustyRarError {
 
 /// Like `process_entry`, but gives the result code of the library.
 fn unpack_entry(
-    handle: *const sys::Handle,
+    handle: &RarHandle,
     sink: &mut StreamSink<'_>,
 ) -> Result<c_int, RustyRarError> {
     let user = sink as *mut StreamSink<'_> as sys::LPARAM;
     let code = unsafe {
-        sys::RARSetCallback(handle, Some(stream_callback), user);
+        sys::RARSetCallback(handle.raw, Some(stream_callback), user);
         #[cfg(windows)]
-        let code = sys::RARProcessFileW(handle, sys::RAR_TEST, std::ptr::null(), std::ptr::null());
+        let code = sys::RARProcessFileW(handle.raw, sys::RAR_TEST, std::ptr::null(), std::ptr::null());
         #[cfg(not(windows))]
-        let code = sys::RARProcessFile(handle, sys::RAR_TEST, std::ptr::null(), std::ptr::null());
-        // Later calls can ask for the next volume, and `sink` is gone by then.
-        sys::RARSetCallback(handle, None, 0);
+        let code = sys::RARProcessFile(handle.raw, sys::RAR_TEST, std::ptr::null(), std::ptr::null());
+        // `sink` is gone when later calls go to the next volume.
+        handle.note_volumes();
         code
     };
+    handle.add_volumes(&mut sink.opened);
     if let Some(panic) = sink.panicked.take() {
         resume_unwind(panic);
     }
@@ -360,15 +424,15 @@ fn unpack_entry(
 }
 
 /// Steps over the current entry without unpacking it.
-fn skip_entry(handle: *const sys::Handle) -> Result<(), RustyRarError> {
+fn skip_entry(handle: &RarHandle) -> Result<(), RustyRarError> {
     let code = unsafe {
         #[cfg(windows)]
         {
-            sys::RARProcessFileW(handle, sys::RAR_SKIP, std::ptr::null(), std::ptr::null())
+            sys::RARProcessFileW(handle.raw, sys::RAR_SKIP, std::ptr::null(), std::ptr::null())
         }
         #[cfg(not(windows))]
         {
-            sys::RARProcessFile(handle, sys::RAR_SKIP, std::ptr::null(), std::ptr::null())
+            sys::RARProcessFile(handle.raw, sys::RAR_SKIP, std::ptr::null(), std::ptr::null())
         }
     };
     if code != sys::ERAR_SUCCESS {
@@ -378,12 +442,41 @@ fn skip_entry(handle: *const sys::Handle) -> Result<(), RustyRarError> {
 }
 
 /// Closes the archive handle when it goes out of scope, also on an early return.
-struct RarHandle(*const sys::Handle);
+struct RarHandle {
+    raw: *const sys::Handle,
+    /// The volumes that the library has opened, in order. On the heap, as the library has a pointer
+    /// to the list, and in a cell, as it writes there during its calls.
+    volumes: Box<UnsafeCell<Vec<PathBuf>>>,
+}
+
+impl RarHandle {
+    fn new(raw: *const sys::Handle, first: &Path) -> Self {
+        let handle = Self { raw, volumes: Box::new(UnsafeCell::new(vec![first.to_owned()])) };
+        handle.note_volumes();
+        handle
+    }
+
+    /// Let the library add the volumes that it opens to the list.
+    fn note_volumes(&self) {
+        let list = self.volumes.get() as sys::LPARAM;
+        // SAFETY: the list lives longer than the open archive.
+        unsafe { sys::RARSetCallback(self.raw, Some(volume_callback), list) }
+    }
+
+    fn add_volumes(&self, opened: &mut Vec<PathBuf>) {
+        // SAFETY: the library uses the list only during its calls, and this is no such call.
+        unsafe { (*self.volumes.get()).append(opened) }
+    }
+
+    fn take_volumes(&mut self) -> Vec<PathBuf> {
+        std::mem::take(self.volumes.get_mut())
+    }
+}
 
 impl Drop for RarHandle {
     fn drop(&mut self) {
         unsafe {
-            sys::RARCloseArchive(self.0);
+            sys::RARCloseArchive(self.raw);
         }
     }
 }
@@ -393,6 +486,8 @@ impl Drop for RarHandle {
 /// as `RAR_OM_EXTRACT` does in a solid archive. `RAR_OM_LIST_INCSPLIT` is the same, but also gives
 /// the later parts of an entry in several volumes.
 ///
+/// Returns the volumes that the library has opened. It knows more names than `resolve_volume_set`.
+///
 /// Before the archive is called damaged, or its end is believed, this makes sure that the disk has
 /// not failed.
 fn walk_rar_archive(
@@ -400,8 +495,8 @@ fn walk_rar_archive(
     password: Option<&str>,
     mode: c_uint,
     cancel: &CancelToken,
-    on_entry: impl FnMut(*const sys::Handle, &RarEntryMeta) -> Result<bool, RustyRarError>,
-) -> Result<(), RustyRarError> {
+    on_entry: impl FnMut(&RarHandle, &RarEntryMeta) -> Result<bool, RustyRarError>,
+) -> Result<Vec<PathBuf>, RustyRarError> {
     let mut place = Place::default();
     let result = walk_entries(source, password, mode, &mut place, on_entry);
     // The headers of the entries, and other blocks between them. Their sizes are not known.
@@ -414,7 +509,7 @@ fn walk_rar_archive(
         (Err(RustyRarError::InvalidPassword), true) if place.version < 50 => {
             (place.start, Some(place.packed.saturating_add(headers)))
         }
-        (Err(RustyRarError::Damaged(_) | RustyRarError::InvalidPassword), false) | (Ok(()), false) => {
+        (Err(RustyRarError::Damaged(_) | RustyRarError::InvalidPassword), false) | (Ok(_), false) => {
             (place.start.saturating_add(place.packed), Some(headers))
         }
         _ => return result,
@@ -461,8 +556,8 @@ fn walk_entries(
     password: Option<&str>,
     mode: c_uint,
     place: &mut Place,
-    mut on_entry: impl FnMut(*const sys::Handle, &RarEntryMeta) -> Result<bool, RustyRarError>,
-) -> Result<(), RustyRarError> {
+    mut on_entry: impl FnMut(&RarHandle, &RarEntryMeta) -> Result<bool, RustyRarError>,
+) -> Result<Vec<PathBuf>, RustyRarError> {
     let archive_path = source.path.as_path();
     let password = c_password(password)?;
     #[cfg(windows)]
@@ -491,17 +586,17 @@ fn walk_entries(
 
     let raw = unsafe { sys::RAROpenArchiveEx(&raw mut open) };
     // A file that is no archive gives an error and a handle.
-    let handle = (!raw.is_null()).then(|| RarHandle(raw));
+    let handle = (!raw.is_null()).then(|| RarHandle::new(raw, archive_path));
     if open.open_result != sys::ERAR_SUCCESS as u32 {
         return Err(map_code(open.open_result as c_int));
     }
-    let Some(handle) = handle else {
+    let Some(mut handle) = handle else {
         return Err(RustyRarError::Rar("could not open the archive".to_owned()));
     };
 
     if let Some(pw) = password.as_ref() {
         unsafe {
-            sys::RARSetPassword(handle.0, pw.as_ptr());
+            sys::RARSetPassword(handle.raw, pw.as_ptr());
         }
     }
 
@@ -514,7 +609,7 @@ fn walk_entries(
         header.redir_name = target.as_mut_ptr();
         header.redir_name_size = target.len() as c_uint;
         target[0] = 0;
-        let code = unsafe { sys::RARReadHeaderEx(handle.0, (&raw mut header).cast_const().cast()) };
+        let code = unsafe { sys::RARReadHeaderEx(handle.raw, (&raw mut header).cast_const().cast()) };
         // In the older format, a wrong password can also turn the first header into one that the
         // library accepts without a checksum. Then the archive looks empty.
         let is_empty = code == sys::ERAR_END_ARCHIVE && is_first;
@@ -548,12 +643,12 @@ fn walk_entries(
             crc: header.file_crc,
         };
         place.enter(source, &header);
-        if !on_entry(handle.0, &meta)? {
+        if !on_entry(&handle, &meta)? {
             break;
         }
         place.in_entry = false;
     }
-    Ok(())
+    Ok(handle.take_volumes())
 }
 
 /// The library also says Unix when it does not know the system.
@@ -648,8 +743,12 @@ pub fn extract_rar(
     if counted.is_err() || encrypted {
         check_password(&source, password, selected, ex.tracker, ex.cancel)?;
     }
-    let is_cut = ends_too_early(&source.files, ex.cancel)?;
-    if is_cut && counted.is_ok() && !not_found.is_empty() {
+    // If the headers cannot be read to the end, the extraction fails too.
+    let is_cut = match &counted {
+        Ok(volumes) => ends_too_early(volumes, ex.cancel)?,
+        Err(_) => false,
+    };
+    if is_cut && !not_found.is_empty() {
         return Err(RustyRarError::Damaged(TOO_EARLY.to_owned()));
     }
 
@@ -657,7 +756,7 @@ pub fn extract_rar(
     let position = solid.then_some(&position);
     let not_counted = ProgressTracker::noop("skip");
     // In a solid archive, skipping would unpack an entry too, but without a way to cancel.
-    let pass_over = |handle, meta: &RarEntryMeta| {
+    let pass_over = |handle: &RarHandle, meta: &RarEntryMeta| {
         if !solid || meta.is_dir || meta.is_rest {
             return skip_entry(handle).map(|()| true);
         }
@@ -890,7 +989,7 @@ pub fn test_rar(
     let mut tested = 0u64;
     let mut bytes = 0u64;
 
-    walk_rar_archive(&source, password, sys::RAR_OM_EXTRACT, cancel, |handle, meta| {
+    let volumes = walk_rar_archive(&source, password, sys::RAR_OM_EXTRACT, cancel, |handle, meta| {
         cancel.check()?;
         let norm = normalize_archive_entry_path(&meta.raw_name)?;
         tracker.set_current_file(&norm);
@@ -904,7 +1003,7 @@ pub fn test_rar(
         tracker.inc_files(1);
         Ok(true)
     })?;
-    if ends_too_early(&source.files, cancel)? {
+    if ends_too_early(&volumes, cancel)? {
         return Err(RustyRarError::Damaged(TOO_EARLY.to_owned()));
     }
 

@@ -85,6 +85,16 @@ fn assert_too_early<T: std::fmt::Debug>(result: Result<T, RustyRarError>) {
     }
 }
 
+#[track_caller]
+fn assert_next_is_missing<T: std::fmt::Debug>(result: Result<T, RustyRarError>) {
+    match result {
+        Err(RustyRarError::Rar(text)) => {
+            assert_eq!(text, "cannot open the archive, or its next volume is missing");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 // ---- Archives ----
 
 const SIGNATURE: &[u8] = b"Rar!\x1a\x07\x01\0";
@@ -217,7 +227,9 @@ fn every_volume_needs_its_end() {
     fx.assert_cut(&write(&goes_on[..5], &last), &["a"]);
     fx.assert_cut(&write(&goes_on, b""), &["a", "b"]);
     // One more should follow.
-    assert!(test(&write(&goes_on, &goes_on)).is_err());
+    let archive = write(&goes_on, &goes_on);
+    assert_next_is_missing(test(&archive));
+    assert_next_is_missing(fx.extract(&archive, &[]).0);
 
     // With a file in both.
     let part = |split, data| stored(FILE, "s", split, data, b"some data");
@@ -228,6 +240,42 @@ fn every_volume_needs_its_end() {
     fx.assert_whole(&archive, &["s"]);
     fx.write("s.part2.rar", &second);
     fx.assert_cut(&archive, &["s"]);
+}
+
+/// The library finds more names than `resolve_volume_set` knows.
+#[test]
+fn volumes_with_other_names_are_followed() {
+    let part = |split, data| stored(FILE, "s", split, data, b"some data");
+    let (main, goes_on, last) = (block(&[1, 0, 1]), block(&[5, 0, 1]), block(&END));
+    let first = [SIGNATURE, &main, &file("a"), &part(16, b"some"), &goes_on].concat();
+    // Nothing starts in the third one.
+    let middle = [SIGNATURE, &block(&[1, 0, 3, 1]), &part(8 | 16, b" "), &goes_on].concat();
+    let third = [SIGNATURE, &block(&[1, 0, 3, 2]), &part(8, b"data")].concat();
+    for names in [
+        ["vol1.rar", "vol2.rar", "vol3.rar"],
+        ["v.part1of3.rar", "v.part2of3.rar", "v.part3of3.rar"],
+        ["työ 1.rar", "työ 2.rar", "työ 3.rar"],
+    ] {
+        let fx = Fixture::new();
+        let archive = fx.write(names[0], &first);
+        assert_next_is_missing(test(&archive));
+        fx.write(names[1], &middle);
+        fx.write(names[2], &[&third[..], &last].concat());
+        fx.assert_whole(&archive, &["a", "s"]);
+        fx.write(names[2], &third);
+        fx.assert_cut(&archive, &["a", "s"]);
+
+        // From the second one, only what starts there or later is seen.
+        let whole = [SIGNATURE, &main, &file("a"), &goes_on].concat();
+        let archive = fx.write(names[0], &whole);
+        let rest = [SIGNATURE, &block(&[1, 0, 3, 1]), &file("b")].concat();
+        let from_second = fx.write(names[1], &[&rest[..], &last].concat());
+        fx.assert_whole(&archive, &["a", "b"]);
+        fx.assert_whole(&from_second, &["b"]);
+        fx.write(names[1], &rest);
+        fx.assert_cut(&archive, &["a", "b"]);
+        fx.assert_cut(&from_second, &["b"]);
+    }
 }
 
 /// There the record at the end is optional.

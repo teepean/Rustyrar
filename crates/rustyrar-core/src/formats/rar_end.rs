@@ -28,8 +28,8 @@ enum Found {
     Unknown,
 }
 
-/// Whether the archive in these volumes ends before its last record. False if that is not known, so
-/// this is only of use if UnRAR had no problem with it.
+/// Whether one of these volumes, which UnRAR has opened, ends before its last record. False if that
+/// is not known, so this is only of use if UnRAR had no problem with the archive.
 pub(crate) fn ends_too_early(
     volumes: &[PathBuf],
     cancel: &CancelToken,
@@ -43,8 +43,8 @@ pub(crate) fn ends_too_early(
             Found::Cut => return Ok(true),
         }
     }
-    // The last volume says that another one follows.
-    Ok(true)
+    // UnRAR itself fails if another volume should follow and is missing.
+    Ok(false)
 }
 
 /// Nothing in the file can be trusted, so each position is compared with its length `len`.
@@ -116,6 +116,10 @@ fn find_signature(reader: &mut (impl Read + Seek)) -> io::Result<Option<u64>> {
     reader.take(SIGNATURE.len() as u64).read_to_end(&mut start)?;
     if start == SIGNATURE {
         return Ok(Some(0));
+    }
+    // The oldest format has another signature.
+    if start.starts_with(b"RE~^") {
+        return Ok(None);
     }
     reader.take(MAX_PROGRAM).read_to_end(&mut start)?;
     let is_start = |at: &usize| {
@@ -223,10 +227,12 @@ mod tests {
         changed[0] ^= 1;
         assert_eq!(find(&changed), Found::Unknown);
         // The library uses the first signature, whatever comes later.
-        let bytes = [&b"program Rar!\x1a\x07\0 "[..], SIGNATURE].concat();
-        let len = bytes.len() as u64;
-        let found = find_end(BufReader::new(Cursor::new(bytes)), len, &CancelToken::new());
-        assert_eq!(found.unwrap(), Found::Unknown);
+        for start in [&b"program Rar!\x1a\x07\0 "[..], b"RE~^ and more"] {
+            let bytes = [start, SIGNATURE].concat();
+            let len = bytes.len() as u64;
+            let found = find_end(BufReader::new(Cursor::new(bytes)), len, &CancelToken::new());
+            assert_eq!(found.unwrap(), Found::Unknown);
+        }
     }
 
     #[test]
