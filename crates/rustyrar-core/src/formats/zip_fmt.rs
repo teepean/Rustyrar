@@ -154,7 +154,7 @@ pub fn create_zip(
 ) -> Result<OperationSummary, RustyRarError> {
     cancel.check()?;
 
-    let Inputs { items, total_bytes, mut skipped } = collect_input_items(inputs, output_path)?;
+    let Inputs { items, total_bytes, mut skipped } = collect_input_items(inputs, output_path, volume_size.is_some())?;
     let file_count = items.iter().filter(|i| !i.is_dir()).count() as u64;
     tracker.set_totals(file_count, total_bytes);
 
@@ -426,34 +426,27 @@ fn check_password<R: Read + Seek>(
     Ok(())
 }
 
-/// What an `error` from reading the entry `index` means. The old encryption accepts one wrong password
-/// in 256 when an entry is opened, and then the content looks damaged.
-fn password_or<R: Read + Seek>(
-    error: RustyRarError,
+/// The old encryption accepts one wrong password in 256 when an entry is opened, and then the content
+/// is noise. If the entry `index` has it, find that out.
+fn check_old_password<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     index: usize,
     password: Option<&str>,
     tracker: &ProgressTracker,
     cancel: &CancelToken,
-) -> RustyRarError {
-    let mut check = || {
-        let is_aes = archive.get_aes_verification_key_and_salt(index).map_err(zip_error)?.is_some();
-        if is_aes || !archive.by_index_data(index).map_err(zip_error)?.encrypted() {
-            return Ok(());
-        }
-        let mut encrypted = Vec::new();
-        for i in 0..archive.len() {
-            let entry = archive.by_index_data(i).map_err(zip_error)?;
-            if entry.encrypted() && !entry.is_dir() {
-                encrypted.push((entry.size(), i));
-            }
-        }
-        check_password(archive, encrypted, password, tracker, cancel)
-    };
-    match error {
-        RustyRarError::Damaged(_) => check().err().unwrap_or(error),
-        _ => error,
+) -> Result<(), RustyRarError> {
+    let is_aes = archive.get_aes_verification_key_and_salt(index).map_err(zip_error)?.is_some();
+    if is_aes || !archive.by_index_data(index).map_err(zip_error)?.encrypted() {
+        return Ok(());
     }
+    let mut encrypted = Vec::new();
+    for i in 0..archive.len() {
+        let entry = archive.by_index_data(i).map_err(zip_error)?;
+        if entry.encrypted() && !entry.is_dir() {
+            encrypted.push((entry.size(), i));
+        }
+    }
+    check_password(archive, encrypted, password, tracker, cancel)
 }
 
 fn open_entry<'a, R: Read + Seek>(
@@ -553,7 +546,16 @@ pub fn test_zip(
 
     for i in 0..archive.len() {
         cancel.check()?;
-        let mut entry = open_entry(&mut archive, i, password)?;
+        let mut entry = match open_entry(&mut archive, i, password) {
+            // Other entries have shown that the password is right.
+            Err(RustyRarError::InvalidPassword) if verified >= PASSWORD_CHECK_LEN => {
+                return Err(RustyRarError::Damaged(
+                    "ZIP archive error: an encrypted entry is damaged, or has another password"
+                        .to_owned(),
+                ));
+            }
+            result => result?,
+        };
         let raw_name = entry.name().map_err(zip_error)?.into_owned();
         let _ = normalize_archive_entry_path(&raw_name)?;
         tracker.set_current_file(&raw_name);
@@ -563,8 +565,9 @@ pub fn test_zip(
             let copied = io::copy(&mut entry, &mut sink).map_err(reading_error);
             drop(entry);
             let copied = match copied {
-                Err(e) if verified < PASSWORD_CHECK_LEN => {
-                    return Err(password_or(e, &mut archive, i, password, tracker, cancel));
+                Err(e @ RustyRarError::Damaged(_)) if verified < PASSWORD_CHECK_LEN => {
+                    check_old_password(&mut archive, i, password, tracker, cancel)?;
+                    return Err(e);
                 }
                 result => result?,
             };
@@ -624,10 +627,12 @@ pub fn preview_zip(
     let total = entry.size();
     let mut buf = Vec::new();
     let read = entry.take((max_bytes + 1) as u64).read_to_end(&mut buf).map_err(reading_error);
-    if let Err(e) = read {
+    // The checksum is at the end.
+    if matches!(read, Err(RustyRarError::Damaged(_))) || buf.len() > max_bytes {
         let (tracker, cancel) = (ProgressTracker::noop("preview"), CancelToken::new());
-        return Err(password_or(e, &mut archive, i, password, &tracker, &cancel));
+        check_old_password(&mut archive, i, password, &tracker, &cancel)?;
     }
+    read?;
     Ok(build_preview(&target_norm, &buf, total))
 }
 

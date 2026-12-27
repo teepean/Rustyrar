@@ -11,7 +11,8 @@ mod tar_sparse;
 pub mod zip_fmt;
 pub mod zstd_fmt;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -21,7 +22,7 @@ use walkdir::WalkDir;
 use crate::extract_out::Extractor;
 use crate::model::{ArchiveEntry, ArchiveFormat, ArchiveListing, SkippedEntry};
 use crate::security::normalize_archive_entry_path;
-use crate::volume::VolumeSet;
+use crate::volume::{VolumeSet, old_archive};
 use crate::RustyRarError;
 
 /// Other systems do not come with libarchive, so there its formats are recognised and refused.
@@ -343,11 +344,12 @@ impl Collector {
 ///
 /// Links are not followed, also when one is an input itself.
 ///
-/// An older archive at `output_path` is skipped when it is inside one of the input folders, so it
-/// is not packed into the archive that replaces it.
+/// An older archive at `output_path`, or its volumes with `split`, is skipped when it is inside one
+/// of the input folders, so it is not packed into the archive that replaces it.
 pub fn collect_input_items(
     inputs: &[PathBuf],
     output_path: &Path,
+    split: bool,
 ) -> Result<Inputs, RustyRarError> {
     if inputs.is_empty() {
         return Err(RustyRarError::InvalidInput(
@@ -355,7 +357,9 @@ pub fn collect_input_items(
         ));
     }
 
-    let old_archive = fs::canonicalize(output_path).ok();
+    let old: HashSet<PathBuf> =
+        old_archive(output_path, split)?.iter().filter_map(|p| fs::canonicalize(p).ok()).collect();
+    let old_names: HashSet<&OsStr> = old.iter().filter_map(|path| path.file_name()).collect();
     let mut found = Collector::default();
 
     for raw_input in inputs {
@@ -393,10 +397,9 @@ pub fn collect_input_items(
         for entry_res in walk {
             let entry = entry_res.map_err(|e| RustyRarError::Io(e.into()))?;
             // The name is compared first because resolving the path of every file is slow.
-            if let Some(old) = &old_archive
-                && old.file_name() == Some(entry.file_name())
+            if old_names.contains(entry.file_name())
                 && entry.file_type().is_file()
-                && fs::canonicalize(entry.path()).is_ok_and(|p| p == *old)
+                && fs::canonicalize(entry.path()).is_ok_and(|p| old.contains(&p))
             {
                 continue;
             }

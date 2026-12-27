@@ -192,7 +192,7 @@ pub fn create_zst(
         });
     }
 
-    let Inputs { items, total_bytes, mut skipped } = collect_input_items(inputs, output_path)?;
+    let Inputs { items, total_bytes, mut skipped } = collect_input_items(inputs, output_path, volume_size.is_some())?;
     let file_count = items.iter().filter(|i| !i.is_dir()).count() as u64;
     tracker.set_totals(file_count, total_bytes);
 

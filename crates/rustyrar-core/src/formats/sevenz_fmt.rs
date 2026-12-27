@@ -468,6 +468,7 @@ pub fn preview_7z(
     };
     // Like when extracting, the last entry of a name wins.
     let mut left = reader.archive.files.iter().filter(|f| wanted(f)).count();
+    let mut is_cut = false;
     reader.for_each(&CancelToken::new(), wanted, |entry, data| {
         left -= 1;
         if left > 0 {
@@ -475,9 +476,20 @@ pub fn preview_7z(
         }
         let mut buf = Vec::new();
         data.take((max_bytes + 1) as u64).read_to_end(&mut buf).map_err(EachError::Reading)?;
+        is_cut = buf.len() > max_bytes;
         found = Some(build_preview(&target_norm, &buf, entry.size));
         Ok(false)
     })?;
+    // The checksum is at the end, and a wrong password gives noise. LZMA2 would have refused that.
+    let shows_noise = |index: usize| {
+        let block = &reader.archive.blocks[index];
+        is_encrypted(block)
+            && !block.coders.iter().any(|c| c.encoder_method_id() == EncoderMethod::ID_LZMA2)
+            && reader.block_entries(index).iter().any(wanted)
+    };
+    if is_cut && (0..reader.archive.blocks.len()).any(shows_noise) {
+        reader.check_password(&ProgressTracker::noop("preview"), &CancelToken::new(), wanted)?;
+    }
 
     found.ok_or_else(|| RustyRarError::EntryNotFound(entry_path.to_owned()))
 }
@@ -574,7 +586,7 @@ pub fn create_7z(
         check_advanced(level, advanced)?;
     }
 
-    let Inputs { mut items, total_bytes, skipped } = collect_input_items(inputs, output_path)?;
+    let Inputs { mut items, total_bytes, skipped } = collect_input_items(inputs, output_path, volume_size.is_some())?;
     // The order in which the disk lists them must not matter.
     items.sort_by(|a, b| a.archive_path.cmp(&b.archive_path));
     let file_count = items.iter().filter(|i| !i.is_dir()).count() as u64;

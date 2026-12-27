@@ -32,8 +32,7 @@
  * - A cancelled job stays cancelled, and every later call with it gives `cancelled`. Make a new
  *   job for each task. A job that is only paused can be used again, and is still paused.
  * - A cancelled or failed extraction removes what it has made. A cancelled or failed creation
- *   leaves an older archive as it was, except for one that is split into volumes and that
- *   `overwrite` allows to replace.
+ *   leaves an older archive as it was, also one that is split into volumes.
  * - After a cancelled creation of a ZST, the memory of the encoder is released only when its threads
  *   have finished their current part, so several quick cancels in a row can use more memory for a
  *   while.
@@ -59,7 +58,10 @@
  *   invalid_password   The password is wrong. A damaged encrypted archive can look the same: a RAR of
  *                      the older format, a ZIP with the old encryption and a 7Z do not store whether a
  *                      password is right. In the first two, it is `damaged` if other content has shown
- *                      that the password is right. `extract` and `test` follow the same rule.
+ *                      that the password is right. `extract` and `test` follow the same rule. Two
+ *                      limits: if the small files used for this check are damaged themselves, the
+ *                      password looks wrong, and an entry of a ZIP that has another password than
+ *                      those before it looks damaged to `test`.
  *   cancelled          The job was cancelled.
  *   already_exists     A file is in the way, `overwrite` is false and nobody could be asked. For
  *                      `create` it can also be a volume of an older archive.
@@ -119,15 +121,23 @@
  *   `password` is for "zip" and "seven_z". `volumeSize` splits the archive into files of that size,
  *   at least 4096. `advanced` is for "seven_z", see `sevenz_defaults`, and without it the level
  *   decides.
- *   `overwrite` is true if it is left out, and then an older archive is replaced. With false, a name
- *   that is taken gives `already_exists`, and what is there stays as it is. For an archive that is
- *   split, every .001, .002 and so on with this name counts, also those beyond the new archive, as
- *   they would look like a part of it. The names are looked at when the work
- *   starts, and again when the archive is put in place, so one that is taken meanwhile is safe too.
+ *   `overwrite` is true if it is left out, and then an older archive is replaced. This happens only
+ *   when the new one is complete, so there must be room for both. The volumes of an older archive
+ *   get hidden names first (.rustyrar-old.001.XXXXXX and so on), and are removed at the end. If the
+ *   program crashes in that moment, they are still there.
+ *   With false, a name that is taken gives `already_exists`, and what is there stays as it is. For an
+ *   archive that is split, every .001, .002 and so on with this name counts, also those beyond the
+ *   new archive, as they would look like a part of it. The names are looked at when the work starts,
+ *   and again when the archive is put in place, so one that is taken meanwhile is safe too. Only on
+ *   disks that cannot rename a file without replacing another (exFAT, FAT32, many on a network) a
+ *   short gap is left: there an empty file takes the name first, and what another program writes to
+ *   it just before it is replaced is lost.
+ *   If a split archive cannot be put in place, the message also names files that could not be
+ *   removed or put back.
  *   With `volumeSize`, "a.7z" and "a.7z.001" as `outputPath` mean the same: a .001 at the end is taken
  *   off, and the volumes are a.7z.001, a.7z.002 and so on. A file a.7z does not matter then.
- *   In the reply, `outputPath` is the archive, or its first volume, such as a.7z.001, and `skipped` has everything that was left out or
- *   altered.
+ *   In the reply, `outputPath` is the archive, or its first volume, such as a.7z.001, and `skipped`
+ *   has everything that was left out or altered.
  *
  *   create request: {"inputs": ["/tmp/d"], "outputPath": "/tmp/a.7z", "format": "seven_z", "level": "normal", "password": "secret", "threads": 0, "volumeSize": null, "advanced": {"dictionarySize": 16777216, "wordSize": 32, "solidBlockSize": 268435456, "encryptNames": true}, "overwrite": false}
  *   create reply: {"ok": {"outputPath": "/tmp/a.7z", "format": "seven_z", "filesProcessed": 1, "bytesProcessed": 5, "elapsedMs": 12, "averageSpeedMbS": 0.4, "volumeCount": 1, "skipped": []}}

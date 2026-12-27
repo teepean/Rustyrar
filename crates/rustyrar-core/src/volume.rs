@@ -1,6 +1,8 @@
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use tempfile::{NamedTempFile, TempPath};
 
 use crate::RustyRarError;
@@ -593,9 +595,9 @@ impl Seek for MultiVolumeReader {
 pub struct MultiVolumeWriter {
     base_path: PathBuf,
     volume_size: u64,
+    /// The names that the volumes will get.
     parts: Vec<PathBuf>,
-    /// Where the volumes are written if nothing may be overwritten. `commit()` gives them the names
-    /// in `parts`.
+    /// Where they are written. `commit()` renames them.
     temps: Vec<TempPath>,
     overwrite: bool,
     pos: u64,
@@ -603,7 +605,6 @@ pub struct MultiVolumeWriter {
     open_idx: Option<usize>,
     open_file: Option<File>,
     open_file_pos: u64,
-    committed: bool,
 }
 
 impl MultiVolumeWriter {
@@ -627,17 +628,9 @@ impl MultiVolumeWriter {
             fs::create_dir_all(parent)?;
         }
 
-        // Remove any pre-existing `.001`, `.002`, ... parts for this archive base name so
-        // overwriting an older split archive with fewer parts leaves no stale trailing volumes.
-        let mut old_idx = 1u32;
-        while overwrite {
-            let old_part = Self::format_part_path(&base_path, old_idx);
-            if old_part.is_file() {
-                let _ = fs::remove_file(&old_part);
-                old_idx += 1;
-            } else {
-                break;
-            }
+        if overwrite {
+            // A folder in the way is found now, not after all the work.
+            old_volumes(&base_path, 0)?;
         }
 
         let mut writer = Self {
@@ -651,7 +644,6 @@ impl MultiVolumeWriter {
             open_idx: None,
             open_file: None,
             open_file_pos: 0,
-            committed: false,
         };
         writer.ensure_part(0)?;
         Ok(writer)
@@ -667,16 +659,7 @@ impl MultiVolumeWriter {
         while self.parts.len() <= vol_idx {
             let part_num = (self.parts.len() + 1) as u32;
             let part_path = Self::format_part_path(&self.base_path, part_num);
-            if self.overwrite {
-                let _ = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&part_path)?;
-            } else {
-                self.temps.push(new_temp(folder_of(&part_path))?.into_temp_path());
-            }
+            self.temps.push(new_temp(folder_of(&part_path))?.into_temp_path());
             self.parts.push(part_path);
         }
         Ok(())
@@ -688,13 +671,7 @@ impl MultiVolumeWriter {
             if let Some(mut prev) = self.open_file.take() {
                 prev.flush()?;
             }
-            let path = self.temps.get(vol_idx).map_or(self.parts[vol_idx].as_path(), |temp| temp);
-            let mut f = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(path)?;
+            let mut f = OpenOptions::new().read(true).write(true).open(&self.temps[vol_idx])?;
             if offset_in_vol > 0 {
                 f.seek(SeekFrom::Start(offset_in_vol))?;
             }
@@ -726,35 +703,199 @@ impl MultiVolumeWriter {
         Ok(n)
     }
 
-    /// Finalize all written volume files and prevent rollback deletion on drop.
-    pub fn commit(mut self) -> Result<Vec<PathBuf>, RustyRarError> {
+    /// Give the volumes their names, and return these.
+    pub fn commit(self) -> Result<Vec<PathBuf>, RustyRarError> {
+        self.commit_unless(&CancelToken::new())
+    }
+
+    fn commit_unless(mut self, cancel: &CancelToken) -> Result<Vec<PathBuf>, RustyRarError> {
         if let Some(mut f) = self.open_file.take() {
             f.flush()?;
         }
         self.open_idx = None;
-        if !self.overwrite {
-            self.put_in_place()?;
+        for temp in &self.temps {
+            cancel.check()?;
+            OpenOptions::new().write(true).open(temp)?.sync_all()?;
         }
-        self.committed = true;
+        cancel.check()?;
+        self.put_in_place()?;
         Ok(std::mem::take(&mut self.parts))
     }
 
-    /// Give all volumes their names, or none. The first volume comes last, so that nobody finds an
-    /// archive there that is not complete.
+    /// Give all volumes their names, or none, and then the older set is as it was.
+    ///
+    /// The old volumes are first moved aside, beginning with the first, and the first of the new
+    /// ones comes last. So at every moment there is one of the sets, or one that has no first
+    /// volume and cannot be opened, but no mix of both.
     fn put_in_place(&mut self) -> Result<(), RustyRarError> {
-        check_free(&self.base_path, true)?;
+        let aside = if self.overwrite {
+            move_aside(old_volumes(&self.base_path, self.parts.len())?)?
+        } else {
+            check_free(&self.base_path, true)?;
+            Vec::new()
+        };
         let temps = std::mem::take(&mut self.temps);
-        let mut placed: Vec<&PathBuf> = Vec::new();
+        let mut placed: Vec<(&Path, Identity)> = Vec::new();
         for (temp, path) in temps.into_iter().zip(&self.parts).rev() {
-            if let Err(e) = persist_new(temp, path) {
-                for path in placed {
-                    let _ = fs::remove_file(path);
+            match place(temp, path) {
+                Ok(identity) => placed.push((path, identity)),
+                Err(e) => {
+                    let mut problems = take_back(placed);
+                    problems.extend(move_back(aside));
+                    return Err(with_problems(e, &problems));
                 }
-                return Err(e);
             }
-            placed.push(path);
+        }
+        for (_, hidden) in aside {
+            // The new archive is complete, and a file that could be renamed can be removed.
+            let _ = fs::remove_file(hidden);
         }
         Ok(())
+    }
+}
+
+/// Tells whether a file is still the same one, and was not written to.
+#[derive(Debug, PartialEq, Eq)]
+struct Identity {
+    #[cfg(unix)]
+    file: (u64, u64),
+    #[cfg(not(unix))]
+    file: Option<SystemTime>,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Identity {
+    fn of(meta: &fs::Metadata) -> Self {
+        Self {
+            #[cfg(unix)]
+            file: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino())
+            },
+            #[cfg(not(unix))]
+            file: meta.created().ok(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+}
+
+/// Rename a finished volume to its name, which must be free.
+fn place(temp: TempPath, path: &Path) -> Result<Identity, RustyRarError> {
+    // The open file stays ours, whatever happens to the name. Some disks give a file another
+    // number when it is renamed, so look at it after that.
+    let file = File::open(&temp)?;
+    let before = Identity::of(&file.metadata()?);
+    persist_new(temp, path)?;
+    Ok(file.metadata().map_or(before, |meta| Identity::of(&meta)))
+}
+
+/// Remove volumes that were placed, unless another program has replaced or changed them. Returns
+/// what the user has to know.
+fn take_back(placed: Vec<(&Path, Identity)>) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (path, identity) in placed {
+        let result = match fs::symlink_metadata(path) {
+            Ok(meta) if Identity::of(&meta) == identity => fs::remove_file(path),
+            Ok(_) => {
+                problems.push(format!("'{}' was changed meanwhile and stays", path.display()));
+                continue;
+            }
+            Err(e) => Err(e),
+        };
+        match result {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                problems.push(format!("'{}' could not be removed: {e}", path.display()));
+            }
+            _ => {}
+        }
+    }
+    problems
+}
+
+/// The volumes that a new set replaces: up to the number `count`, and all that follow without a gap.
+fn old_volumes(base_path: &Path, count: usize) -> Result<Vec<PathBuf>, RustyRarError> {
+    let mut found = Vec::new();
+    for number in 1.. {
+        let path = MultiVolumeWriter::format_part_path(base_path, number);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => {
+                return Err(RustyRarError::InvalidInput(format!(
+                    "output path is not a file: {}",
+                    path.display()
+                )));
+            }
+            Ok(_) => found.push(path),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            Err(_) if number as usize > count => break,
+            Err(_) => {}
+        }
+    }
+    Ok(found)
+}
+
+/// The older archive that a new one at `output_path` replaces: one file, or its volumes.
+pub(crate) fn old_archive(
+    output_path: &Path,
+    split: bool,
+) -> Result<Vec<PathBuf>, RustyRarError> {
+    if split {
+        return old_volumes(&strip_split_output_suffix(output_path), 0);
+    }
+    Ok(vec![output_path.to_owned()])
+}
+
+/// Give old volumes, in order, hidden names beside them. Returns both names of each. They are not
+/// removed on their own, so after a crash they are still there.
+fn move_aside(old: Vec<PathBuf>) -> Result<Vec<(PathBuf, PathBuf)>, RustyRarError> {
+    let mut moved = Vec::new();
+    for path in old {
+        // The number shows which volume it is.
+        let number = path.extension().unwrap_or_default().to_string_lossy();
+        let hidden = tempfile::Builder::new()
+            .prefix(&format!("{TEMP_PREFIX}old.{number}."))
+            .make_in(folder_of(&path), |hidden| fs::rename(&path, hidden))
+            .map(|mut moved| {
+                moved.disable_cleanup(true);
+                moved.path().to_owned()
+            });
+        match hidden {
+            Ok(hidden) => moved.push((path, hidden)),
+            Err(e) => return Err(with_problems(e.into(), &move_back(moved))),
+        }
+    }
+    Ok(moved)
+}
+
+/// Undo `move_aside`, the first volume last. Returns what the user has to know.
+fn move_back(moved: Vec<(PathBuf, PathBuf)>) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (path, hidden) in moved.into_iter().rev() {
+        let result = TempPath::try_from_path(&hidden).map_err(Into::into).and_then(|mut temp| {
+            // It must not be removed if the name is taken.
+            temp.disable_cleanup(true);
+            persist_new(temp, &path)
+        });
+        if let Err(e) = result {
+            let (path, hidden) = (path.display(), hidden.display());
+            problems.push(format!("the old '{path}' is now '{hidden}': {e}"));
+        }
+    }
+    problems
+}
+
+fn with_problems(error: RustyRarError, problems: &[String]) -> RustyRarError {
+    if problems.is_empty() {
+        return error;
+    }
+    let text = problems.join("; ");
+    match error {
+        RustyRarError::AlreadyExists(path) => {
+            RustyRarError::AlreadyExists(format!("{path} ({text})"))
+        }
+        RustyRarError::Io(e) => io::Error::new(e.kind(), format!("{e} ({text})")).into(),
+        error => error,
     }
 }
 
@@ -813,13 +954,8 @@ impl Seek for MultiVolumeWriter {
 
 impl Drop for MultiVolumeWriter {
     fn drop(&mut self) {
+        // The temporary files remove themselves after this, and some systems want them closed.
         let _ = self.open_file.take();
-        // The names of the others are not ours, and temporary files remove themselves.
-        if !self.committed && self.overwrite {
-            for part in &self.parts {
-                let _ = fs::remove_file(part);
-            }
-        }
     }
 }
 
@@ -898,8 +1034,7 @@ impl ArchiveSink {
                 let mv = writer
                     .into_inner()
                     .map_err(|e| RustyRarError::Io(e.into_error()))?;
-                cancel.check()?;
-                let parts = mv.commit()?;
+                let parts = mv.commit_unless(cancel)?;
                 let first = parts
                     .first()
                     .cloned()
@@ -922,25 +1057,42 @@ fn already_exists(path: &Path) -> RustyRarError {
 /// is any volume of an older one: a later volume would look like a part of the new archive.
 pub(crate) fn check_free(output_path: &Path, split: bool) -> Result<(), RustyRarError> {
     let base = if split { strip_split_output_suffix(output_path) } else { output_path.to_owned() };
+    let is_there = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    };
     if split {
         let name = base.file_name().unwrap_or_default().to_string_lossy();
-        // A folder that cannot be listed, or is not there yet, is no reason to stop.
-        for entry in fs::read_dir(folder_of(&base)).into_iter().flatten().flatten() {
-            let other = entry.file_name();
-            if split_numbered_suffix(&other.to_string_lossy())
-                .is_some_and(|(stem, _, _)| stem.eq_ignore_ascii_case(&name))
-            {
-                return Err(already_exists(&base.with_file_name(other)));
+        let entries = match fs::read_dir(folder_of(&base)) {
+            Ok(entries) => Some(entries),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let mut seen = HashSet::new();
+        for entry in entries.into_iter().flatten() {
+            let other = entry?.file_name();
+            let other = other.to_string_lossy();
+            let Some((stem, _, _)) = split_numbered_suffix(&other) else {
+                continue;
+            };
+            // Reading an archive ignores the case, also where the disk does not.
+            if stem.eq_ignore_ascii_case(&name) {
+                return Err(already_exists(&base.with_file_name(&*other)));
+            }
+            // The disk knows best which names are the same, such as with `Ä` and `ä`.
+            let number = &other[stem.len()..];
+            if seen.insert(number.to_owned()) {
+                let mut path = base.clone().into_os_string();
+                path.push(number);
+                if is_there(path.as_ref())? {
+                    return Err(already_exists(path.as_ref()));
+                }
             }
         }
     }
-    // The disk knows best which names are the same.
     let first = if split { MultiVolumeWriter::format_part_path(&base, 1) } else { base };
-    match fs::symlink_metadata(&first) {
-        Ok(_) => Err(already_exists(&first)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
-    }
+    if is_there(&first)? { Err(already_exists(&first)) } else { Ok(()) }
 }
 
 /// Rename a file to a name that must be free, or remove it and give `AlreadyExists`.
@@ -956,16 +1108,28 @@ fn persist_new(temp: TempPath, path: &Path) -> Result<(), RustyRarError> {
 }
 
 /// For disks that cannot rename without replacing, such as exFAT, FAT32 and many on a network. An
-/// empty file takes the name first, which only works on a free one, and then only that is replaced.
+/// empty file takes the name first, which only works on a free one, and then that is replaced.
+///
+/// This is not as safe as one step: a program that writes into the empty file, or replaces it,
+/// between the last look at it and the rename loses its data.
 fn reserve_and_persist(temp: TempPath, path: &Path) -> Result<(), RustyRarError> {
-    match OpenOptions::new().write(true).create_new(true).open(path) {
-        Ok(_) => {}
+    let reserved = match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(already_exists(path)),
         Err(e) => return Err(e.into()),
+    };
+    let ours = Identity::of(&reserved.metadata()?).file;
+    let is_ours = || {
+        fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.len() == 0 && Identity::of(&meta).file == ours)
+    };
+    if !is_ours() {
+        return Err(already_exists(path));
     }
+    // Windows does not replace an open file.
+    drop(reserved);
     temp.persist(path).map_err(|e| {
-        // Unless someone has written to it.
-        if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == 0) {
+        if is_ours() {
             let _ = fs::remove_file(path);
         }
         e.error.into()
@@ -1145,16 +1309,75 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
+    fn names_in(dir: &Path) -> Vec<String> {
+        let name = |e: io::Result<fs::DirEntry>| e.unwrap().file_name().into_string().unwrap();
+        let mut names: Vec<_> = fs::read_dir(dir).unwrap().map(name).collect();
+        names.sort();
+        names
+    }
+
     #[test]
     fn a_volume_that_cannot_be_placed_takes_the_others_back() {
+        for old in [0, 2, 5] {
+            let dir = TempDir::new().unwrap();
+            let path = |i| dir.path().join(format!("a.{i:03}"));
+            for i in 1..=old {
+                fs::write(path(i), format!("old {i}")).unwrap();
+            }
+            let before = names_in(dir.path());
+            let base = dir.path().join("a");
+            let mut writer = MultiVolumeWriter::create(&base, 4096, old > 0).unwrap();
+            writer.write_all(&[1; 3 * 4096]).unwrap();
+            // The first volume comes last, so the others are placed by then.
+            writer.parts[0] = dir.path().join("no-folder/a.001");
+            writer.commit().unwrap_err();
+            assert_eq!(names_in(dir.path()), before);
+            for i in 1..=old {
+                assert_eq!(fs::read_to_string(path(i)).unwrap(), format!("old {i}"));
+            }
+        }
+    }
+
+    #[test]
+    fn only_our_own_volumes_are_taken_back() {
         let dir = TempDir::new().unwrap();
-        let mut writer = MultiVolumeWriter::create(&dir.path().join("a"), 4096, false).unwrap();
-        writer.write_all(&[1; 3 * 4096]).unwrap();
-        // As if the first name was taken after the last look at the folder: two volumes are placed.
-        let blocked = dir.path().join("no-folder/a.001");
-        writer.parts[0] = blocked;
-        writer.commit().unwrap_err();
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        let paths = ["a.001", "a.002", "a.003", "a.004"].map(|name| dir.path().join(name));
+        let placed = paths.iter().map(|path| {
+            let mut file = new_temp(dir.path()).unwrap();
+            file.write_all(b"ours").unwrap();
+            (path.as_path(), place(file.into_temp_path(), path).unwrap())
+        });
+        let placed: Vec<_> = placed.collect();
+        // Another program saves its file over one, writes into the second, and removes the third.
+        let theirs = dir.path().join("theirs");
+        fs::write(&theirs, "them").unwrap();
+        fs::rename(&theirs, &paths[0]).unwrap();
+        OpenOptions::new().append(true).open(&paths[1]).unwrap().write_all(b" and more").unwrap();
+        fs::remove_file(&paths[2]).unwrap();
+
+        let problems = take_back(placed);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("a.001") && problems[1].contains("a.002"), "{problems:?}");
+        assert_eq!(names_in(dir.path()), ["a.001", "a.002"]);
+        assert_eq!(fs::read(&paths[0]).unwrap(), b"them");
+        let error = with_problems(already_exists(&paths[3]), &problems);
+        assert!(error.to_string().contains("a.001' was changed"), "{error}");
+    }
+
+    /// If the name of an old volume is taken when it should come back, it keeps the hidden one.
+    #[test]
+    fn an_old_volume_is_never_lost() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("a.001");
+        fs::write(&path, "old").unwrap();
+        let moved = move_aside(vec![path.clone()]).unwrap();
+        let hidden = moved[0].1.clone();
+        fs::write(&path, "new").unwrap();
+        let problems = move_back(moved);
+        assert!(problems[0].contains(hidden.to_str().unwrap()), "{problems:?}");
+        assert_eq!(fs::read(&hidden).unwrap(), b"old");
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert!(hidden.file_name().unwrap().to_str().unwrap().starts_with(".rustyrar-old.001."));
     }
 
     #[test]
@@ -1173,11 +1396,11 @@ mod tests {
         {
             let mut writer = MultiVolumeWriter::new(&base, 4096).unwrap();
             writer.write_all(&vec![1u8; 10_000]).unwrap();
-            assert!(dir.path().join("aborted.zip.001").exists());
-            assert!(dir.path().join("aborted.zip.002").exists());
+            // The names are given at the end.
+            assert_eq!(names_in(dir.path()).len(), 3);
+            assert!(!base.with_file_name("aborted.zip.001").exists());
             // Dropped without commit()
         }
-        assert!(!dir.path().join("aborted.zip.001").exists());
-        assert!(!dir.path().join("aborted.zip.002").exists());
+        assert!(names_in(dir.path()).is_empty());
     }
 }

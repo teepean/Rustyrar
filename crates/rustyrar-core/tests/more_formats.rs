@@ -348,6 +348,35 @@ fn recognises_formats_by_content() {
 }
 
 #[test]
+fn every_archive_name_works() {
+    for format in FORMATS {
+        let fx = Fixture::new();
+        let archive = fx.archive(format);
+        let ext = archive.extension().unwrap().to_str().unwrap();
+        let ext = if archive.to_str().unwrap().contains(".tar.") { format!("tar.{ext}") } else { ext.into() };
+        let count = list(&archive).entry_count;
+        let names = ["ä", "a\u{308}", "家", "é.rar", "🎉", ".rar\u{200D}.rar", ".001İPartiso.rar"];
+        for (i, name) in names.into_iter().enumerate() {
+            let path = fx.path(&format!("names {i}/{name}/{name}.{ext}"));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::copy(&archive, &path).unwrap();
+            let listing = list(&path);
+            assert_eq!((listing.format, listing.entry_count), (format, count), "{path:?}");
+            test_archive(&path, None, &fx.tracker, &fx.cancel).unwrap();
+            let opts = ExtractOptions {
+                archive_path: path.clone(),
+                target: ExtractTarget::ToFolder,
+                password: None,
+                selected_entries: Vec::new(),
+                overwrite: false,
+            };
+            extract_archive_with(&opts, 1, &fx.tracker, &fx.cancel, None).unwrap();
+            assert!(!tree(&path.with_file_name(name)).is_empty(), "{path:?}");
+        }
+    }
+}
+
+#[test]
 fn split_volumes_are_refused() {
     let fx = Fixture::new();
     let whole = fs::read(fx.archive(ArchiveFormat::TarXz)).unwrap();
