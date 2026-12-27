@@ -8,6 +8,7 @@ mod rar_end;
 pub mod rar_fmt;
 pub mod sevenz_fmt;
 pub mod sevenz_plan;
+mod tar_entries;
 pub mod tar_fmt;
 mod tar_sparse;
 #[cfg(target_os = "macos")]
@@ -551,6 +552,44 @@ pub fn build_listing_from_volumes(
     })
 }
 
+/// The longest path or link target that is accepted, where the names in an archive are not simply as
+/// long as they are in the file: they are compressed, or used several times. No system allows more.
+pub(crate) const MAX_NAME: usize = 64 * 1024;
+
+/// Counts all paths and link targets that are read in one run.
+pub(crate) struct Names {
+    format: ArchiveFormat,
+    left: usize,
+}
+
+impl Names {
+    /// Enough for a million entries with paths of 100 bytes. They are kept up to four times.
+    const MAX_TOTAL: usize = 128 << 20;
+
+    pub fn new(format: ArchiveFormat) -> Self {
+        Self { format, left: Self::MAX_TOTAL }
+    }
+
+    /// Count one before it is kept.
+    pub fn add(&mut self, len: usize) -> Result<(), RustyRarError> {
+        if len > MAX_NAME {
+            return Err(Self::too_long(self.format));
+        }
+        self.left = self.left.checked_sub(len).ok_or_else(|| {
+            let (label, most) = (self.format.label(), Self::MAX_TOTAL >> 20);
+            RustyRarError::UnsupportedFormat(format!("{label} with more than {most} MB of names"))
+        })?;
+        Ok(())
+    }
+
+    pub fn too_long(format: ArchiveFormat) -> RustyRarError {
+        let (label, most) = (format.label(), MAX_NAME >> 10);
+        RustyRarError::UnsupportedFormat(format!(
+            "{label} with a path or link target of more than {most} KB"
+        ))
+    }
+}
+
 /// Longer than any system allows for the target of a link.
 pub(crate) const MAX_LINK_TARGET: usize = 64 * 1024;
 
@@ -888,6 +927,19 @@ mod tests {
     use std::ffi::OsStr;
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn names_have_a_limit() {
+        let mut names = Names::new(ArchiveFormat::SevenZ);
+        // An honest archive with a million entries, and then as much as is left.
+        (0..1_000_000).for_each(|_| names.add(100).unwrap());
+        (0..522).for_each(|_| names.add(MAX_NAME).unwrap());
+        let left = names.left;
+        assert!(left < MAX_NAME && names.add(left + 1).is_err());
+        assert!(names.add(left).is_ok() && names.add(0).is_ok());
+        assert!(names.add(1).unwrap_err().to_string().contains("7Z with more than 128 MB of names"));
+        assert!(Names::new(ArchiveFormat::Tar).add(MAX_NAME + 1).is_err());
+    }
 
     /// An opened file with 100 bytes, and its path to write to.
     fn input() -> (tempfile::TempDir, PathBuf, InputFile) {

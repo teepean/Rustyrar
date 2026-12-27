@@ -242,16 +242,18 @@ fn an_iso_whose_folders_share_their_data_is_refused() {
 
 #[test]
 fn an_iso_with_a_very_long_name_for_many_files_is_refused() {
-    // A folder whose name has 500,000 characters, with 300 files.
     let text = [&b"NM\xfa\x01\x01"[..], &[b'n'; 245]].concat();
-    let names = chain(ROOT + 1, 256, &text);
-    let at = ROOT + 1 + (names.len() / BLOCK) as u32;
-    let kids: Vec<_> =
-        (0..300).map(|i| record(0, 0, 0, format!("{i:06}").as_bytes(), &mode(FILE))).collect();
-    let kids = folder(at, &kids);
-    let extra = [mode(DIR), more(ROOT + 1, 0, BLOCK)].concat();
-    let root = folder(ROOT, &[record(at, kids.len(), 2, b"D", &extra)]);
-    assert_refused("names", &image(&root, &[names, kids].concat()), "names");
+    // A folder whose name has 500,000 characters, and one with 59,000 and enough files.
+    for (blocks, files, refusal) in [(256, 300, "more than 64 KB"), (30, 2300, "128 MB of names")] {
+        let names = chain(ROOT + 1, blocks, &text);
+        let at = ROOT + 1 + blocks;
+        let kids: Vec<_> =
+            (0..files).map(|i| record(0, 0, 0, format!("{i:06}").as_bytes(), &mode(FILE))).collect();
+        let kids = folder(at, &kids);
+        let extra = [mode(DIR), more(ROOT + 1, 0, BLOCK)].concat();
+        let root = folder(ROOT, &[record(at, kids.len(), 2, b"D", &extra)]);
+        assert_refused("names", &image(&root, &[names, kids].concat()), refusal);
+    }
 }
 
 /// A shared chain is no problem as long as it is not used too often.

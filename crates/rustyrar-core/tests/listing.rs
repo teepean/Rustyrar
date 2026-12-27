@@ -381,8 +381,8 @@ fn a_large_zst_tells_its_size_too() {
     }
 }
 
-/// That size is not certain, but still good enough for a warning. The walk that ends too early is
-/// tested in `zstd_fmt`, as it takes a file of more than 1 GB.
+/// That size is not certain, but still good enough for a warning. `zstd_fmt` tests where it comes
+/// from, as that takes a file of more than 1 GB.
 #[test]
 fn a_zst_with_too_many_blocks_can_be_a_bomb() {
     let fx = Fixture::new();
@@ -502,9 +502,6 @@ fn a_tar_tells_where_links_lead() {
         long
     };
     let long = "d/".repeat(5_000);
-    let absurd = "x".repeat(3 << 20);
-    let mut absurd_entry = tar_entry(b"././@LongLink", tar::EntryType::GNULongLink, b"", absurd.as_bytes());
-    absurd_entry.extend(tar_entry(b"absurd", Symlink, b"cut", b""));
     let tar = tar_of(&[
         tar_file("ok"),
         tar_entry(b"soft", Symlink, b"ok", b""),
@@ -514,12 +511,11 @@ fn a_tar_tells_where_links_lead() {
         tar_entry(b"none", Symlink, b"", b""),
         long_link(long.as_bytes(), Symlink),
         long_link(long.as_bytes(), Link),
-        absurd_entry,
         tar_file("last"),
     ]);
     for archive in tars(&fx, &tar) {
         let listing = list(&archive);
-        assert_eq!(paths(&listing).len(), 10);
+        assert_eq!(paths(&listing).len(), 9);
         assert_eq!(link(&listing, "ok"), (None, None));
         assert_eq!(link(&listing, "soft"), (SYMBOLIC, Some("ok")));
         assert_eq!(link(&listing, "hard"), (HARD, Some("ok")));
@@ -528,7 +524,6 @@ fn a_tar_tells_where_links_lead() {
         assert_eq!(link(&listing, "none"), (SYMBOLIC, None));
         assert_eq!(link(&listing, "long"), (SYMBOLIC, Some(long.as_str())));
         assert_eq!(link(&listing, "long-hard"), (HARD, Some(long.as_str())));
-        assert_eq!(link(&listing, "absurd"), (SYMBOLIC, None));
         assert!(!listing.sizes_incomplete);
     }
 }
@@ -568,7 +563,6 @@ fn a_zip_tells_where_links_lead() {
         assert_eq!(link(&listing, "soft"), (SYMBOLIC, Some("ok")));
         assert_eq!(link(&listing, "out"), (SYMBOLIC, Some("../secret")));
         assert_eq!(link(&listing, "long"), (SYMBOLIC, Some(long.as_str())));
-        assert_eq!(link(&listing, "absurd"), (SYMBOLIC, None));
         assert_eq!(link(&listing, "locked"), (SYMBOLIC, password.map(|_| "ok")));
         assert_eq!(link(&listing, "last"), (None, None));
         assert_eq!(entry(&listing, "soft").size, 2);
@@ -777,7 +771,6 @@ fn a_7z_tells_where_links_lead() {
         assert_eq!(link(&listing, "soft"), (SYMBOLIC, Some("a")));
         assert_eq!(link(&listing, "out"), (SYMBOLIC, Some("../x")));
         assert_eq!(link(&listing, "alone"), (SYMBOLIC, Some("b")));
-        assert_eq!(link(&listing, "absurd"), (SYMBOLIC, None));
         assert_eq!(link(&listing, "after"), (SYMBOLIC, Some("c")));
     }
     // Each of these has its own block.
@@ -919,8 +912,8 @@ fn only_so_many_unsafe_paths_are_kept() {
         long.extend(tar_file("cut"));
         long
     };
-    let mut entries = vec![long(format!("../{}/end", "ä".repeat(150_000))); 100];
-    entries.push(long(format!("../x{}/end", "ä".repeat(150_000))));
+    let mut entries = vec![long(format!("../{}/end", "ä".repeat(30_000))); 100];
+    entries.push(long(format!("../x{}/end", "ä".repeat(30_000))));
     entries.push(tar_file("../short"));
     let listing = list(&fx.write("t.tar.gz", &gz(&tar_of(&entries))));
     assert_eq!((listing.unsafe_entries.len(), listing.unsafe_entry_count), (102, 102));

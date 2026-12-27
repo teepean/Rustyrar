@@ -14,14 +14,21 @@ use crate::model::{
 };
 use crate::preview::{build_preview, max_preview_bytes_for_entry};
 use crate::progress::{CancelToken, ProgressTracker, TrackedReader, TrackedWriter};
-use crate::volume::{ArchiveSink, MultiVolumeReader, resolve_volume_set};
+use crate::volume::{ArchiveSink, MultiVolumeReader, VolumeSet, resolve_volume_set};
 use crate::{RustyRarError, THREAD_NAME};
 
 pub fn list_zst(path: &Path, cancel: &CancelToken) -> Result<ArchiveListing, RustyRarError> {
     cancel.check()?;
     let vol_set = resolve_volume_set(path)?;
+    list_from(MultiVolumeReader::open(&vol_set)?, &vol_set, cancel)
+}
+
+fn list_from(
+    reader: impl Read + Seek,
+    vol_set: &VolumeSet,
+    cancel: &CancelToken,
+) -> Result<ArchiveListing, RustyRarError> {
     let archive_size = vol_set.total_size;
-    let reader = MultiVolumeReader::open(&vol_set)?;
     // If this fails, the listing is still good without the size.
     let (size, hint) = match content_size(reader, archive_size, cancel) {
         Ok(ContentSize::Known(size)) => (Some(size), None),
@@ -43,7 +50,7 @@ pub fn list_zst(path: &Path, cancel: &CancelToken) -> Result<ArchiveListing, Rus
         )?;
         listed.push(entry, size.is_none(), None);
     }
-    Ok(ArchiveListing { size_hint: hint, ..listed.finish(&vol_set, ArchiveFormat::Zst)? })
+    Ok(ArchiveListing { size_hint: hint, ..listed.finish(vol_set, ArchiveFormat::Zst)? })
 }
 
 /// The largest content of a block.
@@ -519,6 +526,27 @@ mod tests {
                 ContentSize::Stated(stated) if !is_known => assert_eq!(stated, size),
                 _ => panic!("{blocks} blocks of {block_len}"),
             }
+        }
+    }
+
+    /// The size in the header is not certain then, but it is still good enough for a warning.
+    #[test]
+    fn a_size_that_is_only_stated_reaches_the_bomb_warning() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a.zst");
+        std::fs::write(&path, b"x").unwrap();
+        for (blocks, is_stated) in [(70_000, true), (100, false)] {
+            let frame = Frame { blocks, block_len: 128 << 10, position: 0 };
+            let size = blocks * (128 << 10);
+            // The archive is said to be small. Otherwise it would be no bomb.
+            let mut vol_set = resolve_volume_set(&path).unwrap();
+            vol_set.total_size = frame.len();
+            let mut listing = list_from(frame, &vol_set, &CancelToken::new()).unwrap();
+            assert_eq!(listing.size_hint, is_stated.then_some(size));
+            assert_eq!((listing.sizes_incomplete, listing.entries[0].size_unknown), (is_stated, is_stated));
+            listing.archive_size = 1 << 20;
+            let is_bomb = crate::ops::zip_bomb_ratio(&listing).is_some();
+            assert_eq!(is_bomb, is_stated, "{blocks}");
         }
     }
 }

@@ -16,7 +16,8 @@ use crate::formats::sevenz_plan::{
     Block, Order, blocks_at_once, check_advanced, physical_memory, plan_blocks, settings,
 };
 use crate::formats::{
-    Cancellable, InputFile, InputItem, Inputs, ItemKind, Listed, MAX_REFUSALS, PASSWORD_CHECK_LEN,
+    Cancellable, InputFile, InputItem, Inputs, ItemKind, Listed, MAX_REFUSALS, Names,
+    PASSWORD_CHECK_LEN,
     ReadProblem, TargetBudget,
     add_symlink, collect_input_items, refusal,
     format_unix_timestamp, from_windows_time,
@@ -37,6 +38,9 @@ use crate::volume::{ArchiveSink, MultiVolumeReader, VolumeSet, resolve_volume_se
 
 /// 7-Zip on Unix sets this attribute and puts the mode in the high half.
 const UNIX_MODE: u32 = 0x8000;
+/// The most memory for the list of files. It is compressed as a whole, so a small archive can ask for
+/// much more. This is enough for some million entries.
+const MAX_HEADER_KB: usize = 1 << 20;
 
 // ---- Reading ----
 
@@ -45,8 +49,8 @@ struct Reader<R> {
     archive: Archive,
     source: R,
     password: Password,
-    /// The limit for the memory of the library.
-    limit_kb: usize,
+    /// The limit for the memory of the library while it reads the list of files.
+    header_kb: usize,
     /// How much content of wanted entries has shown that the password is right.
     verified: u64,
 }
@@ -69,17 +73,25 @@ impl<R: Read + Seek> Reader<R> {
     ) -> Result<Self, RustyRarError> {
         let limit_kb = usize::try_from(memory_limit / 1024).unwrap_or(usize::MAX);
         let password = password.map(Password::from).unwrap_or_else(Password::empty);
-        let archive = Archive::read_with_memory_limit(&mut source, &password, limit_kb);
+        let mut read = |limit_kb| Archive::read_with_memory_limit(&mut source, &password, limit_kb);
+        let header_kb = limit_kb.min(MAX_HEADER_KB);
+        let archive = match read(header_kb) {
+            // The library keeps this limit for the decoders, and has no other way to change it.
+            Ok(archive) if header_kb < limit_kb && needs_more(&archive, header_kb) => read(limit_kb),
+            result => result,
+        };
         let archive = archive.map_err(|e| {
             // With a password, the library reports any damage as a wrong one.
-            let encrypted = !password.is_empty() && has_encrypted_header(&mut source, limit_kb);
+            let encrypted = !password.is_empty() && has_encrypted_header(&mut source, header_kb);
             if encrypted && is_damage(&e) {
                 RustyRarError::InvalidPassword
             } else {
                 reading_error(&e, None)
             }
         })?;
-        Ok(Self { archive, source, password, limit_kb, verified: 0 })
+        let mut names = Names::new(ArchiveFormat::SevenZ);
+        archive.files.iter().try_for_each(|entry| names.add(entry.name().len()))?;
+        Ok(Self { archive, source, password, header_kb, verified: 0 })
     }
 
     /// Give the entries that `wanted` accepts to `each`, which returns whether to go on. What it
@@ -271,7 +283,7 @@ impl<R: Read + Seek> Reader<R> {
             return Ok(true);
         }
         // Then opening the archive has already proved the password, as the names could be read.
-        if has_encrypted_header(&mut self.source, self.limit_kb) {
+        if has_encrypted_header(&mut self.source, self.header_kb) {
             self.verified = PASSWORD_CHECK_LEN;
             return Ok(true);
         }
@@ -382,6 +394,22 @@ impl<R: Read + Seek> Reader<R> {
         }
         Ok(())
     }
+}
+
+/// Whether a decoder can need more memory than this. The properties have the size of the dictionary, or
+/// for PPMd that of the model.
+fn needs_more(archive: &Archive, limit_kb: usize) -> bool {
+    archive.blocks.iter().flat_map(|block| &block.coders).any(|coder| {
+        let size = match (coder.encoder_method_id(), coder.properties()) {
+            (EncoderMethod::ID_LZMA2, [size @ 0..=40]) => u64::from(2 | (size & 1)) << (size / 2 + 11),
+            (EncoderMethod::ID_LZMA | EncoderMethod::ID_PPMD, [_, a, b, c, d]) => {
+                u32::from_le_bytes([*a, *b, *c, *d]).into()
+            }
+            _ => return false,
+        };
+        // It needs a little more than that.
+        size / 1024 >= limit_kb as u64 / 2
+    })
 }
 
 /// Whether the list of files needs a password. The library tells that only without one.
@@ -1098,6 +1126,10 @@ mod tests {
         assert!(matches!(error, RustyRarError::UnsupportedFormat(_)), "{error:?}");
         assert!(error.to_string().contains("needs 4097 MiB of memory"), "{error}");
         assert!(!left);
+
+        // The lower limit for the list of files is not that of the decoder.
+        let error = extract(hostile_archive(1 << 40), 3 << 30).0.unwrap_err();
+        assert!(error.to_string().contains("more than the 3072 MiB"), "{error}");
     }
 
     #[test]
