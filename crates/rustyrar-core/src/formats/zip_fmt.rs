@@ -11,8 +11,8 @@ use zip::{AesMode, CompressionMethod, System, ZipArchive, ZipWriter};
 
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::{
-    Cancellable, InputFile, InputItem, Inputs, ItemKind, Listed, MAX_REFUSALS, PASSWORD_CHECK_LEN,
-    ReadProblem,
+    Cancellable, InputFile, InputItem, Inputs, ItemKind, Listed, MAX_LINK_TARGET,
+    MAX_REFUSALS, PASSWORD_CHECK_LEN, ReadProblem, TargetBudget,
     add_symlink, collect_input_items, entry_refused, refusal,
     is_symlink_mode, make_entry,
     matches_selection, read_link_target, read_problem, reading_error, unix_seconds,
@@ -37,11 +37,15 @@ pub fn list_zip(
     let vol_set = resolve_volume_set(path)?;
     let mut archive = open_archive(Cancellable::new(MultiVolumeReader::open(&vol_set)?, cancel))?;
     let mut listed = Listed::default();
+    let mut budget = TargetBudget::new();
 
     for i in 0..archive.len() {
         cancel.check()?;
+        if !listed.takes_targets() {
+            budget.spend(u64::MAX);
+        }
         let opened = match archive.by_index(i) {
-            Ok(entry) => Some(known_target(entry)),
+            Ok(entry) => Some(known_target(entry, &mut budget)),
             Err(ZipError::UnsupportedArchive(_)) => None,
             Err(e) => return Err(zip_error(e)),
         };
@@ -49,7 +53,8 @@ pub fn list_zip(
         let target = match (opened, password) {
             (Some(target), _) => target,
             (None, Some(pw)) => {
-                known_target(archive.by_index_decrypt(i, pw.as_bytes()).map_err(zip_error)?)
+                let entry = archive.by_index_decrypt(i, pw.as_bytes()).map_err(zip_error)?;
+                known_target(entry, &mut budget)
             }
             // The central directory still holds the real size and method of an encrypted entry, so
             // the list and the free-space check show the true size.
@@ -64,7 +69,7 @@ pub fn list_zip(
         let Some(norm) = listed.path(&raw_name) else {
             continue;
         };
-        let link = is_symlink_mode(unix_mode(&entry)).then_some((LinkKind::Symbolic, target));
+        let link = is_link(&entry).then_some((LinkKind::Symbolic, target));
         let entry = make_entry(
             &norm,
             entry.is_dir(),
@@ -81,14 +86,34 @@ pub fn list_zip(
     listed.finish(&vol_set, ArchiveFormat::Zip)
 }
 
-/// Where a symbolic link leads. `None` for everything else, and if that cannot be read.
-fn known_target<R: Read>(entry: ZipFile<'_, R>) -> Option<String> {
-    // Far more than any target takes. What it unpacks to is limited too.
+/// Whether an entry is extracted as a symbolic link.
+fn is_link(entry: &ZipFileEntry<'_>) -> bool {
+    !entry.is_dir() && is_symlink_mode(unix_mode(entry))
+}
+
+/// Where a symbolic link leads. `None` for everything else, and if that cannot be read or would
+/// take too much of the `budget`.
+fn known_target<R: Read>(entry: ZipFile<'_, R>, budget: &mut TargetBudget) -> Option<String> {
+    // Far more than any target takes.
     const MAX_PACKED: u64 = 1 << 20;
-    if !is_symlink_mode(unix_mode(&entry.entry())) || entry.compressed_size() > MAX_PACKED {
+    let (packed, size) = (entry.compressed_size(), entry.size());
+    if !is_link(&entry.entry()) || packed > MAX_PACKED || size > MAX_LINK_TARGET as u64 {
         return None;
     }
-    read_link_target(entry).ok().flatten()
+    // What it costs to start, and at most if the sizes are wrong. The library stops after the stated
+    // size, but by then a decoder can have done more.
+    let (start, most) = match entry.compression() {
+        CompressionMethod::Stored | CompressionMethod::Deflated => (128, MAX_LINK_TARGET as u64),
+        _ => (4096, TargetBudget::SLOW_START),
+    };
+    if start + packed + size > budget.left() {
+        budget.spend(u64::MAX);
+        return None;
+    }
+    let target = budget.time(|| read_link_target(entry));
+    // Without an error, the end of the data was found where it should be, so no more was unpacked.
+    budget.spend(start + packed + if target.is_ok() { size } else { most });
+    target.ok().flatten()
 }
 
 /// Create a `.zip` (or split `.zip.001`..) archive with Rayon parallel file loading + optional AES-256 encryption.

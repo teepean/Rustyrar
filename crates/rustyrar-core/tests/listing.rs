@@ -350,6 +350,53 @@ fn a_zst_bomb_is_noticed() {
     assert!(zip_bomb_ratio(&listing).is_some_and(|ratio| ratio > 1000), "{listing:?}");
 }
 
+/// A frame of one segment, with its size in 8 bytes.
+fn zst_frame(size: u64, blocks: impl Iterator<Item = Vec<u8>>) -> Vec<u8> {
+    let mut frame = [&[0x28, 0xb5, 0x2f, 0xfd, 0xe0][..], &size.to_le_bytes()].concat();
+    let mut last = frame.len();
+    for block in blocks {
+        last = frame.len();
+        frame.extend(block);
+    }
+    frame[last] |= 1;
+    frame
+}
+
+/// `size` is what the header of the block says.
+fn zst_block(kind: u32, size: u32, data: &[u8]) -> Vec<u8> {
+    [&(kind << 1 | size << 3).to_le_bytes()[..3], data].concat()
+}
+
+#[test]
+fn a_large_zst_tells_its_size_too() {
+    let fx = Fixture::new();
+    const BLOCK: u32 = 128 << 10;
+    // One byte that is repeated.
+    let zeros = |count: u64| (0..count).map(|_| zst_block(1, BLOCK, &[0]));
+    for blocks in [24 << 10, 1 << 20] {
+        let size = blocks * u64::from(BLOCK);
+        let listing = list(&fx.write("a.zst", &zst_frame(size, zeros(blocks))));
+        assert_eq!((listing.entries[0].size, listing.sizes_incomplete), (size, false));
+        assert!(zip_bomb_ratio(&listing).is_some_and(|ratio| ratio > 30_000));
+    }
+}
+
+/// Then the size in the header is not certain, but still good enough for a warning.
+#[test]
+fn a_zst_with_too_many_blocks_can_be_a_bomb() {
+    let fx = Fixture::new();
+    // As compressed blocks, which are not looked into.
+    let blocks = || (0..70_000).map(|_| zst_block(2, 600, &[0; 600]));
+    for (size, is_bomb) in [(8 << 30, true), (50 << 20, false)] {
+        let listing = list(&fx.write("a.zst", &zst_frame(size, blocks())));
+        assert!(listing.entries[0].size_unknown && listing.sizes_incomplete);
+        assert_eq!(listing.entries[0].size, listing.archive_size);
+        assert_eq!(listing.total_uncompressed, listing.archive_size);
+        let expected = is_bomb.then_some(size / listing.archive_size);
+        assert_eq!(zip_bomb_ratio(&listing), expected);
+    }
+}
+
 #[test]
 fn a_rar_can_leave_a_size_open() {
     let fx = Fixture::new();
@@ -358,6 +405,11 @@ fn a_rar_can_leave_a_size_open() {
     assert!(!entry(&listing, "ok").size_unknown);
     assert!(entry(&listing, "open").size_unknown && listing.sizes_incomplete);
     assert_eq!(entry(&listing, "open").ratio, None);
+    // It has a huge number in its place, which says nothing about a bomb.
+    assert_eq!(zip_bomb_ratio(&listing), None);
+    let files = [RarFile { size: 1 << 40, ..rar_file("ok") }, files[1], files[1], files[1]];
+    let listing = list(&fx.write("t.rar", &rar(&files)));
+    assert_eq!(zip_bomb_ratio(&listing), Some((1 << 40) / listing.archive_size));
 }
 
 /// They are what the archive says, and nothing is reserved for them.
@@ -534,6 +586,145 @@ fn a_zip_tells_where_links_lead() {
     assert_eq!(link(&listing, "noise"), (SYMBOLIC, Some("elsewhere")));
 }
 
+/// A name, the method, the packed data, and the stated size and checksum of a link.
+#[cfg(unix)]
+type SharedLink<'a> = (String, u16, &'a [u8], u32, u32);
+
+/// A ZIP from Unix with only links. Links with the same data share it.
+#[cfg(unix)]
+fn zip_of_links(links: &[SharedLink<'_>]) -> Vec<u8> {
+    let (mut out, mut index) = (Vec::new(), Vec::new());
+    let mut starts = std::collections::HashMap::new();
+    for (name, method, data, size, crc) in links {
+        let numbers = |name: &str| {
+            let sizes = [crc.to_le_bytes(), (data.len() as u32).to_le_bytes(), size.to_le_bytes()];
+            let head = [&[20, 0, 0, 0][..], &method.to_le_bytes(), &[0, 0, 0x21, 0x50]].concat();
+            [head, sizes.concat(), (name.len() as u16).to_le_bytes().to_vec(), vec![0; 2]].concat()
+        };
+        let start = *starts.entry((data.as_ptr(), *size)).or_insert_with(|| {
+            let start = out.len() as u32;
+            out.extend([b"PK\x03\x04", &numbers("x")[..], b"x", data].concat());
+            start
+        });
+        let mode = 0o120_777u32 << 16;
+        index.extend([b"PK\x01\x02\x14\x03", &numbers(name)[..], &[0; 6]].concat());
+        index.extend([&mode.to_le_bytes()[..], &start.to_le_bytes(), name.as_bytes()].concat());
+    }
+    let count = (links.len() as u16).to_le_bytes();
+    let (len, start) = (index.len() as u32, out.len() as u32);
+    out.extend(index);
+    out.extend([&b"PK\x05\x06\0\0\0\0"[..], &count, &count].concat());
+    out.extend([&len.to_le_bytes()[..], &start.to_le_bytes(), &[0, 0]].concat());
+    out
+}
+
+/// The packed data of a ZIP entry with this content.
+#[cfg(unix)]
+fn packed(content: &[u8], method: zip::CompressionMethod) -> Vec<u8> {
+    use std::io::Read;
+    let options = SimpleFileOptions::default().compression_method(method);
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("a", options).unwrap();
+    zip.write_all(content).unwrap();
+    let mut zip = zip::ZipArchive::new(zip.finish().unwrap()).unwrap();
+    let mut data = Vec::new();
+    zip.by_index_raw(0).unwrap().read_to_end(&mut data).unwrap();
+    data
+}
+
+/// A few bytes can take much work, again and again if the entries share them.
+#[test]
+#[cfg(unix)]
+fn a_zip_is_not_unpacked_for_long_for_its_links() {
+    let fx = Fixture::new();
+    // To get the first byte of BZip2, a whole block of 900,000 bytes has to be unpacked.
+    let block = packed(&vec![7; 40_000_000], zip::CompressionMethod::Bzip2);
+    let small = |name: &str| (name.to_owned(), 0, &b"to"[..], 2, crc32fast::hash(b"to"));
+    for stated in [2, 60_000] {
+        let mut links = vec![small("first")];
+        links.extend((0..500).map(|i| (format!("bad{i}"), 12, &block[..], stated, 0)));
+        links.push(small("last"));
+        let listing = list(&fx.write("t.zip", &zip_of_links(&links)));
+        assert_eq!(listing.entries.len(), 502);
+        assert!(listing.entries.iter().all(|e| e.link_kind == SYMBOLIC));
+        assert_eq!(link(&listing, "first"), (SYMBOLIC, Some("to")));
+        assert_eq!(link(&listing, "last"), (SYMBOLIC, None), "{stated}");
+    }
+    // Those that cannot be a target cost nothing.
+    let mut links: Vec<_> =
+        (0..500).map(|i| (format!("bad{i}"), 12, &block[..], 900_000, 0)).collect();
+    links.push(small("last"));
+    let listing = list(&fx.write("t.zip", &zip_of_links(&links)));
+    assert_eq!(link(&listing, "last"), (SYMBOLIC, Some("to")));
+
+    // Once there are too many targets, none is read any more.
+    let long = vec![b'x'; 60_000];
+    let data = packed(&long, zip::CompressionMethod::Deflated);
+    let crc = crc32fast::hash(&long);
+    let mut links: Vec<_> = (0..400).map(|i| (format!("{i}"), 8, &data[..], 60_000, crc)).collect();
+    links.push(small("last"));
+    let listing = list(&fx.write("t.zip", &zip_of_links(&links)));
+    let known = listing.entries.iter().filter(|e| e.link_target.is_some()).count();
+    assert_eq!(known, (16 << 20) / 60_000);
+    assert_eq!(link(&listing, "last"), (SYMBOLIC, None));
+}
+
+#[test]
+#[cfg(unix)]
+fn a_zip_with_many_ordinary_links_has_all_targets() {
+    use zip::CompressionMethod::{Bzip2, Deflated, Lzma, Stored, Zstd};
+    let fx = Fixture::new();
+    for (method, count) in [(Stored, 30_000), (Deflated, 30_000), (Bzip2, 500), (Lzma, 500), (Zstd, 500)] {
+        let path = fx.path("t.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        let options = SimpleFileOptions::default().compression_method(method);
+        for i in 0..count {
+            zip.add_symlink(format!("{i}"), format!("../folder/{i}"), options).unwrap();
+        }
+        zip.finish().unwrap();
+        let listing = list(&path);
+        for (i, entry) in listing.entries.iter().enumerate() {
+            assert_eq!(entry.link_target, Some(format!("../folder/{i}")), "{method:?}");
+        }
+        assert_eq!(listing.entries.len(), count);
+    }
+}
+
+/// Its name ends like that of a folder, and it is extracted as one.
+#[test]
+#[cfg(unix)]
+fn a_folder_in_a_zip_is_no_link() {
+    let fx = Fixture::new();
+    let data = b"to";
+    let links = ["link", "folder/"].map(|name| (name.to_owned(), 0, &data[..], 2, crc32fast::hash(data)));
+    let archive = fx.write("t.zip", &zip_of_links(&links));
+    let listing = list(&archive);
+    assert_eq!(link(&listing, "link"), (SYMBOLIC, Some("to")));
+    assert!(entry(&listing, "folder").is_dir);
+    assert_eq!(link(&listing, "folder"), (None, None));
+    fx.extract(&archive, &["folder"]).unwrap();
+    assert!(fx.path("dest/folder").symlink_metadata().unwrap().is_dir());
+}
+
+#[test]
+#[cfg(unix)]
+fn a_7z_is_not_unpacked_for_long_for_small_blocks() {
+    let fx = Fixture::new();
+    let archive = fx.path("t.7z");
+    // As in a ZIP, each can take the work of a whole block, or fill a large memory.
+    for method in [sevenz_rust2::EncoderMethod::BZIP2, sevenz_rust2::EncoderMethod::PPMD] {
+        let mut writer = ArchiveWriter::create(&archive).unwrap();
+        writer.set_content_methods(vec![method.into()]);
+        for i in 0..100 {
+            writer.push_archive_entry(sevenz_link(&format!("link{i}")), Some(&b"to"[..])).unwrap();
+        }
+        writer.finish().unwrap();
+        let listing = list(&archive);
+        assert_eq!(link(&listing, "link0"), (SYMBOLIC, Some("to")));
+        assert_eq!(link(&listing, "link99"), (SYMBOLIC, None));
+    }
+}
+
 #[test]
 #[cfg(unix)]
 fn a_7z_tells_where_links_lead() {
@@ -691,12 +882,22 @@ fn only_so_many_unsafe_paths_are_kept() {
     assert_eq!(listing.unsafe_entries, names[..1000]);
     assert_eq!(listing.unsafe_entry_count, 1500);
 
-    // Long ones could fill the memory.
-    let mut long = tar_entry(b"././@LongLink", tar::EntryType::GNULongName, b"", &b"../".repeat(100_000));
-    long.extend(tar_file("cut"));
-    let listing = list(&fx.write("t.tar.gz", &gz(&tar_of(&vec![long; 100]))));
-    assert_eq!(listing.unsafe_entry_count, 100);
-    assert!((1..10).contains(&listing.unsafe_entries.len()), "{}", listing.unsafe_entries.len());
+    // Long ones could fill the memory, so only their start and end are kept.
+    let long = |name: String| {
+        let mut long = tar_entry(b"././@LongLink", tar::EntryType::GNULongName, b"", name.as_bytes());
+        long.extend(tar_file("cut"));
+        long
+    };
+    let mut entries = vec![long(format!("../{}/end", "ä".repeat(150_000))); 100];
+    entries.push(long(format!("../x{}/end", "ä".repeat(150_000))));
+    entries.push(tar_file("../short"));
+    let listing = list(&fx.write("t.tar.gz", &gz(&tar_of(&entries))));
+    assert_eq!((listing.unsafe_entries.len(), listing.unsafe_entry_count), (102, 102));
+    for path in &listing.unsafe_entries[..101] {
+        assert!(path.len() <= 1100 && path.starts_with("../"), "{path}");
+        assert!(path.contains("ä…ä") && path.ends_with("ä/end"), "{path}");
+    }
+    assert_eq!(listing.unsafe_entries[101], "../short");
 }
 
 /// The name of the only file comes from that of the archive.

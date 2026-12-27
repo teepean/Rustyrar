@@ -1,11 +1,12 @@
-use std::io::{self, BufReader, Read, Seek, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 use tar::Builder;
 use zstd::zstd_safe::{self, CCtx, CParameter, InBuffer, OutBuffer, SafeResult};
 
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::{
-    ArchiveData, Cancellable, InputFile, Inputs, Listed, collect_input_items, from_io,
+    ArchiveData, InputFile, Inputs, Listed, collect_input_items, from_io,
     make_entry, reading_error, tar_fmt::write_tar_items,
 };
 use crate::model::{
@@ -20,9 +21,13 @@ pub fn list_zst(path: &Path, cancel: &CancelToken) -> Result<ArchiveListing, Rus
     cancel.check()?;
     let vol_set = resolve_volume_set(path)?;
     let archive_size = vol_set.total_size;
-    let reader = Cancellable::new(MultiVolumeReader::open(&vol_set)?, cancel);
+    let reader = MultiVolumeReader::open(&vol_set)?;
     // If this fails, the listing is still good without the size.
-    let size = content_size(reader, archive_size).ok().flatten();
+    let (size, hint) = match content_size(reader, archive_size, cancel) {
+        Ok(ContentSize::Known(size)) => (Some(size), None),
+        Ok(ContentSize::Stated(size)) => (None, Some(size)),
+        Ok(ContentSize::Unknown) | Err(_) => (None, None),
+    };
     cancel.check()?;
     let mut listed = Listed::default();
     if let Some(name) = listed.path(&zst_inner_name(&vol_set.logical_archive_path)) {
@@ -38,43 +43,85 @@ pub fn list_zst(path: &Path, cancel: &CancelToken) -> Result<ArchiveListing, Rus
         )?;
         listed.push(entry, size.is_none(), None);
     }
-    listed.finish(&vol_set, ArchiveFormat::Zst)
+    Ok(ArchiveListing { size_hint: hint, ..listed.finish(&vol_set, ArchiveFormat::Zst)? })
 }
 
 /// The largest content of a block.
 const MAX_BLOCK: u64 = 128 * 1024;
 
-/// The size of the content of a file with `len` bytes, from the headers of its frames. `None` if a
+/// What the headers of a file tell about its content.
+enum ContentSize {
+    Known(u64),
+    /// This was stated, but not everything could be looked at.
+    Stated(u64),
+    Unknown,
+}
+
+/// The most time for the walk through a file. Mostly the number of reads is the limit.
+const MAX_TIME: Duration = Duration::from_secs(10);
+/// How often the disk is read. One read can have many small blocks, and for large ones this is
+/// enough for content of 8 GB.
+const MAX_READS: u32 = 1 << 16;
+
+/// Counts the reads, and the time for them.
+struct Counted<R> {
+    inner: R,
+    reads: u32,
+    time: Duration,
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let started = Instant::now();
+        let result = self.inner.read(buf);
+        self.reads += 1;
+        self.time += started.elapsed();
+        result
+    }
+}
+
+impl<R: Seek> Seek for Counted<R> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(to)
+    }
+}
+
+/// The size of the content of a file with `len` bytes, from the headers of its frames. `Unknown` if a
 /// frame does not tell it, or tells a size that its blocks cannot have.
 ///
 /// The header has no checksum of its own, and more frames can follow. So this goes through the
 /// headers of all blocks, without the data between them.
-fn content_size(reader: impl Read + Seek, len: u64) -> io::Result<Option<u64>> {
+fn content_size(
+    reader: impl Read + Seek,
+    len: u64,
+    cancel: &CancelToken,
+) -> io::Result<ContentSize> {
     const SKIPPABLE: [u8; 3] = [0x2a, 0x4d, 0x18];
-    // Each takes a read on the disk. This is enough for content of 2 GB.
-    const MAX_BLOCKS: u32 = 1 << 14;
 
+    let reader = Counted { inner: reader, reads: 0, time: Duration::ZERO };
     // Little is needed at each place.
     let mut reader = BufReader::with_capacity(512, reader);
+    let is_too_much = |reader: &BufReader<Counted<_>>| {
+        reader.get_ref().reads > MAX_READS || reader.get_ref().time > MAX_TIME
+    };
     let mut size = 0u64;
     let mut position = 0u64;
-    let mut blocks = 0;
     // At least one frame.
     while position < len || position == 0 {
+        cancel.check().map_err(io::Error::other)?;
+        if is_too_much(&reader) {
+            return Ok(ContentSize::Stated(size));
+        }
         let magic: [u8; 4] = read_array(&mut reader)?;
         position += 4;
         if magic[0] & 0xf0 == 0x50 && magic[1..] == SKIPPABLE {
             let count = u32::from_le_bytes(read_array(&mut reader)?);
             reader.seek_relative(count.into())?;
             position += 4 + u64::from(count);
-            blocks += 1;
-            if blocks > MAX_BLOCKS {
-                return Ok(None);
-            }
             continue;
         }
         if magic != [0x28, 0xb5, 0x2f, 0xfd] {
-            return Ok(None);
+            return Ok(ContentSize::Unknown);
         }
         let [descriptor] = read_array(&mut reader)?;
         let is_single_segment = descriptor & 0x20 != 0;
@@ -86,7 +133,7 @@ fn content_size(reader: impl Read + Seek, len: u64) -> io::Result<Option<u64>> {
             flag => 1 << flag,
         };
         if is_reserved || size_len == 0 {
-            return Ok(None);
+            return Ok(ContentSize::Unknown);
         }
         let skipped = dictionary_id + usize::from(!is_single_segment);
         let mut fields = [0; 5 + 8];
@@ -94,15 +141,15 @@ fn content_size(reader: impl Read + Seek, len: u64) -> io::Result<Option<u64>> {
         let mut number = [0; 8];
         number[..size_len].copy_from_slice(&fields[skipped..skipped + size_len]);
         // With two bytes the count starts at 256.
-        let told = u64::from_le_bytes(number).checked_add(if size_len == 2 { 256 } else { 0 });
+        let told = u64::from_le_bytes(number).saturating_add(if size_len == 2 { 256 } else { 0 });
         position += (1 + skipped + size_len) as u64;
 
         // What the blocks can unpack to.
         let (mut least, mut most) = (0u64, 0u64);
         loop {
-            blocks += 1;
-            if blocks > MAX_BLOCKS {
-                return Ok(None);
+            cancel.check().map_err(io::Error::other)?;
+            if is_too_much(&reader) {
+                return Ok(ContentSize::Stated(size.saturating_add(told)));
             }
             let [a, b, c] = read_array(&mut reader)?;
             let header = u32::from_le_bytes([a, b, c, 0]);
@@ -117,7 +164,7 @@ fn content_size(reader: impl Read + Seek, len: u64) -> io::Result<Option<u64>> {
                     most += MAX_BLOCK;
                     count
                 }
-                _ => return Ok(None),
+                _ => return Ok(ContentSize::Unknown),
             };
             reader.seek_relative(stored as i64)?;
             position += 3 + stored;
@@ -129,13 +176,13 @@ fn content_size(reader: impl Read + Seek, len: u64) -> io::Result<Option<u64>> {
             reader.seek_relative(4)?;
             position += 4;
         }
-        match told.filter(|told| (least..=most).contains(told)) {
-            Some(told) => size += told,
-            None => return Ok(None),
+        if !(least..=most).contains(&told) {
+            return Ok(ContentSize::Unknown);
         }
+        size += told;
     }
     // It is possible to go beyond the end without noticing it.
-    Ok((position == len).then_some(size))
+    Ok(if position == len { ContentSize::Known(size) } else { ContentSize::Unknown })
 }
 
 fn read_array<const N: usize>(reader: &mut impl Read) -> io::Result<[u8; N]> {

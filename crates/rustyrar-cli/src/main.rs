@@ -228,6 +228,11 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
             json,
         } => {
             let listing = list_archive(&archive, password.as_deref())?;
+            match listing.unsafe_entry_count {
+                0 => {}
+                1 => eprintln!("note: 1 entry with an unsafe path is not listed"),
+                count => eprintln!("note: {count} entries with unsafe paths are not listed"),
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&listing)?);
             } else {
@@ -333,9 +338,14 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
             if !allow_large {
                 if let Ok(listing) = list_archive(&archive, password.as_deref()) {
                     if let Some(ratio) = zip_bomb_ratio(&listing) {
+                        // Without an exact size, it is only about so much.
+                        let size = match listing.sizes_incomplete {
+                            true => ratio.saturating_mul(listing.archive_size),
+                            false => listing.total_uncompressed,
+                        };
                         return Err(format!(
                             "Possible zip bomb: compression ratio {}:{} ({} uncompressed). Use --allow-large to proceed.",
-                            ratio, 1, human_bytes(listing.total_uncompressed)
+                            ratio, 1, human_bytes(size)
                         )
                         .into());
                     }

@@ -4157,6 +4157,7 @@ mod zip_bomb_tests {
             sizes_incomplete: false,
             unsafe_entries: Vec::new(),
             unsafe_entry_count: 0,
+            size_hint: None,
         }
     }
 

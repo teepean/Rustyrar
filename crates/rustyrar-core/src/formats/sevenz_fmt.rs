@@ -9,7 +9,6 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use crate::{RustyRarError, THREAD_NAME};
 use crate::extract_out::{EntryMeta, Extractor};
@@ -18,7 +17,7 @@ use crate::formats::sevenz_plan::{
 };
 use crate::formats::{
     Cancellable, InputFile, InputItem, Inputs, ItemKind, Listed, MAX_REFUSALS, PASSWORD_CHECK_LEN,
-    ReadProblem,
+    ReadProblem, TargetBudget,
     add_symlink, collect_input_items, refusal,
     format_unix_timestamp, from_windows_time,
     is_symlink_mode, make_entry, matches_selection, read_link_target, read_problem, unix_seconds,
@@ -317,36 +316,37 @@ impl<R: Read + Seek> Reader<R> {
         &mut self,
         cancel: &CancelToken,
     ) -> Result<HashMap<usize, String>, RustyRarError> {
-        /// How much may be unpacked in all. That takes a fraction of a second.
-        const BUDGET: u64 = 32 << 20;
         /// What it costs to start with a block.
         const START: u64 = 8 << 10;
-        /// For slow disks, and for a strange archive where each block needs a new key, which is slow
-        /// to make.
-        const MAX_TIME: Duration = Duration::from_secs(2);
 
-        let started = Instant::now();
         let mut targets = HashMap::new();
-        let mut budget = BUDGET;
+        let mut budget = TargetBudget::new();
         for index in 0..self.archive.blocks.len() {
             cancel.check()?;
-            if started.elapsed() > MAX_TIME {
-                break;
-            }
             let entries = self.block_entries(index);
             let Some(first_link) = entries.iter().position(is_link) else {
                 continue;
             };
-            let is_encrypted = is_encrypted(&self.archive.blocks[index]);
+            let block = &self.archive.blocks[index];
+            let is_encrypted = is_encrypted(block);
             if is_encrypted && self.password.is_empty() {
                 continue;
             }
-            // Go as far as the budget allows.
             let mut cost = START;
+            for (i, coder) in block.coders.iter().enumerate() {
+                let method = coder.encoder_method_id();
+                if method == EncoderMethod::ID_BZIP2 || method == EncoderMethod::ID_PPMD {
+                    cost = cost.saturating_add(TargetBudget::SLOW_START);
+                }
+                // A coder can give the next one more than comes out at the end.
+                let size = block.get_unpack_size_at_index(i);
+                cost = cost.saturating_add(size.saturating_sub(block.get_unpack_size()));
+            }
+            // Go as far as the budget allows.
             let mut last = None;
             for (position, entry) in entries.iter().enumerate() {
                 cost = cost.saturating_add(entry.size);
-                if cost > budget {
+                if cost > budget.left() {
                     break;
                 }
                 if is_link(entry) {
@@ -356,10 +356,10 @@ impl<R: Read + Seek> Reader<R> {
             let Some((last, cost)) = last else {
                 continue;
             };
-            budget -= cost;
+            budget.spend(cost);
             let first = self.archive.stream_map.block_first_file_index[index];
             // What was read before a failure is still good, as each entry has its own checksum.
-            let _ = self.read_block(index, first_link, |position, entry, data| {
+            let _ = budget.time(|| self.read_block(index, first_link, |position, entry, data| {
                 if is_link(entry) {
                     let target = read_link_target(&mut *data).map_err(EachError::Reading)?;
                     // Without a checksum, a wrong password would give any text.
@@ -369,7 +369,7 @@ impl<R: Read + Seek> Reader<R> {
                 }
                 skip(data, cancel)?;
                 Ok(position < last)
-            });
+            }));
         }
         cancel.check()?;
         Ok(targets)

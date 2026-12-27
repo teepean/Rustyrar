@@ -215,13 +215,17 @@ pub struct ArchiveListing {
     pub has_encrypted_entries: bool,
     pub entries: Vec<ArchiveEntry>,
     /// The paths of entries that are not in `entries`, because they lead outside of the destination.
-    /// Extracting the archive is refused because of them. They are as the archive has them, and only
-    /// the first 1,000, or fewer if they are very long.
+    /// Extracting the archive is refused because of them. They are as the archive has them, but only
+    /// the first 1,000, and one of more than 1,024 bytes has "…" instead of its middle.
     #[serde(default)]
     pub unsafe_entries: Vec<String>,
     /// How many of those there are in all.
     #[serde(default)]
     pub unsafe_entry_count: usize,
+    /// How much the archive says that it unpacks to, if that could not be confirmed. Only for
+    /// `zip_bomb_ratio`.
+    #[serde(skip)]
+    pub size_hint: Option<u64>,
 }
 
 /// Options for creating a new archive.

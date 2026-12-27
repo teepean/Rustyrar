@@ -61,11 +61,19 @@ fn list(
     hint_at_lost_volume(result, &volumes)
 }
 
-/// Returns the compression ratio if the listing looks like a zip bomb.
+/// Returns the compression ratio if the listing looks like a zip bomb. What has an unknown size does
+/// not count.
 pub fn zip_bomb_ratio(listing: &ArchiveListing) -> Option<u64> {
     let archive_size = listing.archive_size.max(1);
-    let ratio = listing.total_uncompressed / archive_size;
-    if ratio >= 100 && listing.total_uncompressed >= 100 * 1024 * 1024 {
+    let known = if listing.sizes_incomplete {
+        let files = listing.entries.iter().filter(|e| !e.is_dir && !e.size_unknown);
+        files.fold(0u64, |sum, e| sum.saturating_add(e.size))
+    } else {
+        listing.total_uncompressed
+    };
+    let size = known.saturating_add(listing.size_hint.unwrap_or(0));
+    let ratio = size / archive_size;
+    if ratio >= 100 && size >= 100 * 1024 * 1024 {
         Some(ratio)
     } else {
         None
@@ -423,6 +431,7 @@ mod zip_bomb_tests {
             sizes_incomplete: false,
             unsafe_entries: Vec::new(),
             unsafe_entry_count: 0,
+            size_hint: None,
         }
     }
 

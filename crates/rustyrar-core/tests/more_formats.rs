@@ -1553,6 +1553,11 @@ fn an_xz_tells_its_size_in_its_index() {
     assert_eq!(size_of(&[&one[..], &[0; 8], &one, &[0; 4]].concat()), Some(2 * size));
     assert_eq!(size_of(&fx.compress(ArchiveFormat::Xz, b"")), Some(0));
 
+    // More zeros than one read takes, and more than are accepted.
+    let zeros = vec![0; 1_000_000];
+    assert_eq!(size_of(&[&one[..], &zeros, &one, &zeros].concat()), Some(2 * size));
+    assert_eq!(size_of(&[&one[..], &vec![0; 20 << 20]].concat()), None);
+
     // This file is from another program, and has two streams.
     let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/two-streams.xz");
     let real = fx.test(&sample).unwrap().bytes_verified;

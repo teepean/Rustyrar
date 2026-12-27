@@ -575,6 +575,7 @@ mod tests {
             sizes_incomplete: false,
             unsafe_entries: Vec::new(),
             unsafe_entry_count: 0,
+            size_hint: None,
         };
         let zip_bomb_ratio = zip_bomb_ratio(&listing);
         let text = reply(ListReply { listing, zip_bomb_ratio }).ok().unwrap();

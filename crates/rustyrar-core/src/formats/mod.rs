@@ -18,7 +18,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use walkdir::WalkDir;
 
 use crate::extract_out::Extractor;
@@ -545,14 +545,55 @@ pub fn build_listing_from_volumes(
         sizes_incomplete,
         unsafe_entries: Vec::new(),
         unsafe_entry_count: 0,
+        size_hint: None,
     })
 }
 
 /// Longer than any system allows for the target of a link.
-const MAX_LINK_TARGET: usize = 64 * 1024;
+pub(crate) const MAX_LINK_TARGET: usize = 64 * 1024;
 
 /// What kind of link an entry is, and where it leads, if that is known.
 pub(crate) type Link = (LinkKind, Option<String>);
+
+/// What may still be spent in one listing on link targets that are stored as content. An archive can
+/// make each of them expensive, also with entries that share their data.
+pub(crate) struct TargetBudget {
+    /// In bytes, about as many as are unpacked. Mostly this decides, so that the result is always the
+    /// same.
+    work: u64,
+    /// Only for slow disks and strange archives.
+    time: Duration,
+}
+
+impl TargetBudget {
+    /// This much work takes a fraction of a second.
+    const WORK: u64 = 32 << 20;
+    const TIME: Duration = Duration::from_secs(10);
+    /// What some decoders do to give even one byte: BZip2 unpacks a block of up to 900,000 bytes, and
+    /// PPMd fills its memory, for which the archive names the size.
+    pub const SLOW_START: u64 = 1 << 20;
+
+    pub fn new() -> Self {
+        Self { work: Self::WORK, time: Self::TIME }
+    }
+
+    /// How much work can still be done.
+    pub fn left(&self) -> u64 {
+        if self.time.is_zero() { 0 } else { self.work }
+    }
+
+    pub fn spend(&mut self, work: u64) {
+        self.work = self.work.saturating_sub(work);
+    }
+
+    /// Do something, and count the time that it takes.
+    pub fn time<T>(&mut self, work: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let result = work();
+        self.time = self.time.saturating_sub(started.elapsed());
+        result
+    }
+}
 
 /// Collects the entries of a listing, and apart from them the unsafe paths.
 #[derive(Default)]
@@ -560,10 +601,10 @@ pub(crate) struct Listed {
     entries: Vec<ArchiveEntry>,
     unsafe_entries: Vec<String>,
     unsafe_entry_count: usize,
-    /// The length of all texts in `unsafe_entries`.
-    unsafe_len: usize,
     /// The length of all link targets.
     targets_len: usize,
+    /// Whether they have become too long together. Then all others are left out.
+    has_all_targets: bool,
 }
 
 impl Listed {
@@ -571,21 +612,19 @@ impl Listed {
     /// which is noted.
     pub fn path(&mut self, raw: &str) -> Option<String> {
         const MAX_PATHS: usize = 1000;
-        // Not much for paths, but one in a compressed TAR can have any length.
-        const MAX_LEN: usize = 1 << 20;
         if let Ok(path) = normalize_archive_entry_path(raw) {
             return Some(path).filter(|path| !path.is_empty());
         }
-        // Once one is left out, all after it are too.
-        if self.unsafe_entry_count < MAX_PATHS
-            && self.unsafe_entries.len() == self.unsafe_entry_count
-            && self.unsafe_len + raw.len() <= MAX_LEN
-        {
-            self.unsafe_len += raw.len();
-            self.unsafe_entries.push(raw.to_owned());
+        if self.unsafe_entries.len() < MAX_PATHS {
+            self.unsafe_entries.push(shortened(raw));
         }
         self.unsafe_entry_count += 1;
         None
+    }
+
+    /// Whether the target of another link would be kept.
+    pub fn takes_targets(&self) -> bool {
+        !self.has_all_targets
     }
 
     pub fn push(&mut self, mut entry: ArchiveEntry, size_unknown: bool, link: Option<Link>) {
@@ -597,13 +636,14 @@ impl Listed {
         }
         if let Some((kind, target)) = link {
             entry.link_kind = Some(kind);
-            entry.link_target = target.filter(|target| {
-                let is_kept = !target.is_empty()
-                    && target.len() <= MAX_LINK_TARGET
-                    && self.targets_len + target.len() <= MAX_TARGETS;
-                self.targets_len += if is_kept { target.len() } else { 0 };
-                is_kept
-            });
+            let target = target.filter(|to| !to.is_empty() && to.len() <= MAX_LINK_TARGET);
+            if let Some(target) = target {
+                self.has_all_targets |= self.targets_len + target.len() > MAX_TARGETS;
+                if self.takes_targets() {
+                    self.targets_len += target.len();
+                    entry.link_target = Some(target);
+                }
+            }
         }
         self.entries.push(entry);
     }
@@ -619,6 +659,18 @@ impl Listed {
             ..build_listing_from_volumes(vol_set, format, self.entries)?
         })
     }
+}
+
+/// A path to show. A very long one, which a TAR can have, loses its middle.
+fn shortened(path: &str) -> String {
+    /// How much is kept at each end.
+    const PART: usize = 512;
+    if path.len() <= 2 * PART {
+        return path.to_owned();
+    }
+    let start = path.floor_char_boundary(PART);
+    let end = path.ceil_char_boundary(path.len() - PART);
+    format!("{}…{}", &path[..start], &path[end..])
 }
 
 /// Check if an entry path matches any selected entry or folder prefix.

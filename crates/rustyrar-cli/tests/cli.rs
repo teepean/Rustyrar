@@ -87,3 +87,43 @@ fn the_help_names_every_format_to_extract() {
         assert!(is_named || help.contains(&format!("({format},")), "{format}: {help}");
     }
 }
+
+/// A TAR with empty files.
+fn tar_of(names: &[&str]) -> Vec<u8> {
+    let mut tar = Vec::new();
+    for name in names {
+        let mut header = [0; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..107].copy_from_slice(b"0000644");
+        header[124..135].copy_from_slice(b"00000000000");
+        header[136..147].copy_from_slice(b"00000000000");
+        header[148..156].fill(b' ');
+        header[156] = b'0';
+        header[257..265].copy_from_slice(b"ustar\x0000");
+        let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+        header[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+        tar.extend(header);
+    }
+    tar.resize(tar.len() + 1024, 0);
+    tar
+}
+
+#[test]
+fn a_list_tells_how_many_entries_are_left_out() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    for (names, note) in [
+        (&["ok"][..], ""),
+        (&["ok", "../a"], "note: 1 entry with an unsafe path is not listed\n"),
+        (&["ok", "../a", "/b"], "note: 2 entries with unsafe paths are not listed\n"),
+    ] {
+        fs::write(dir.join("t.tar"), tar_of(names)).unwrap();
+        for args in [&["list", "t.tar"][..], &["list", "t.tar", "--json"]] {
+            let out = run(dir, args);
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(String::from_utf8(out.stderr).unwrap(), note);
+            let printed = String::from_utf8(out.stdout).unwrap();
+            assert!(printed.contains("ok") && !printed.contains("note: "), "{printed}");
+        }
+    }
+}
