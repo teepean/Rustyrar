@@ -86,7 +86,7 @@ private func withoutLeadingDots(_ name: String) -> String {
 
 /// `directory/name`, or with " 2", " 3" and so on before the extension if that exists.
 public func uniqueURL(in directory: URL, name: String, exists: (URL) -> Bool) -> URL {
-    var url = directory.appendingPathComponent(name)
+    var url = directory.appending(exactName: name)
     guard exists(url) else { return url }
 
     let lower = name.lowercased()
@@ -99,7 +99,7 @@ public func uniqueURL(in directory: URL, name: String, exists: (URL) -> Bool) ->
 
     var number = 2
     repeat {
-        url = directory.appendingPathComponent("\(stem) \(number)\(suffix)")
+        url = directory.appending(exactName: "\(stem) \(number)\(suffix)")
         number += 1
     } while exists(url)
     return url

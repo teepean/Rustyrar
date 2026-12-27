@@ -1,0 +1,380 @@
+import FinderShared
+import Foundation
+
+/// Does one job at a time and asks the user what it needs to know.
+@MainActor public final class JobQueue: ObservableObject {
+    public enum State: Equatable, Sendable {
+        case waiting, running, paused
+        /// With a text for the user, as in `failed`.
+        case done(String)
+        case failed(String)
+        case cancelled
+
+        public var isFinished: Bool {
+            switch self {
+            case .waiting, .running, .paused: return false
+            case .done, .failed, .cancelled: return true
+            }
+        }
+    }
+
+    /// Older finished jobs are forgotten.
+    static let finishedLimit = 100
+    /// Extracting more than this is confirmed first.
+    private static let large: UInt64 = 10_000_000_000
+
+    @Published public private(set) var jobs: [Job] = []
+    /// Without one, a job that has a question is cancelled.
+    public weak var prompter: JobPrompter?
+
+    private let engine: ArchiveEngine
+    private let email: @MainActor (OperationSummary) -> Void
+    private let freeSpace: @Sendable (URL) -> UInt64?
+    private var running: Running?
+
+    /// The job that has started and not ended.
+    @MainActor private final class Running {
+        let id: Job.ID
+        let engineJob = EngineJob()
+        var task: Task<Void, Never>?
+        var isCancelled = false
+        var dismissQuestion: (() -> Void)?
+        var choiceForAll: ConflictChoice?
+
+        init(id: Job.ID) { self.id = id }
+    }
+
+    /// `email` gets each new archive that is to be emailed.
+    public convenience init(engine: ArchiveEngine, email: @escaping @MainActor (OperationSummary) -> Void = { _ in }) {
+        self.init(engine: engine, email: email, freeSpace: { RustyRARKit.freeSpace(at: $0) })
+    }
+
+    init(engine: ArchiveEngine, email: @escaping @MainActor (OperationSummary) -> Void,
+         freeSpace: @escaping @Sendable (URL) -> UInt64?) {
+        self.engine = engine
+        self.email = email
+        self.freeSpace = freeSpace
+    }
+
+    // ---- The queue ----
+
+    @discardableResult
+    public func add(_ work: JobWork) -> Job.ID {
+        let job = Job(work: work)
+        jobs.append(job)
+        startNext()
+        return job.id
+    }
+
+    /// Only a job that runs can be paused.
+    public func pause(_ id: Job.ID) { setPaused(id, true) }
+    public func resume(_ id: Job.ID) { setPaused(id, false) }
+
+    private func setPaused(_ id: Job.ID, _ paused: Bool) {
+        guard let running, running.id == id, !running.isCancelled else { return }
+        running.engineJob.setPaused(paused)
+        change(id) { $0.state = paused ? .paused : .running }
+    }
+
+    /// A job that runs is `cancelled` only when the engine has ended and cleaned up.
+    public func cancel(_ id: Job.ID) {
+        if let running, running.id == id {
+            cancel(running)
+        } else {
+            change(id) { if $0.state == .waiting { $0.state = .cancelled } }
+            forgetOld()
+        }
+    }
+
+    /// Returns when the engine has really ended.
+    public func cancelAll() async {
+        // Again if a job was added in the meantime.
+        while true {
+            for index in jobs.indices where jobs[index].state == .waiting {
+                jobs[index].state = .cancelled
+            }
+            forgetOld()
+            guard let running else { return }
+            cancel(running)
+            await running.task?.value
+        }
+    }
+
+    private func cancel(_ running: Running) {
+        running.isCancelled = true
+        // First the engine, so that it knows when the question returns.
+        running.engineJob.cancel()
+        running.task?.cancel()
+        running.dismissQuestion?()
+    }
+
+    private func change(_ id: Job.ID, _ change: (inout Job) -> Void) {
+        if let index = jobs.lastIndex(where: { $0.id == id }) { change(&jobs[index]) }
+    }
+
+    private func forgetOld() {
+        var extra = jobs.filter(\.state.isFinished).count - Self.finishedLimit
+        guard extra > 0 else { return }
+        jobs.removeAll { job in
+            guard extra > 0, job.state.isFinished else { return false }
+            extra -= 1
+            return true
+        }
+    }
+
+    private func startNext() {
+        guard running == nil, let index = jobs.firstIndex(where: { $0.state == .waiting }) else { return }
+        jobs[index].state = .running
+        let next = Running(id: jobs[index].id)
+        let work = jobs[index].work
+        running = next
+        next.task = Task { await run(work, next) }
+    }
+
+    private func run(_ work: JobWork, _ running: Running) async {
+        do {
+            let result = try await perform(work, running)
+            change(running.id) { job in
+                job.result = result
+                job.skipped = result.summary?.skipped ?? []
+                job.state = .done(result.userText)
+            }
+            if case .create(_, thenEmail: true) = work, let summary = result.summary, !running.isCancelled {
+                email(summary)
+            }
+        } catch {
+            let isCancelled = running.isCancelled || error is CancellationError || (error as? EngineError)?.code == "cancelled"
+            change(running.id) { $0.state = isCancelled ? .cancelled : .failed(error.localizedDescription) }
+        }
+        self.running = nil
+        forgetOld()
+        startNext()
+    }
+
+    // ---- The work ----
+
+    private func perform(_ work: JobWork, _ running: Running) async throws -> JobResult {
+        let id = running.id
+        let progress: @Sendable (ProgressEvent) -> Void = { [weak self] event in
+            // In order, unlike new tasks.
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.show(event, id) }
+            }
+        }
+        switch work {
+        case .extract(let request):
+            try await check([request.archivePath], running)
+            return .extracted(try await extract(request, running, progress))
+        case .create(let request, _):
+            try await check(request.inputs, running)
+            return .created(try await create(request, running, progress))
+        case .test(let archive):
+            try await check([archive], running)
+            var password: String?
+            let summary = try await withPassword(&password, archive, running) { [engine] password in
+                try await engine.test(archive, password: password, job: running.engineJob, progress: progress)
+            }
+            guard summary.ok else { throw EngineError(code: "damaged", message: "") }
+            return .tested(summary)
+        case .checksum(let files, let kinds):
+            try await check(files, running)
+            return .checksums(try await engine.checksum(files, kinds: kinds, job: running.engineJob, progress: progress))
+        }
+    }
+
+    private func show(_ event: ProgressEvent, _ id: Job.ID) {
+        guard running?.id == id else { return }
+        change(id) { $0.progress = event }
+    }
+
+    private func check(_ files: [URL], _ running: Running) async throws {
+        if let missing = try await onDisk({ firstMissing(of: files) }) { throw JobFailure(text: missingText(missing)) }
+        try stopIfCancelled(running)
+    }
+
+    private func stopIfCancelled(_ running: Running) throws {
+        if running.isCancelled { throw CancellationError() }
+    }
+
+    private func extract(_ request: ExtractRequest, _ running: Running,
+                         _ progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> OperationSummary {
+        var request = request
+        let archive = request.archivePath
+        let listing = try await withPassword(&request.password, archive, running) { [engine] password in
+            try await engine.list(archive, password: password)
+        }
+        try stopIfCancelled(running)
+
+        let destination = try engine.destination(of: archive, target: request.target)
+        let folder = try await writableFolder(destination, running) { [target = request.target] chosen in
+            target == .toFolder ? chosen.appending(exactName: destination.lastPathComponent) : chosen
+        }
+        if folder != destination { request.target = .custom(folder) }
+
+        let free = try await onDisk { [freeSpace] in freeSpace(folder) }
+        if let warning = warning(for: listing, selected: request.selectedEntries, free: free) {
+            guard try await ask(running, { await $0.confirmLarge(warning) }) else { throw CancellationError() }
+        }
+
+        let overwrite = request.overwrite
+        let conflict: @Sendable (URL) -> ConflictChoice = { [weak self] file in
+            if overwrite { return .replace }
+            // The engine's thread waits here. `cancel` ends the question, so this always returns.
+            let answer = Answer()
+            Task { @MainActor in
+                answer.choice = await self?.choice(for: file, running) ?? .skip
+                answer.given.signal()
+            }
+            answer.given.wait()
+            return answer.choice
+        }
+        return try await withPassword(&request.password, archive, running) { [engine, request] password in
+            var request = request
+            request.password = password
+            return try await engine.extract(request, job: running.engineJob, progress: progress, conflict: conflict)
+        }
+    }
+
+    private func create(_ request: CreateRequest, _ running: Running,
+                        _ progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> OperationSummary {
+        var request = request
+        let name = request.outputPath.lastPathComponent
+        let folder = try await writableFolder(request.outputPath.deletingLastPathComponent(), running) { $0 }
+        let split = request.volumeSize != nil
+        let output = try await onDisk { try ReservedOutput(folder.appending(exactName: name), split: split) }
+        do {
+            try stopIfCancelled(running)
+            request.outputPath = output.url
+            return try await engine.create(request, job: running.engineJob, progress: progress)
+        } catch {
+            try await onDisk { output.release() }
+            throw error
+        }
+    }
+
+    /// The folder itself, or what `resolve` makes of the one that the user chooses instead.
+    private func writableFolder(_ folder: URL, _ running: Running, _ resolve: (URL) -> URL) async throws -> URL {
+        var folder = folder
+        while let reason = try await onDisk({ [folder] in problem(withFolder: folder) }) {
+            guard let chosen = try await ask(running, { [folder] in await $0.destination(insteadOf: folder, reason: reason) })
+            else { throw CancellationError() }
+            folder = resolve(chosen)
+        }
+        try stopIfCancelled(running)
+        return folder
+    }
+
+    private func warning(for listing: ArchiveListing, selected: [String], free: UInt64?) -> ExtractWarning? {
+        var needed = listing.totalUncompressed
+        var bomb = listing.zipBombRatio
+        if !selected.isEmpty {
+            let selected = Set(selected)
+            needed = listing.entries.reduce(0) { sum, entry in
+                guard isSelected(entry.path, selected) else { return sum }
+                let (total, overflow) = sum.addingReportingOverflow(entry.size)
+                return overflow ? .max : total
+            }
+            // The engine warns from this size.
+            if needed < 100 << 20 { bomb = nil }
+        }
+        if let bomb { return .zipBomb(ratio: bomb) }
+        if let free, needed > free { return .lowSpace(needed: needed, free: free) }
+        return needed > Self.large ? .large(bytes: needed) : nil
+    }
+
+    /// Whether the entry or a folder that it is in was selected.
+    private func isSelected(_ path: String, _ selected: Set<String>) -> Bool {
+        var path = Substring(path)
+        while !selected.contains(String(path)) {
+            guard let slash = path.lastIndex(of: "/") else { return false }
+            path = path[..<slash]
+        }
+        return true
+    }
+
+    // ---- Questions ----
+
+    /// Does `work`, and asks for the password until it is right or the user gives up.
+    private func withPassword<Value>(_ password: inout String?, _ archive: URL, _ running: Running,
+                                     _ work: (String?) async throws -> Value) async throws -> Value {
+        while true {
+            do {
+                return try await work(password)
+            } catch let error as EngineError where ["password_required", "invalid_password"].contains(error.code) {
+                let wrong = error.code == "invalid_password"
+                guard let answer = try await ask(running, { await $0.password(for: archive, wrong: wrong) })
+                else { throw CancellationError() }
+                password = answer
+            }
+        }
+    }
+
+    private func choice(for file: URL, _ running: Running) async -> ConflictChoice {
+        if let choice = running.choiceForAll { return choice }
+        guard let (choice, applyToAll) = try? await ask(running, { await $0.conflict(file) }) else {
+            // Nobody answered, so nothing may be left out silently.
+            cancel(running)
+            return .skip
+        }
+        if applyToAll { running.choiceForAll = choice }
+        return choice
+    }
+
+    /// Asks the user. Throws `CancellationError` as soon as the job is cancelled, even if the
+    /// prompter never returns.
+    private func ask<Value>(_ running: Running, _ question: @escaping @MainActor (JobPrompter) async -> Value) async throws -> Value {
+        guard let prompter, !running.isCancelled else { throw CancellationError() }
+        defer { running.dismissQuestion = nil }
+        return try await withCheckedThrowingContinuation { continuation in
+            // All of this is on the main actor, so only one of the two can be first.
+            var open: CheckedContinuation<Value, Error>? = continuation
+            let asking = Task { @MainActor in
+                let answer = await question(prompter)
+                open?.resume(returning: answer)
+                open = nil
+            }
+            running.dismissQuestion = {
+                asking.cancel()
+                open?.resume(throwing: CancellationError())
+                open = nil
+            }
+        }
+    }
+}
+
+/// Carries an answer from the main actor to a thread that waits for it.
+private final class Answer: @unchecked Sendable {
+    let given = DispatchSemaphore(value: 0)
+    /// Written before `given` is signalled, and read after.
+    var choice = ConflictChoice.skip
+}
+
+/// A problem that is not from the engine, with the text for the user.
+private struct JobFailure: LocalizedError {
+    let text: String
+    var errorDescription: String? { text }
+}
+
+extension JobResult {
+    var summary: OperationSummary? {
+        switch self {
+        case .extracted(let summary), .created(let summary): return summary
+        case .tested, .checksums: return nil
+        }
+    }
+
+    var userText: String {
+        let text: String
+        switch self {
+        case .extracted(let summary): text = fill(L("Extracted to \"%@\"."), summary.outputPath.lastPathComponent)
+        case .created(let summary): text = fill(L("Created \"%@\"."), summary.outputPath.lastPathComponent)
+        case .tested: text = L("No problems were found.")
+        case .checksums: text = L("The checksums are ready.")
+        }
+        switch summary?.skipped.count ?? 0 {
+        case 0: return text
+        case 1: return text + " " + L("1 item was skipped or changed.")
+        case let count: return text + " " + fill(L("%@ items were skipped or changed."), "\(count)")
+        }
+    }
+}

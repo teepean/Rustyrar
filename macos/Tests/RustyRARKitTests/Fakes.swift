@@ -1,0 +1,140 @@
+import FinderShared
+import XCTest
+@testable import RustyRARKit
+
+/// An engine whose operations are closures. They run on a thread of their own and may block.
+final class FakeEngine: ArchiveEngine, @unchecked Sendable {
+    struct Call {
+        /// Signalled when the call is cancelled.
+        let cancelled = DispatchSemaphore(value: 0)
+        var progress: @Sendable (ProgressEvent) -> Void = { _ in }
+        var conflict: @Sendable (URL) -> ConflictChoice = { _ in .skip }
+    }
+
+    var onList: (URL, String?) throws -> ArchiveListing = { path, _ in listing(path) }
+    var onExtract: (ExtractRequest, Call) throws -> OperationSummary = { request, _ in summary(request.archivePath) }
+    var onCreate: (CreateRequest, Call) throws -> OperationSummary = { request, _ in summary(request.outputPath) }
+    var onTest: (URL, String?, Call) throws -> TestSummary = { path, _, _ in tested(path) }
+    var onChecksum: ([URL], [ChecksumKind]) throws -> [FileChecksums] = { _, _ in [] }
+
+    let extracted = Shared<[ExtractRequest]>([])
+    let created = Shared<[CreateRequest]>([])
+
+    private func run<Value: Sendable>(_ call: Call, _ work: @escaping () throws -> Value) async throws -> Value {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global().async { continuation.resume(with: Result(catching: work)) }
+            }
+        } onCancel: {
+            call.cancelled.signal()
+        }
+    }
+
+    func list(_ path: URL, password: String?) async throws -> ArchiveListing {
+        try await run(Call()) { try self.onList(path, password) }
+    }
+
+    func extract(_ request: ExtractRequest, job: EngineJob, progress: @escaping @Sendable (ProgressEvent) -> Void,
+                 conflict: @escaping @Sendable (URL) -> ConflictChoice) async throws -> OperationSummary {
+        extracted.change { $0.append(request) }
+        let call = Call(progress: progress, conflict: conflict)
+        return try await run(call) { try self.onExtract(request, call) }
+    }
+
+    func create(_ request: CreateRequest, job: EngineJob,
+                progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> OperationSummary {
+        created.change { $0.append(request) }
+        let call = Call(progress: progress)
+        return try await run(call) { try self.onCreate(request, call) }
+    }
+
+    func test(_ path: URL, password: String?, job: EngineJob,
+              progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> TestSummary {
+        let call = Call(progress: progress)
+        return try await run(call) { try self.onTest(path, password, call) }
+    }
+
+    func extractEntry(_ path: URL, entry: String, password: String?, to dir: URL, job: EngineJob) async throws -> ExtractedEntry {
+        ExtractedEntry(path: dir)
+    }
+
+    func checksum(_ paths: [URL], kinds: [ChecksumKind], job: EngineJob,
+                  progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> [FileChecksums] {
+        try await run(Call()) { try self.onChecksum(paths, kinds) }
+    }
+
+    func sevenZDefaults(level: CompressionLevel, totalBytes: UInt64) throws -> SevenZAdvanced {
+        throw EngineError(code: "internal", message: "not in the fake")
+    }
+
+    func destination(of path: URL, target: ExtractTarget) throws -> URL {
+        try RustEngine().destination(of: path, target: target)
+    }
+}
+
+func listing(_ path: URL, total: UInt64 = 5, bomb: UInt64? = nil, entries: [ArchiveEntry] = []) -> ArchiveListing {
+    ArchiveListing(archivePath: path, format: .zip, formatLabel: "ZIP", archiveSize: 5, volumeCount: 1,
+                   totalUncompressed: total, totalCompressed: 5, entryCount: 1, folderCount: 0,
+                   hasEncryptedEntries: false, entries: entries, zipBombRatio: bomb)
+}
+
+func summary(_ output: URL, skipped: [SkippedEntry] = []) -> OperationSummary {
+    OperationSummary(outputPath: output, format: .zip, filesProcessed: 1, bytesProcessed: 5, elapsedMs: 1,
+                     averageSpeedMbS: 1, volumeCount: 1, skipped: skipped)
+}
+
+func tested(_ path: URL) -> TestSummary {
+    TestSummary(archivePath: path, format: .zip, filesTested: 1, bytesVerified: 5, elapsedMs: 1, ok: true)
+}
+
+let passwordRequired = EngineError(code: "password_required", message: "")
+let invalidPassword = EngineError(code: "invalid_password", message: "")
+let cancelled = EngineError(code: "cancelled", message: "")
+
+/// Notes the questions and gives the answers of the closures.
+@MainActor final class FakePrompter: JobPrompter {
+    var asked: [String] = []
+    var onPassword: (Bool) async -> String? = { _ in nil }
+    var onConflict: (URL) async -> (ConflictChoice, Bool) = { _ in (.skip, false) }
+    var onDestination: () async -> URL? = { nil }
+    var onLarge: () async -> Bool = { false }
+    var warnings: [ExtractWarning] = []
+
+    func password(for archive: URL, wrong: Bool) async -> String? {
+        asked.append(wrong ? "wrong password" : "password")
+        return await onPassword(wrong)
+    }
+
+    func conflict(_ file: URL) async -> (ConflictChoice, applyToAll: Bool) {
+        asked.append("conflict \(file.lastPathComponent)")
+        return await onConflict(file)
+    }
+
+    func destination(insteadOf: URL, reason: String) async -> URL? {
+        asked.append("destination \(insteadOf.lastPathComponent)")
+        XCTAssertFalse(reason.isEmpty)
+        return await onDestination()
+    }
+
+    func confirmLarge(_ warning: ExtractWarning) async -> Bool {
+        asked.append("large")
+        warnings.append(warning)
+        return await onLarge()
+    }
+}
+
+extension JobQueue {
+    /// Returns when `condition` is true for the jobs.
+    func wait(until condition: @escaping ([Job]) -> Bool) async {
+        let reached = Signal()
+        let watching = $jobs.first(where: condition).sink { _ in reached.set() }
+        await reached.wait()
+        watching.cancel()
+        // `$jobs` tells before the change is there.
+        await Task.yield()
+    }
+
+    func waitUntilFinished() async {
+        await wait { jobs in jobs.allSatisfy(\.state.isFinished) }
+    }
+}

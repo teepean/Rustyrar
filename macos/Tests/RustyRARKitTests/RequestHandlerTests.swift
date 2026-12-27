@@ -1,0 +1,200 @@
+import FinderShared
+import XCTest
+@testable import RustyRARKit
+
+@MainActor
+final class RequestHandlerTests: XCTestCase {
+    private var folder: TestFolder!
+    private var engine: FakeEngine!
+    private var queue: JobQueue!
+    private var log: [String] = []
+    private var confirmed: [FinderRequest] = []
+    private var answer = true
+
+    override func setUp() async throws {
+        folder = try TestFolder()
+        engine = FakeEngine()
+        queue = JobQueue(engine: engine)
+        log = []
+        confirmed = []
+        answer = true
+    }
+
+    override func tearDown() async throws {
+        await queue.cancelAll()
+        folder = nil
+    }
+
+    private func handler(token: String = "secret") -> RequestHandler {
+        RequestHandler(
+            token: token, queue: queue, emailFolder: folder.url.appending(exactName: "email"),
+            confirm: { [unowned self] command, paths in
+                confirmed.append(FinderRequest(command: command, paths: paths))
+                return answer
+            },
+            openWindow: { [unowned self] command, files in
+                log.append("\(command) \(files.map(\.lastPathComponent).joined(separator: ","))")
+            },
+            showCompress: { [unowned self] files, thenEmail in
+                log.append("compress \(files.map(\.lastPathComponent).joined(separator: ",")) \(thenEmail)")
+            },
+            showError: { [unowned self] in log.append($0) }
+        )
+    }
+
+    private func send(_ command: FinderCommand, _ files: [URL], checksum: ChecksumKind? = nil,
+                      token: String? = "secret", to handler: RequestHandler? = nil) async {
+        let request = FinderRequest(command: command, checksum: checksum, paths: files.map(\.exactPath), token: token)
+        await (handler ?? self.handler()).handle(request.url)
+    }
+
+    func testUntrustedRequestIsConfirmed() async throws {
+        let archive = try folder.file("a.zip")
+        for token in [nil, "wrong", "secre", "secret2"] {
+            await send(.extractHere, [archive], token: token)
+        }
+        // A token that was never made can't be matched.
+        await send(.extractHere, [archive], token: nil, to: handler(token: ""))
+        XCTAssertEqual(confirmed, Array(repeating: FinderRequest(command: .extractHere, paths: [archive.exactPath]), count: 5))
+        XCTAssertEqual(queue.jobs.count, 5)
+
+        await send(.extractHere, [archive])
+        XCTAssertEqual(confirmed.count, 5)
+        XCTAssertEqual(queue.jobs.count, 6)
+    }
+
+    func testDeclinedRequestDoesNothing() async throws {
+        answer = false
+        let archive = try folder.file("a.zip")
+        let gone = folder.url.appending(exactName: "gone")
+        let before = folder.names
+        for command in FinderCommand.allCases {
+            // Nothing may tell whether the path exists.
+            await send(command, [archive], token: nil)
+            await send(command, [gone], token: "wrong")
+        }
+        XCTAssertEqual(confirmed.count, FinderCommand.allCases.count * 2)
+        XCTAssertEqual(log, [])
+        XCTAssertTrue(queue.jobs.isEmpty)
+        XCTAssertEqual(folder.names, before)
+    }
+
+    func testBadURLsDoNothing() async throws {
+        await handler().handle(try XCTUnwrap(URL(string: "rustyrar://run?cmd=format&p=L2E")))
+        await handler().handle(try XCTUnwrap(URL(string: "https://example.com")))
+        XCTAssertEqual(confirmed, [])
+        XCTAssertTrue(queue.jobs.isEmpty)
+    }
+
+    func testEachCommand() async throws {
+        let a = try folder.file("a.zip"), b = try folder.file("b.zip")
+        await send(.open, [a])
+        await send(.extractFiles, [a, b])
+        await send(.add, [a, b])
+        await send(.email, [a])
+        XCTAssertEqual(log, ["open a.zip", "extractFiles a.zip,b.zip", "compress a.zip,b.zip false", "compress a.zip true"])
+        XCTAssertTrue(queue.jobs.isEmpty)
+
+        await send(.extractHere, [a, b])
+        await send(.extractToFolder, [a, b])
+        await send(.test, [a, b])
+        await send(.checksum, [a, b], checksum: .md5)
+        await send(.checksum, [a])
+        XCTAssertEqual(queue.jobs.map(\.work), [
+            .extract(ExtractRequest(archivePath: a, target: .here)), .extract(ExtractRequest(archivePath: b, target: .here)),
+            .extract(ExtractRequest(archivePath: a, target: .toFolder)), .extract(ExtractRequest(archivePath: b, target: .toFolder)),
+            .test(a), .test(b), .checksum([a, b], [.md5]), .checksum([a], ChecksumKind.allCases),
+        ])
+    }
+
+    func testAdd7zUsesNextFreeName() async throws {
+        let holiday = folder.folder("holiday")
+        try folder.file("holiday.7z")
+        await send(.add7z, [holiday])
+        await send(.addZip, [holiday])
+        await queue.waitUntilFinished()
+        XCTAssertEqual(engine.created.value, [
+            CreateRequest(inputs: [holiday], outputPath: folder.url.appending(exactName: "holiday 2.7z"), format: .sevenZ),
+            CreateRequest(inputs: [holiday], outputPath: folder.url.appending(exactName: "holiday.zip"), format: .zip),
+        ])
+        XCTAssertEqual(read(folder.url.appending(exactName: "holiday.7z")), "hello")
+    }
+
+    func testEmailedArchivesAreTemporary() async throws {
+        let file = try folder.file("a.txt")
+        await send(.email7z, [file])
+        await send(.emailZip, [file])
+        for (job, name) in zip(queue.jobs, ["a.7z", "a.zip"]) {
+            guard case .create(let request, thenEmail: true) = job.work else { return XCTFail() }
+            XCTAssertEqual(request.outputPath.lastPathComponent, name)
+            XCTAssertTrue(request.outputPath.exactPath.hasPrefix(folder.url.exactPath + "/email/"))
+        }
+        await queue.waitUntilFinished()
+        XCTAssertEqual(folder.names(in: folder.url.appending(exactName: "email")).count, 2)
+    }
+
+    func testMissingPathsGiveAClearMessage() async throws {
+        let here = try folder.file("a.zip"), gone = folder.url.appending(exactName: "gone.zip")
+        for command in [FinderCommand.open, .extractFiles, .add, .email, .add7z, .emailZip] {
+            log = []
+            await send(command, [here, gone])
+            XCTAssertEqual(log, ["\"gone.zip\" no longer exists."], "\(command)")
+        }
+        XCTAssertTrue(queue.jobs.isEmpty)
+        // One that is gone does not keep the others.
+        await send(.extractHere, [gone, here])
+        await queue.waitUntilFinished()
+        XCTAssertEqual(queue.jobs[0].state, .failed("\"gone.zip\" no longer exists."))
+        guard case .done = queue.jobs[1].state else { return XCTFail() }
+    }
+
+    /// From the request to the names on the disk, with the real engine.
+    func testNamesKeepTheirBytes() async throws {
+        queue = JobQueue(engine: RustEngine())
+        for (number, letter) in ["\u{E4}", "a\u{308}"].enumerated() {
+            let parent = folder.folder("\(number)")
+            let file = parent.appending(exactName: "\(letter)1.txt")
+            XCTAssertGreaterThanOrEqual(close(open(file.exactPath, O_CREAT | O_WRONLY, 0o644)), 0)
+            await send(.add7z, [file])
+            await queue.waitUntilFinished()
+            let archive = parent.appending(exactName: "\(letter)1.7z")
+            await send(.extractToFolder, [archive])
+            await queue.waitUntilFinished()
+            for job in queue.jobs { guard case .done = job.state else { return XCTFail("\(job.state)") } }
+            let names = folder.names(in: parent).map { Array($0.utf8) }
+            for name in ["\(letter)1", "\(letter)1.7z", "\(letter)1.txt"] {
+                XCTAssertTrue(names.contains(Array(name.utf8)), name)
+            }
+            let inside = folder.names(in: parent.appending(exactName: "\(letter)1"))
+            XCTAssertEqual(inside.map { Array($0.utf8) }, [Array("\(letter)1.txt".utf8)])
+        }
+    }
+
+    // ---- The token ----
+
+    func testTokenIsMadeOnce() throws {
+        // In a folder of our own, so that nothing is left in the preferences.
+        let suite = folder.url.exactPath + "/defaults"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let token = finderToken(in: defaults)
+        XCTAssertEqual(token.utf8.count, 43)
+        XCTAssertEqual(defaults.string(forKey: "finderToken"), token)
+        XCTAssertEqual(finderToken(in: defaults), token)
+        for bad in ["", 5, "short"] as [Any] {
+            defaults.set(bad, forKey: "finderToken")
+            let new = finderToken(in: defaults)
+            XCTAssertEqual(new.utf8.count, 43)
+            XCTAssertNotEqual(new, token)
+        }
+        XCTAssertEqual(FinderRequest(url: FinderRequest(command: .test, paths: ["/a"], token: token).url)?.token, token)
+    }
+
+    func testTokensMatch() {
+        XCTAssertTrue(tokensMatch("abc", "abc"))
+        for (stored, sent) in [("", ""), ("", nil), ("abc", nil), ("abc", ""), ("abc", "abd"), ("abc", "ab"),
+                               ("abc", "abcd"), ("", "a"), ("\u{E4}", "a\u{308}")] as [(String, String?)] {
+            XCTAssertFalse(tokensMatch(stored, sent), "\(stored) \(sent ?? "nil")")
+        }
+    }
+}

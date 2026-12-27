@@ -1,0 +1,45 @@
+import FinderShared
+import Foundation
+
+/// An error of the engine. `rustyrar.h` lists the codes. The message is English, and never has a
+/// password in it.
+public struct EngineError: Error, Equatable {
+    public let code: String
+    public let message: String
+
+    public init(code: String, message: String) {
+        self.code = code
+        self.message = message
+    }
+
+    /// The one place that says it to the user, with the detail of the engine on a second line.
+    public var userText: String {
+        let text: String
+        switch code {
+        case "password_required": text = L("This archive needs a password.")
+        case "invalid_password": text = L("Wrong password, or the archive is damaged.")
+        case "cancelled": text = L("Cancelled.")
+        case "already_exists": text = L("A file with the same name is in the way.")
+        case "unsupported": text = L("This archive, or something in it, is not supported.")
+        case "unsafe_path": text = L("The archive tries to write outside of the destination folder.")
+        case "damaged": text = L("The archive is damaged.")
+        case "io": text = L("A disk or file could not be read or written.")
+        case "invalid_request": text = L("Something that is needed is missing, or can't be used.")
+        default: text = L("Something went wrong.")
+        }
+        return message.isEmpty ? text : text + "\n" + message
+    }
+}
+
+extension EngineError: LocalizedError {
+    public var errorDescription: String? { userText }
+}
+
+/// Puts the values where the template has `%@`. Not `String(format:)`: a bad translation must not
+/// crash, and a file name with a `%` must stay as it is.
+func fill(_ template: String, _ values: String...) -> String {
+    let parts = template.components(separatedBy: "%@")
+    return parts.enumerated().map { index, part in
+        index == 0 ? part : (index <= values.count ? values[index - 1] : "%@") + part
+    }.joined()
+}
