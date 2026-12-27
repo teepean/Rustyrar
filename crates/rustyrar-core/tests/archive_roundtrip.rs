@@ -5,6 +5,7 @@ use rustyrar_core::{
 };
 use std::fs;
 use std::io::Write;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 fn seed_sample_tree(root: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -552,28 +553,35 @@ fn extraction_cancel_leaves_no_partial_files() {
         .unwrap();
 
         let out_dir = tmp.path().join(format!("out_{:?}", format));
-        let expected = out_dir.join("big.bin");
-
-        let cancel2 = CancelToken::new();
-        let trigger = cancel2.clone();
-        let tracker = ProgressTracker::new("extract", 0, 0, move |ev| {
-            if ev.bytes_done >= 1024 * 1024 {
-                trigger.cancel();
-            }
+        // Gz and Zst hold no entry name: the output is the archive name without its suffix.
+        let expected = out_dir.join(match format {
+            ArchiveFormat::Gz | ArchiveFormat::Zst => "big",
+            _ => "big.bin",
         });
 
-        let res = extract_archive(
-            &ExtractOptions {
-                archive_path: archive_path.clone(),
-                target: ExtractTarget::Custom(out_dir.clone()),
-                password: None,
-                selected_entries: vec![],
-                overwrite: true,
-            },
-            1,
-            &tracker,
-            &cancel2,
-        );
+        // Progress callbacks are throttled, so a fast extraction can finish before any of them
+        // runs. Start paused and cancel from here instead.
+        let cancel2 = CancelToken::new();
+        cancel2.pause();
+        let opts = ExtractOptions {
+            archive_path: archive_path.clone(),
+            target: ExtractTarget::Custom(out_dir.clone()),
+            password: None,
+            selected_entries: vec![],
+            overwrite: true,
+        };
+        let token = cancel2.clone();
+        let extraction = std::thread::spawn(move || {
+            extract_archive(&opts, 1, &ProgressTracker::noop("extract"), &token)
+        });
+
+        let started = Instant::now();
+        while !expected.exists() && started.elapsed() < Duration::from_millis(200) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cancel2.cancel();
+        cancel2.resume();
+        let res = extraction.join().unwrap();
 
         assert!(matches!(res, Err(RustyRarError::Cancelled)), "{format:?}: {res:?}");
 
