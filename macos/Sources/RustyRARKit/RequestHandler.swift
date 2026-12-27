@@ -48,7 +48,7 @@ import Security
     }
 
     /// - Parameters:
-    ///   - token: from `finderToken(in:)`. Read for each request, as it can be made anew.
+    ///   - token: from `finderToken(in:domain:)`. Read for each request, as it can be made anew.
     ///   - emailFolder: gets a new folder for each archive that is to be emailed.
     ///   - partTimeout: how long to wait for the next part of a large request.
     ///   - confirm: shows the command and the paths of a request from elsewhere. The paths are
@@ -188,11 +188,12 @@ import Security
 }
 
 /// The secret that the Finder extension puts in its requests. It reads it from the app's defaults,
-/// where the first call puts it. Empty if there is no good randomness, and then nothing matches.
-public func finderToken(in defaults: UserDefaults) -> String {
+/// where the first call puts it. `domain` is their name: only what is saved there counts, because
+/// `defaults` alone would also look at the launch arguments, which other apps can choose. Empty if there is no good randomness, and then nothing matches.
+public func finderToken(in defaults: UserDefaults, domain: String) -> String {
     let key = "finderToken"
     // 32 bytes in base64 without padding.
-    if let token = defaults.string(forKey: key), token.utf8.count == 43 { return token }
+    if let token = defaults.persistentDomain(forName: domain)?[key] as? String, token.utf8.count == 43 { return token }
     var bytes = [UInt8](repeating: 0, count: 32)
     guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { return "" }
     let token = Data(bytes).base64EncodedString()

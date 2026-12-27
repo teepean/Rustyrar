@@ -377,17 +377,32 @@ final class RequestHandlerTests: XCTestCase {
         let suite = folder.url.exactPath + "/defaults"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let token = finderToken(in: defaults)
+        let token = finderToken(in: defaults, domain: suite)
         XCTAssertEqual(token.utf8.count, 43)
         XCTAssertEqual(defaults.string(forKey: "finderToken"), token)
-        XCTAssertEqual(finderToken(in: defaults), token)
+        XCTAssertEqual(finderToken(in: defaults, domain: suite), token)
         for bad in ["", 5, "short"] as [Any] {
             defaults.set(bad, forKey: "finderToken")
-            let new = finderToken(in: defaults)
+            let new = finderToken(in: defaults, domain: suite)
             XCTAssertEqual(new.utf8.count, 43)
             XCTAssertNotEqual(new, token)
         }
         XCTAssertEqual(FinderRequest(url: FinderRequest(command: .test, paths: ["/a"], token: token).url)?.token, token)
+    }
+
+    /// Another app could start this one with a token of its choice.
+    func testTokenIsNotTakenFromLaunchArguments() throws {
+        let suite = folder.url.exactPath + "/defaults"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let chosen = String(repeating: "x", count: 43)
+        let before = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        defaults.setVolatileDomain(["finderToken": chosen], forName: UserDefaults.argumentDomain)
+        defer { defaults.setVolatileDomain(before, forName: UserDefaults.argumentDomain) }
+        XCTAssertEqual(defaults.string(forKey: "finderToken"), chosen)
+        let token = finderToken(in: defaults, domain: suite)
+        XCTAssertNotEqual(token, chosen)
+        XCTAssertEqual(finderToken(in: defaults, domain: suite), token)
     }
 
     func testTokensMatch() {

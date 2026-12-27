@@ -7,12 +7,15 @@ import RustyRARKit
     private lazy var progress = ProgressWindow(queue: queue)
     private lazy var prompter = Prompter(progress: progress)
     private lazy var requests = RequestHandler(
-        token: finderToken(in: .standard), queue: queue,
+        token: Self.token, queue: queue,
         confirm: { [unowned self] in await confirm($0, $1) },
         openWindow: { [unowned self] in openWindow(for: $0, $1) },
         showCompress: { [unowned self] in showCompress($0, thenEmail: $1) },
         showError: { [unowned self] in notify($0) }
     )
+    private static var token: String {
+        finderToken(in: .standard, domain: Bundle.main.bundleIdentifier ?? "dev.rustyrar.native")
+    }
     private lazy var startWindow = StartWindow()
     private let notice = Notice()
 
@@ -32,8 +35,8 @@ import RustyRARKit
         NSApp.mainMenu = makeMainMenu()
         queue.prompter = prompter
         _ = progress
-        // Makes the token of the Finder extension, if this is the first time.
-        _ = requests
+        // Makes the token for the Finder extension, if this is the first time.
+        _ = Self.token
         NotificationCenter.default.addObserver(
             self, selector: #selector(windowWillClose), name: NSWindow.willCloseNotification, object: nil)
     }
@@ -130,7 +133,7 @@ import RustyRARKit
         for url in urls where !url.isFileURL {
             if !hasLaunched { startedByRequest = true }
             if FinderRequest.isPrepareURL(url) {
-                _ = finderToken(in: .standard)
+                _ = Self.token
                 // The request itself comes in a moment.
                 handle { try? await Task.sleep(for: .seconds(10)) }
             }
