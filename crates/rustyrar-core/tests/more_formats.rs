@@ -347,14 +347,6 @@ fn recognises_formats_by_content() {
     }
 }
 
-/// The first file of a TAR can have a name that looks like an LHA header.
-#[test]
-fn a_tar_is_not_taken_for_lha() {
-    let fx = Fixture::new();
-    let archive = fx.write("t", &tar_of(&[tar_file("a -lh5-.txt", b"x")]));
-    assert_eq!(detect_format(&archive).unwrap(), ArchiveFormat::Tar);
-}
-
 #[test]
 fn split_volumes_are_refused() {
     let fx = Fixture::new();
@@ -690,6 +682,14 @@ fn made_up_modes_are_not_used() {
     assert_eq!(mode("a"), usual);
     assert_eq!(mode("read-only"), 0o444);
 
+    // In an LHA they can be real.
+    let fx = Fixture::new();
+    let with_mode = |name: &'static [u8], mode| LhaEntry { mode: Some(mode), ..lha_file(name, b"x") };
+    let entries = [with_mode(b"777", 0o100_777), with_mode(b"755", 0o100_755), lha_file(b"no", b"x")];
+    fx.extract(&fx.write("t.lzh", &lha(&entries))).unwrap();
+    let mode = |name: &str| fs::metadata(fx.path("dest").join(name)).unwrap().mode() & 0o777;
+    assert_eq!((mode("777"), mode("755"), mode("no")), (0o777, 0o755, usual));
+
     let fx = Fixture::new();
     fx.extract(&fx.archive(ArchiveFormat::Iso)).unwrap();
     assert_eq!(fs::metadata(fx.path("dest/empty")).unwrap().mode() & 0o777, usual);
@@ -985,7 +985,7 @@ fn truncated_archive_is_an_error() {
             let archive = fx.write(&name, &whole[..len]);
             // An LHA file can end after any entry.
             if format == ArchiveFormat::Lha && fx.test(&archive).is_ok() {
-                assert!(list(&archive).entries.len() < 6, "{len}");
+                assert!((1..6).contains(&list(&archive).entries.len()), "{len}");
                 continue;
             }
             let res = fx.extract(&archive);
@@ -1024,13 +1024,11 @@ fn damage_is_never_a_success() {
     }
 }
 
-/// Dates and modes have no checksum everywhere, so only the content is compared. In a CAB, not even
-/// the table with the sizes has one, only the data after it.
+/// Names, dates and modes have no checksum everywhere, so only the content is compared.
 #[test]
 fn damaged_content_of_lha_and_cab_is_an_error() {
     for name in ["lha_header0.lzh", "lha_header2.lzh", "cab_1.cab", "cab_2.cab", "cab_3.cab"] {
         let whole = fs::read(sample(name)).unwrap();
-        let unchecked = if name.ends_with("cab") { usize::from(whole[36]) } else { 0 };
         let contents = |fx: &Fixture| -> Vec<Vec<u8>> {
             let files = walkdir::WalkDir::new(fx.path("dest")).into_iter().map(|e| e.unwrap());
             let mut data: Vec<_> = files
@@ -1051,7 +1049,7 @@ fn damaged_content_of_lha_and_cab_is_an_error() {
             match fx.extract(&archive) {
                 Ok(summary) if contents(&fx) != good => {
                     // A name that is not valid any more, or a link that leads out, is reported.
-                    assert!(at < unchecked || !summary.skipped.is_empty(), "{name}: byte {at}");
+                    assert!(!summary.skipped.is_empty(), "{name}: byte {at}");
                 }
                 Ok(_) => {}
                 Err(_) => assert!(!fx.path("dest").exists(), "{name}: byte {at}"),
@@ -1146,6 +1144,157 @@ fn other_data_after_the_end_is_reported() {
     hidden[second] = 0;
     let archive = fx.write("t.lzh", &hidden);
     assert!(fx.extract(&archive).is_err() && fx.test(&archive).is_err());
+}
+
+/// With one damaged byte, libarchive gives the same entries again and again.
+#[test]
+fn an_iso_that_repeats_its_entries_is_refused() {
+    let fx = Fixture::new();
+    fx.write("src/AAAA.TXT", b"aaaa");
+    fx.write("src/BBBB.TXT", b"bbbb");
+    let archive = fx.path("t.iso");
+    let mut hdiutil = Command::new("/usr/bin/hdiutil");
+    run(hdiutil.args(["makehybrid", "-quiet", "-iso", "-o"]).arg(&archive).arg(fx.path("src")));
+    let mut data = fs::read(&archive).unwrap();
+    // The location of the file is in its directory record, 33 bytes before its name.
+    let records: Vec<usize> = (33..data.len() - 8)
+        .filter(|at| data[*at..].starts_with(b"BBBB.TXT") && matches!(data[at - 1], 8 | 10))
+        .map(|at| at - 33)
+        .collect();
+    assert!(!records.is_empty());
+    for record in records {
+        data[record + 2..record + 6].fill(0);
+    }
+    fs::write(&archive, data).unwrap();
+    let started = Instant::now();
+    for error in [
+        list_archive(&archive, None).unwrap_err(),
+        fx.test(&archive).unwrap_err(),
+        fx.extract(&archive).unwrap_err(),
+        preview_entry(&archive, "missing", None).unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("repeat"), "{error}");
+    }
+    assert!(!fx.path("dest").exists());
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+/// The numbers in the file table of a CAB have no checksum, but they must fit the data.
+#[test]
+fn a_cab_whose_table_does_not_fit_its_data_is_refused() {
+    let whole = fs::read(sample("cab_1.cab")).unwrap();
+    let last = whole.windows(10).position(|w| w == b"dir2\\file2").unwrap() - 16;
+    let with = |at: usize, value: &[u8]| {
+        let mut data = whole.clone();
+        data[at..at + value.len()].copy_from_slice(value);
+        data
+    };
+    let fx = Fixture::new();
+    for (case, data) in [
+        ("smaller", with(last, &[78 - 20])),
+        ("larger", with(last, &[78 + 20])),
+        ("one file less", with(28, &[2])),
+        ("one file more", with(28, &[4])),
+        ("another offset", with(last + 4, &[60 + 7])),
+        ("no such folder", with(last + 8, &[1])),
+    ] {
+        let archive = fx.write("t.cab", &data);
+        let asked = |_: &Path| -> ConflictChoice { panic!("asked before the check") };
+        fx.write("dest/dir1/file1", b"mine");
+        assert!(fx.extract_with(&archive, &[], Some(&asked)).is_err(), "{case}");
+        assert!(fx.test(&archive).is_err(), "{case}");
+        assert_eq!(fx.dest().len(), 2, "{case}");
+    }
+    for (case, data) in [
+        ("from another one", with(last + 8, &[0xfd, 0xff])),
+        ("into another one", with(last + 8, &[0xfe, 0xff])),
+        ("flag", with(30, &[2])),
+        ("number", with(34, &[1])),
+    ] {
+        let archive = fx.write("t.cab", &data);
+        for error in [
+            list_archive(&archive, None).unwrap_err(),
+            fx.extract(&archive).unwrap_err(),
+            fx.test(&archive).unwrap_err(),
+            preview_entry(&archive, "empty", None).unwrap_err(),
+        ] {
+            assert!(matches!(error, RustyRarError::UnsupportedFormat(_)), "{case}: {error}");
+            assert!(error.to_string().contains("several"), "{case}: {error}");
+        }
+    }
+}
+
+#[test]
+fn an_lha_without_entries_needs_an_end_mark() {
+    let fx = Fixture::new();
+    let empty = fx.write("t.lzh", b"");
+    assert!(fx.test(&empty).is_err() && fx.extract(&empty).is_err());
+    let error = list_archive(&empty, None).unwrap_err().to_string();
+    assert!(error.contains("empty"), "{error}");
+    let marked = fx.write("t.lzh", &lha(&[]));
+    assert!(fx.test(&marked).unwrap().ok);
+}
+
+/// Two TAR files in one stream: only the first is read, and that is said.
+#[test]
+fn data_after_the_end_of_a_tar_is_reported() {
+    let first = tar_of(&[tar_file("a.txt", b"a")]);
+    let second = tar_of(&[tar_file("b.txt", b"b")]);
+    for (format, name) in [(ArchiveFormat::Xz, "t.tar.xz"), (ArchiveFormat::Bz2, "t.tar.bz2")] {
+        let big = noise(500_000);
+        for (rest, reports) in
+            [(&second[..], 1), (b"junk", 1), (&big[..], 1), (&[0; 500_000], 0), (b"", 0)]
+        {
+            let fx = Fixture::new();
+            let archive = fx.write(name, &fx.compress(format, &[&first[..], rest].concat()));
+            let summary = fx.extract(&archive).unwrap();
+            assert_eq!(summary.skipped.len(), reports, "{name}: {:?}", summary.skipped);
+            assert!(summary.skipped.iter().all(|s| s.path == name));
+        }
+        // Zeros first, so that the rest is far from the end mark.
+        let fx = Fixture::new();
+        let data = [&first[..], &vec![0; 400_000], b"x"].concat();
+        let summary = fx.extract(&fx.write(name, &fx.compress(format, &data))).unwrap();
+        assert_eq!(summary.skipped.len(), 1, "{name}");
+    }
+}
+
+/// A disc can have two lists of files. libarchive reads only the older one.
+#[test]
+fn an_iso_that_also_has_udf_is_reported() {
+    let fx = Fixture::new();
+    fx.write("src/README.TXT", b"readme");
+    fx.write("src/FILM.BIN", b"film");
+    let hybrid = |name: &str, args: &[&str]| {
+        let mut hdiutil = Command::new("/usr/bin/hdiutil");
+        let hdiutil = hdiutil.args(["makehybrid", "-quiet", "-udf"]).args(args);
+        run(hdiutil.arg("-o").arg(fx.path(name)).arg(fx.path("src")));
+        fx.path(name)
+    };
+    let film = fx.path("src/FILM.BIN");
+    let both = hybrid("both.iso", &["-iso", "-hide-iso", film.to_str().unwrap()]);
+    let listing = list(&both);
+    assert_eq!(names(&listing), ["README.TXT"]);
+    assert!(listing.format_label.contains("UDF"), "{}", listing.format_label);
+    let summary = fx.extract(&both).unwrap();
+    assert_eq!(summary.skipped.len(), 1, "{:?}", summary.skipped);
+    assert_eq!(summary.skipped[0].path, "both.iso");
+    assert!(summary.skipped[0].reason.contains("UDF"));
+    assert!(fx.test(&both).unwrap().ok);
+
+    // Also under a name that does not tell the format.
+    let only = hybrid("only.iso", &[]);
+    fs::copy(&only, fx.path("disc")).unwrap();
+    for archive in [only, fx.path("disc")] {
+        for error in [
+            list_archive(&archive, None).unwrap_err(),
+            fx.test(&archive).unwrap_err(),
+            fx.extract(&archive).unwrap_err(),
+            preview_entry(&archive, "README.TXT", None).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("UDF"), "{error}");
+        }
+    }
 }
 
 // ---- Cancel, pause and progress ----

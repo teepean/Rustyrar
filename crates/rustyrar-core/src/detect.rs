@@ -119,8 +119,18 @@ fn detect_by_magic_set(vol_set: &VolumeSet) -> Result<Option<ArchiveFormat>, Rus
         return Ok(Some(ArchiveFormat::Zst));
     }
 
-    // BZIP2: "BZh" -> check extension or inner tar header
-    if buf.starts_with(b"BZh") {
+    // TAR. Before those below, because it starts with a file name, which can look like them.
+    if is_tar_header(buf) {
+        return Ok(Some(ArchiveFormat::Tar));
+    }
+
+    // BZIP2: "BZh", the level, and the mark of a block or of the end -> check extension or inner
+    // tar header
+    if let Some((b"BZh", rest)) = buf.split_at_checked(3)
+        && matches!(rest.first(), Some(b'1'..=b'9'))
+        && (rest[1..].starts_with(b"\x31\x41\x59\x26\x53\x59")
+            || rest[1..].starts_with(b"\x17\x72\x45\x38\x50\x90"))
+    {
         let is_tar = is_tar_bz2_name(&lower)
             || libarchive_fmt::holds_tar(&vol_set.first_volume, ArchiveFormat::Bz2);
         return Ok(Some(if is_tar { ArchiveFormat::TarBz2 } else { ArchiveFormat::Bz2 }));
@@ -133,28 +143,44 @@ fn detect_by_magic_set(vol_set: &VolumeSet) -> Result<Option<ArchiveFormat>, Rus
         return Ok(Some(if is_tar { ArchiveFormat::TarXz } else { ArchiveFormat::Xz }));
     }
 
-    if buf.starts_with(b"MSCF") {
+    // CAB: "MSCF" and a reserved field
+    if buf.starts_with(b"MSCF\0\0\0\0") {
         return Ok(Some(ArchiveFormat::Cab));
     }
 
-    // TAR: "ustar" at offset 257
-    if buf.len() >= 263 && &buf[257..262] == b"ustar" {
-        return Ok(Some(ArchiveFormat::Tar));
-    }
-
-    // LHA: "-lh?-" or "-lz?-" at offset 2. After TAR, which has a file name there.
+    // LHA: "-lh?-" or "-lz?-" at offset 2
     if let Some([b'-', b'l', b'h' | b'z', _, b'-']) = buf.get(2..7) {
         return Ok(Some(ArchiveFormat::Lha));
     }
 
-    // ISO 9660: "CD001" at offset 32769
+    // ISO 9660: "CD001" at offset 32769. A disc with only UDF, which is refused later, has "BEA01".
     let mut id = [0u8; 5];
     reader.seek(SeekFrom::Start(32769))?;
-    if read_exact_prefix(&mut reader, &mut id) && &id == b"CD001" {
+    if read_exact_prefix(&mut reader, &mut id) && matches!(&id, b"CD001" | b"BEA01") {
         return Ok(Some(ArchiveFormat::Iso));
     }
 
     Ok(None)
+}
+
+/// "ustar" at offset 257, or in older files a correct checksum of the header.
+fn is_tar_header(head: &[u8]) -> bool {
+    if head.get(257..262) == Some(b"ustar") {
+        return true;
+    }
+    let Some(stored) = head.get(148..156).filter(|_| head.len() == 512) else {
+        return false;
+    };
+    let digits: String = stored
+        .iter()
+        .skip_while(|b| **b == b' ')
+        .take_while(|b| !matches!(**b, b' ' | 0))
+        .map(|b| char::from(*b))
+        .collect();
+    // It counts itself as spaces.
+    let others = head[..148].iter().chain(&head[156..]);
+    let sum = 8 * 32 + others.map(|b| u32::from(*b)).sum::<u32>();
+    head[0] != 0 && u32::from_str_radix(&digits, 8) == Ok(sum)
 }
 
 fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, RustyRarError> {

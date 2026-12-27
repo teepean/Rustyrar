@@ -1,9 +1,12 @@
 #[cfg(target_os = "macos")]
+mod cab_table;
+#[cfg(target_os = "macos")]
 pub mod libarchive_fmt;
 pub mod rar_fmt;
 pub mod sevenz_fmt;
 pub mod sevenz_plan;
 pub mod tar_fmt;
+mod tar_sparse;
 pub mod zip_fmt;
 pub mod zstd_fmt;
 
@@ -77,6 +80,9 @@ pub mod libarchive_fmt {
         assert!(error.ends_with("TAR.XZ is not supported on this system"), "{error}");
     }
 }
+
+/// Reported with the name of the archive.
+pub(crate) const EXTRA_DATA: &str = "extra data after the end of the archive was ignored";
 
 /// Source item collected from disk for archiving.
 #[derive(Debug, Clone)]

@@ -1,0 +1,258 @@
+//! Sparse files in PAX headers, which the `tar` crate does not know. It would give the stored
+//! parts, or even the list of parts, as the whole file.
+//!
+//! GNU tar has three forms: 0.0 and 0.1 have the map of the parts in the PAX header, and 1.0, which
+//! macOS uses too, in front of the data. In all of them, only the parts are stored.
+
+use std::io::{self, Read};
+use std::vec;
+
+use crate::RustyRarError;
+use crate::formats::WholeEntry;
+
+/// The most parts that are accepted. They take 16 MB of memory.
+const MAX_PARTS: u64 = 1 << 20;
+const BLOCK: usize = 512;
+
+/// What the PAX header says about an entry with holes.
+pub(crate) struct Sparse {
+    /// The real name. The entry itself can have a made-up one.
+    pub name: Option<String>,
+    /// The size with the holes, if it is known.
+    pub size: Option<u64>,
+    /// Or why it cannot be read.
+    map: Result<Map, &'static str>,
+}
+
+enum Map {
+    InHeader(Vec<Part>),
+    BeforeData,
+}
+
+/// The position in the file, and the length.
+type Part = (u64, u64);
+
+fn number(value: &[u8]) -> Option<u64> {
+    // `parse` would accept a plus sign.
+    if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(value).ok()?.parse().ok()
+}
+
+impl Sparse {
+    /// `None` if the entry is stored completely. It must be a file.
+    pub fn of<R: Read>(entry: &mut tar::Entry<'_, R>) -> io::Result<Option<Self>> {
+        let stored = entry.size();
+        let made_up_name = {
+            let name = entry.header().path_bytes();
+            name.split(|b| *b == b'/').any(|part| part.starts_with(b"GNUSparseFile."))
+        };
+        let Some(extensions) = entry.pax_extensions()? else {
+            return Ok(None);
+        };
+
+        const DAMAGED: &str = "its description is damaged";
+        const UNKNOWN: &str = "its form is not known";
+        let mut name = None;
+        let mut size = None;
+        let (mut major, mut minor, mut count) = (None, None, None);
+        let mut numbers = Vec::new();
+        let mut is_sparse = false;
+        let mut problem = None;
+        // Records that the crate cannot read are other attributes with line ends in them.
+        for extension in extensions.flatten() {
+            let value = extension.value_bytes();
+            let Some(key) = extension.key_bytes().strip_prefix(b"GNU.sparse.") else {
+                match extension.key_bytes() {
+                    // The forms of Solaris and of star.
+                    b"SUN.holesdata" => (is_sparse, problem) = (true, Some(UNKNOWN)),
+                    b"SCHILY.realsize" if number(value) != Some(stored) => {
+                        (is_sparse, problem) = (true, Some(UNKNOWN));
+                    }
+                    _ => {}
+                }
+                continue;
+            };
+            is_sparse = true;
+            match key {
+                b"name" => name = Some(String::from_utf8_lossy(value).into_owned()),
+                b"size" | b"realsize" => size = number(value),
+                b"major" => major = Some(value),
+                b"minor" => minor = Some(value),
+                b"numblocks" => count = Some(number(value)),
+                // They come in pairs, and in this order.
+                b"offset" if numbers.len() % 2 == 0 => numbers.push(number(value)),
+                b"numbytes" if numbers.len() % 2 == 1 => numbers.push(number(value)),
+                b"offset" | b"numbytes" => problem = Some(DAMAGED),
+                b"map" => {
+                    // One more than allowed is enough to notice it.
+                    let parts = value.split(|b| *b == b',').take(2 * MAX_PARTS as usize + 1);
+                    numbers = parts.map(number).collect();
+                }
+                _ => problem = Some(UNKNOWN),
+            }
+        }
+        if !is_sparse {
+            if !made_up_name {
+                return Ok(None);
+            }
+            // The crate stops at an attribute with an empty line, and there may be more.
+            problem = Some("its description cannot be found");
+        }
+
+        let map = if let Some(problem) = problem {
+            Err(problem)
+        } else {
+            match (major, minor) {
+                (Some(b"1"), Some(b"0")) => Ok(Map::BeforeData),
+                (None, None) | (Some(b"0"), Some(b"0" | b"1")) if count.is_some() => {
+                    let is_complete = numbers.len() as u64 <= 2 * MAX_PARTS
+                        && count == Some(Some(numbers.len() as u64 / 2))
+                        && numbers.len() % 2 == 0;
+                    let numbers: Option<Vec<u64>> = numbers.into_iter().collect();
+                    match numbers.filter(|_| is_complete) {
+                        Some(n) => Ok(Map::InHeader(
+                            n.chunks_exact(2).map(|part| (part[0], part[1])).collect(),
+                        )),
+                        None => Err(DAMAGED),
+                    }
+                }
+                _ => Err(UNKNOWN),
+            }
+        };
+        let map = if size.is_none() { map.and(Err(DAMAGED)) } else { map };
+        Ok(Some(Self { name, size, map }))
+    }
+}
+
+/// The content of the file `name`, with zeros in its holes. An entry that ends too early is an
+/// error, and so is a sparse file that cannot be read correctly.
+pub(crate) fn content<'e, R: Read>(
+    entry: &'e mut tar::Entry<'_, R>,
+    sparse: Option<Sparse>,
+    name: &str,
+) -> Result<Box<dyn Read + 'e>, RustyRarError> {
+    let mut stored = entry.size();
+    let Some(Sparse { size, map, .. }) = sparse else {
+        return Ok(Box::new(WholeEntry::new(entry, stored)));
+    };
+    let refused = |reason: &str| {
+        RustyRarError::UnsupportedFormat(format!("TAR with the sparse file '{name}': {reason}"))
+    };
+    let parts = match map.map_err(refused)? {
+        Map::InHeader(parts) => parts,
+        Map::BeforeData => read_map(entry, &mut stored)?
+            .ok_or_else(|| refused("the list of its parts is damaged"))?,
+    };
+    let size = size.unwrap_or(0);
+    if !fits(&parts, size, stored) {
+        return Err(refused("the list of its parts is damaged"));
+    }
+    Ok(Box::new(SparseContent { entry, parts: parts.into_iter(), position: 0, gap: 0, data: 0, size }))
+}
+
+/// Whether the parts are in order and inside the file, and are exactly what is stored.
+fn fits(parts: &[Part], size: u64, stored: u64) -> bool {
+    let mut position = 0;
+    let mut total = 0u64;
+    for (start, len) in parts {
+        match start.checked_add(*len) {
+            Some(end) if *start >= position && end <= size => position = end,
+            _ => return false,
+        }
+        // Cannot overflow, as the parts do not overlap.
+        total += len;
+    }
+    total == stored
+}
+
+/// Read a map of the form 1.0: the number of parts, then the two numbers of each, one per line and
+/// filled up to a whole block. `stored` is reduced by what was read. `None` if it is damaged.
+fn read_map(entry: &mut impl Read, stored: &mut u64) -> io::Result<Option<Vec<Part>>> {
+    let mut block = [0; BLOCK];
+    let mut line = Vec::new();
+    let mut count = None;
+    let mut start = None;
+    // Grows with what is read, not with what the count says.
+    let mut parts = Vec::new();
+    loop {
+        let Some(left) = stored.checked_sub(BLOCK as u64) else {
+            return Ok(None);
+        };
+        *stored = left;
+        entry.read_exact(&mut block)?;
+        for byte in block {
+            if byte != b'\n' {
+                line.push(byte);
+                // The longest number has 20 digits.
+                if line.len() > 20 {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let Some(value) = number(&line) else {
+                return Ok(None);
+            };
+            line.clear();
+            if count.is_none() {
+                if value > MAX_PARTS {
+                    return Ok(None);
+                }
+                count = Some(value);
+            } else if let Some(start) = start.take() {
+                parts.push((start, value));
+            } else {
+                start = Some(value);
+            }
+            if count == Some(parts.len() as u64) {
+                return Ok(Some(parts));
+            }
+        }
+    }
+}
+
+struct SparseContent<'e, 'a, R: Read> {
+    /// At the start of the first part.
+    entry: &'e mut tar::Entry<'a, R>,
+    parts: vec::IntoIter<Part>,
+    /// The end of the current part.
+    position: u64,
+    /// Zeros before the current part, and then its data, that are still to come.
+    gap: u64,
+    data: u64,
+    size: u64,
+}
+
+impl<R: Read> Read for SparseContent<'_, '_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let room = buf.len();
+        let up_to = |left: u64| usize::try_from(left).unwrap_or(usize::MAX).min(room);
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.gap == 0 && self.data == 0 {
+            // After the last part, the rest is a hole.
+            let next = self.parts.next();
+            if next.is_none() && self.position == self.size {
+                return Ok(0);
+            }
+            let (start, len) = next.unwrap_or((self.size, 0));
+            self.gap = start - self.position;
+            self.data = len;
+            self.position = start + len;
+        }
+        if self.gap > 0 {
+            let count = up_to(self.gap);
+            buf[..count].fill(0);
+            self.gap -= count as u64;
+            return Ok(count);
+        }
+        let count = self.entry.read(&mut buf[..up_to(self.data)])?;
+        if count == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.data -= count as u64;
+        Ok(count)
+    }
+}

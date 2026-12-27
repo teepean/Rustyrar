@@ -9,8 +9,9 @@ use tar::{Archive, Builder};
 
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::{
-    InputFile, InputItem, Inputs, ItemKind, WholeEntry, build_listing_from_volumes,
+    EXTRA_DATA, InputFile, InputItem, Inputs, ItemKind, build_listing_from_volumes,
     collect_input_items, format_unix_timestamp, input_error, make_entry, matches_selection,
+    tar_sparse::{self, Sparse},
     unix_seconds,
 };
 use crate::model::{
@@ -121,12 +122,43 @@ impl<R: Read> Read for Uninterrupted<R> {
 }
 
 /// Reads what follows the end marker of a TAR. The checksum of the compressed data comes last.
-fn read_rest(mut reader: impl Read, cancel: &CancelToken) -> Result<(), RustyRarError> {
-    const STEP: u64 = 1024 * 1024;
-    while io::copy(&mut reader.by_ref().take(STEP), &mut io::sink())? > 0 {
+/// Returns whether there was anything but zeros.
+fn read_rest(mut reader: impl Read, cancel: &CancelToken) -> Result<bool, RustyRarError> {
+    let mut buf = vec![0; 64 * 1024];
+    let mut has_data = false;
+    loop {
         cancel.check()?;
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(has_data),
+            Ok(n) => has_data |= buf[..n].iter().any(|byte| *byte != 0),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
     }
-    Ok(())
+}
+
+/// The name of an entry. For a file, also how it is stored if it has holes.
+fn name_of<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+) -> Result<(String, Option<Sparse>), RustyRarError> {
+    let kind = entry.header().entry_type();
+    let is_file = !(kind.is_dir()
+        || kind.is_symlink()
+        || kind.is_hard_link()
+        || kind.is_character_special()
+        || kind.is_block_special()
+        || kind.is_fifo());
+    let mut sparse = if is_file { Sparse::of(entry)? } else { None };
+    let name = match sparse.as_mut().and_then(|sparse| sparse.name.take()) {
+        Some(name) => name,
+        None => entry.path()?.to_string_lossy().into_owned(),
+    };
+    Ok((name, sparse))
+}
+
+/// The size of a file when it is extracted.
+fn real_size<R: Read>(entry: &tar::Entry<'_, R>, sparse: Option<&Sparse>) -> u64 {
+    sparse.and_then(|sparse| sparse.size).unwrap_or_else(|| entry.size())
 }
 
 pub fn list_tar(path: &Path, format: ArchiveFormat) -> Result<ArchiveListing, RustyRarError> {
@@ -167,18 +199,18 @@ fn read_tar_entries<R: Read>(reader: R) -> Result<Vec<ArchiveEntry>, RustyRarErr
     let mut out = Vec::new();
 
     for entry_res in archive.entries()? {
-        let entry = entry_res?;
+        let mut entry = entry_res?;
         if entry.header().entry_type().is_pax_global_extensions() {
             continue;
         }
-        let raw_path = entry.path()?.to_string_lossy().into_owned();
+        let (raw_path, sparse) = name_of(&mut entry)?;
         if raw_path.is_empty() || raw_path == "." || raw_path == "./" {
             continue;
         }
         let header = entry.header();
         let kind = header.entry_type();
         let is_dir = kind.is_dir();
-        let size = header.size().unwrap_or(0);
+        let size = real_size(&entry, sparse.as_ref());
         let modified = header.mtime().ok().and_then(format_unix_timestamp);
 
         let norm = normalize_archive_entry_path(&raw_path)?;
@@ -379,13 +411,7 @@ pub fn extract_tar(
 ) -> Result<(), RustyRarError> {
     let vol_set = resolve_volume_set(archive_path)?;
     let reader = MultiVolumeReader::open(&vol_set)?;
-    let report_extra_data = |gz: &GzReader<_>| {
-        if gz.has_extra_data {
-            let name = archive_path.file_name().unwrap_or_default().to_string_lossy();
-            ex.report(&name, "extra data after the end of the archive was ignored");
-        }
-    };
-    match format {
+    let has_extra_data = match format {
         ArchiveFormat::Gz => {
             ex.tracker.set_totals(1, vol_set.total_size);
             let name = gzip_inner_name(&vol_set.logical_archive_path);
@@ -399,31 +425,32 @@ pub fn extract_tar(
             };
             io::copy(&mut decoder, &mut out)?;
             out.commit()?;
-            report_extra_data(&decoder);
-            Ok(())
+            decoder.has_extra_data
         }
-        ArchiveFormat::Tar => extract_tar_stream(BufReader::new(reader), selected, ex),
+        ArchiveFormat::Tar => extract_tar_stream(BufReader::new(reader), selected, ex)?,
         ArchiveFormat::TarGz => {
             let mut decoder = GzReader::new(reader);
-            extract_tar_stream(&mut decoder, selected, ex)?;
-            report_extra_data(&decoder);
-            Ok(())
+            extract_tar_stream(&mut decoder, selected, ex)? || decoder.has_extra_data
         }
         ArchiveFormat::TarZst => {
             let decoder = zstd::stream::read::Decoder::new(BufReader::new(reader))?;
-            extract_tar_stream(decoder, selected, ex)
+            extract_tar_stream(decoder, selected, ex)?
         }
-        _ => Err(RustyRarError::UnsupportedFormat(
-            archive_path.display().to_string(),
-        )),
+        _ => return Err(RustyRarError::UnsupportedFormat(archive_path.display().to_string())),
+    };
+    if has_extra_data {
+        let name = archive_path.file_name().unwrap_or_default().to_string_lossy();
+        ex.report(&name, EXTRA_DATA);
     }
+    Ok(())
 }
 
+/// Returns whether there is other data after the end.
 fn extract_tar_stream<R: Read>(
     reader: R,
     selected: &[String],
     ex: &Extractor<'_>,
-) -> Result<(), RustyRarError> {
+) -> Result<bool, RustyRarError> {
     let mut archive = Archive::new(reader);
     for entry_res in archive.entries()? {
         ex.cancel.check()?;
@@ -432,7 +459,7 @@ fn extract_tar_stream<R: Read>(
         if entry.header().entry_type().is_pax_global_extensions() {
             continue;
         }
-        let raw_path = entry.path()?.to_string_lossy().into_owned();
+        let (raw_path, sparse) = name_of(&mut entry)?;
         if raw_path.is_empty() || raw_path == "." || raw_path == "./" {
             continue;
         }
@@ -463,10 +490,12 @@ fn extract_tar_stream<R: Read>(
             }
         } else if kind.is_character_special() || kind.is_block_special() || kind.is_fifo() {
             ex.skip(&raw_path, "devices and pipes are not extracted")?;
-        } else if let Some(mut out) = ex.file(&raw_path, meta)? {
-            let size = entry.size();
-            io::copy(&mut WholeEntry::new(&mut entry, size), &mut out)?;
-            out.commit()?;
+        } else {
+            let mut content = tar_sparse::content(&mut entry, sparse, &norm)?;
+            if let Some(mut out) = ex.file(&raw_path, meta)? {
+                io::copy(&mut content, &mut out)?;
+                out.commit()?;
+            }
         }
     }
     read_rest(archive.into_inner(), ex.cancel)
@@ -538,7 +567,7 @@ fn test_tar_stream<R: Read>(
         if entry.header().entry_type().is_pax_global_extensions() {
             continue;
         }
-        let raw_path = entry.path()?.to_string_lossy().into_owned();
+        let (raw_path, sparse) = name_of(&mut entry)?;
         if raw_path.is_empty() || raw_path == "." || raw_path == "./" {
             continue;
         }
@@ -546,7 +575,8 @@ fn test_tar_stream<R: Read>(
         tracker.set_current_file(&raw_path);
         if !entry.header().entry_type().is_dir() {
             let mut sink = TrackedWriter::new(io::sink(), tracker, cancel);
-            bytes = bytes.saturating_add(io::copy(&mut entry, &mut sink)?);
+            let mut content = tar_sparse::content(&mut entry, sparse, &raw_path)?;
+            bytes = bytes.saturating_add(io::copy(&mut content, &mut sink)?);
             files += 1;
             tracker.inc_files(1);
         }
@@ -607,13 +637,14 @@ fn read_tar_entry_preview<R: Read>(
     let target_norm = normalize_archive_entry_path(target_path)?;
     let mut archive = Archive::new(reader);
     for entry_res in archive.entries()? {
-        let entry = entry_res?;
-        let raw_path = entry.path()?.to_string_lossy().into_owned();
+        let mut entry = entry_res?;
+        let (raw_path, sparse) = name_of(&mut entry)?;
         if let Ok(norm) = normalize_archive_entry_path(&raw_path) {
             if norm == target_norm && !entry.header().entry_type().is_dir() {
-                let total = entry.header().size().unwrap_or(0);
+                let total = real_size(&entry, sparse.as_ref());
                 let mut buf = Vec::new();
-                entry.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
+                let content = tar_sparse::content(&mut entry, sparse, &norm)?;
+                content.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
                 return Ok(build_preview(&norm, &buf, total));
             }
         }

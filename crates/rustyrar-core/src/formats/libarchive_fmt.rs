@@ -31,7 +31,7 @@ use crate::RustyRarError;
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::sevenz_plan::physical_memory;
 use crate::formats::{
-    build_listing_from_volumes, format_unix_timestamp, make_entry, matches_selection,
+    EXTRA_DATA, build_listing_from_volumes, cab_table, format_unix_timestamp, make_entry, matches_selection,
 };
 use crate::model::{ArchiveFormat, ArchiveListing, PreviewContent, TestSummary};
 use crate::preview::{build_preview, max_preview_bytes_for_entry};
@@ -129,7 +129,8 @@ const GUESSED_NAME: &str =
     "the encoding of its name is unknown, so some characters may be wrong";
 const UNREADABLE_NAME: &str = "its name cannot be read, so it got another one";
 const UNREADABLE_OWNER: &str = "its owner or access list cannot be read";
-const EXTRA_DATA: &str = "extra data after the end of the archive was ignored";
+const UDF_IGNORED: &str = "only the ISO 9660 part of this disc image was read; its UDF part may \
+                           have more files, and macOS can open the whole image";
 
 fn is_stream(format: ArchiveFormat) -> bool {
     matches!(format, ArchiveFormat::Bz2 | ArchiveFormat::Xz)
@@ -199,8 +200,9 @@ trait Input {
         Ok(None)
     }
 
-    /// Read what is left, so that all checksums are verified. Returns whether other data follows.
-    fn finish(&mut self) -> Result<bool, RustyRarError> {
+    /// Read what is left, so that all checksums are verified. Returns whether there is other data
+    /// than zeros after the first `used` bytes.
+    fn finish(&mut self, _used: u64) -> Result<bool, RustyRarError> {
         Ok(false)
     }
 }
@@ -796,6 +798,9 @@ impl<'a> Job<'a> {
 struct Stream<'a> {
     archive: Archive<'a>,
     job: Job<'a>,
+    position: u64,
+    /// The position after the last byte that is not zero.
+    data_end: u64,
 }
 
 impl<'a> Stream<'a> {
@@ -822,14 +827,19 @@ impl<'a> Stream<'a> {
         if !matches!(archive.next()?, Some((_, sys::OK))) {
             return Err(archive.error());
         }
-        Ok(Self { archive, job })
+        Ok(Self { archive, job, position: 0, data_end: 0 })
     }
 }
 
 impl Read for Stream<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // The size is not known, so it is never compared.
-        self.archive.read_data(buf, None).map_err(io::Error::other)
+        let count = self.archive.read_data(buf, None).map_err(io::Error::other)?;
+        if let Some(last) = buf[..count].iter().rposition(|byte| *byte != 0) {
+            self.data_end = self.position + last as u64 + 1;
+        }
+        self.position += count as u64;
+        Ok(count)
     }
 }
 
@@ -838,9 +848,9 @@ impl Input for Stream<'_> {
         Read::read(self, buf)
     }
 
-    fn finish(&mut self) -> Result<bool, RustyRarError> {
+    fn finish(&mut self, used: u64) -> Result<bool, RustyRarError> {
         io::copy(self, &mut io::sink()).map_err(from_io)?;
-        has_extra_data(&self.job, self.archive.input_used())
+        Ok(has_extra_data(&self.job, self.archive.input_used())? || self.data_end > used)
     }
 }
 
@@ -916,8 +926,11 @@ struct Reader<'a> {
     archive: Archive<'a>,
     job: Job<'a>,
     latin1: bool,
-    /// The number of the current entry, for names that cannot be read.
+    /// The number of the current entry, also for names that cannot be read.
     count: u64,
+    /// The size of the file, for all but TAR.
+    file_size: u64,
+    repetition: Repetition,
     in_entry: bool,
     /// The size of the last file. In an ISO, a hard link always leads to that one.
     last_size: Option<u64>,
@@ -928,13 +941,29 @@ impl<'a> Reader<'a> {
         if job.format == ArchiveFormat::Lha {
             prepare_lha();
         }
+        let mut file_size = 0;
         let input: Box<dyn Input + 'a> = if is_tar(job.format) {
             Box::new(Stream::open(job)?)
         } else {
-            Box::new(job.file()?)
+            let file = job.file()?;
+            file_size = file.size;
+            // Even an LHA file without entries has a mark for its end.
+            if file_size == 0 {
+                return Err(archive_error(job.format, "the file is empty"));
+            }
+            Box::new(file)
         };
         let archive = Archive::open(input, job.format, Mode::Entries { latin1 }, job.cancel)?;
-        Ok(Self { archive, job, latin1, count: 0, in_entry: false, last_size: None })
+        Ok(Self {
+            archive,
+            job,
+            latin1,
+            count: 0,
+            file_size,
+            repetition: Repetition::default(),
+            in_entry: false,
+            last_size: None,
+        })
     }
 
     /// The next entry, without the one for the folder that was packed.
@@ -953,11 +982,39 @@ impl<'a> Reader<'a> {
                 return Ok(None);
             };
             self.in_entry = true;
+            self.check_count()?;
             let item = self.item(entry, code)?;
+            if self.job.format == ArchiveFormat::Iso
+                && self.repetition.found(&item.name, self.archive.input_used())
+            {
+                let message = "the file is damaged, its list of files repeats itself";
+                return Err(archive_error(self.job.format, message));
+            }
             if !matches!(item.name.as_str(), "" | "." | "./") {
                 return Ok(Some(item));
             }
         }
+    }
+
+    /// A damaged file can make libarchive return entries forever.
+    fn check_count(&self) -> Result<(), RustyRarError> {
+        // The size of the smallest header, and the most entries.
+        let (header, most) = match self.job.format {
+            ArchiveFormat::Iso => (34, 2_000_000),
+            ArchiveFormat::Lha => (22, 2_000_000),
+            ArchiveFormat::Cab => (17, 65_535),
+            // Each entry of a TAR uses up a part of it.
+            _ => return Ok(()),
+        };
+        if self.count > most {
+            let message = format!("it has more than {most} entries");
+            return Err(archive_error(self.job.format, &message));
+        }
+        if self.count > self.file_size / header {
+            let message = "the file is damaged, it is too small for its number of entries";
+            return Err(archive_error(self.job.format, message));
+        }
+        Ok(())
     }
 
     fn item(&mut self, entry: *mut sys::Entry, code: c_int) -> Result<Item, RustyRarError> {
@@ -1032,7 +1089,8 @@ impl<'a> Reader<'a> {
         let mode = match (format, perm) {
             _ if !tells_modes => None,
             // libarchive makes these up when the archive has no mode, which CAB never has.
-            (ArchiveFormat::Cab | ArchiveFormat::Lha, 0o666 | 0o777) => None,
+            (ArchiveFormat::Cab | ArchiveFormat::Lha, 0o666) if matches!(kind, Kind::File) => None,
+            (ArchiveFormat::Lha, 0o777) if !matches!(kind, Kind::File) => None,
             (ArchiveFormat::Cab, _) => Some(0o444),
             _ => Some(perm),
         };
@@ -1074,10 +1132,40 @@ impl<'a> Reader<'a> {
     fn finish(mut self) -> Result<bool, RustyRarError> {
         let has_extra_data = match self.job.format {
             ArchiveFormat::Lha => has_extra_data(&self.job, self.archive.input_used())?,
-            _ => self.archive.source().input.finish()?,
+            _ => {
+                let used = self.archive.input_used();
+                self.archive.source().input.finish(used)?
+            }
         };
         self.job.finished();
         Ok(has_extra_data)
+    }
+}
+
+/// Finds out that the same entries come again and again, without remembering them all: one is
+/// kept, and replaced after twice as many entries each time.
+#[derive(Default)]
+struct Repetition {
+    kept: (String, u64),
+    seen: u32,
+    count: u64,
+    replace_at: u64,
+}
+
+impl Repetition {
+    /// `place` is the position in the file. Some discs have two files with the same name, so one
+    /// repetition is not enough.
+    fn found(&mut self, name: &str, place: u64) -> bool {
+        const ENOUGH: u32 = 3;
+        if self.count == self.replace_at {
+            self.kept = (name.to_owned(), place);
+            self.seen = 0;
+            self.replace_at = self.count * 2 + 1;
+        } else if self.kept.1 == place && self.kept.0 == name {
+            self.seen += 1;
+        }
+        self.count += 1;
+        self.seen >= ENOUGH
     }
 }
 
@@ -1222,6 +1310,43 @@ fn single_volume(path: &Path, format: ArchiveFormat) -> Result<VolumeSet, RustyR
     Ok(vol_set)
 }
 
+/// Look for what libarchive would misread. Returns whether this ISO also has a UDF part, which
+/// libarchive does not know. `with_data` is for `cab_table`.
+fn check_file(job: Job<'_>, with_data: bool) -> Result<bool, RustyRarError> {
+    /// The descriptors start here, and each has a sector.
+    const FIRST: u64 = 16;
+    const SECTOR: usize = 2048;
+    match job.format {
+        ArchiveFormat::Cab => {
+            cab_table::check(job.path, with_data, job.cancel)?;
+            return Ok(false);
+        }
+        ArchiveFormat::Iso => {}
+        _ => return Ok(false),
+    }
+    let mut file = File::open(job.path)?;
+    file.seek(SeekFrom::Start(FIRST * SECTOR as u64))?;
+    let (mut has_iso, mut has_udf) = (false, false);
+    let mut sector = Vec::new();
+    // Real discs have only a few.
+    for _ in 0..256 {
+        sector.clear();
+        (&mut file).take(SECTOR as u64).read_to_end(&mut sector)?;
+        match sector.get(1..6) {
+            Some(b"CD001") => has_iso = true,
+            Some(b"NSR02" | b"NSR03") => has_udf = true,
+            Some(b"BEA01" | b"BOOT2" | b"TEA01" | b"CDW02") => {}
+            _ => break,
+        }
+    }
+    if has_udf && !has_iso {
+        return Err(RustyRarError::UnsupportedFormat(
+            "ISO with only a UDF part; macOS can open this disc image".to_owned(),
+        ));
+    }
+    Ok(has_udf)
+}
+
 /// The name of the only file in a BZ2 or XZ archive.
 fn inner_name(path: &Path, format: ArchiveFormat) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -1260,6 +1385,7 @@ pub fn list(path: &Path, format: ArchiveFormat) -> Result<ArchiveListing, RustyR
     }
     let cancel = CancelToken::new();
     let job = Job { path, format, cancel: &cancel, progress: None };
+    let has_udf = check_file(job, false)?;
     let items = if is_tar(format) {
         let mut reader = Reader::open(job, false)?;
         std::iter::from_fn(|| reader.next().transpose()).collect::<Result<_, _>>()?
@@ -1287,7 +1413,11 @@ pub fn list(path: &Path, format: ArchiveFormat) -> Result<ArchiveListing, RustyR
             None,
         )?);
     }
-    build_listing_from_volumes(&vol_set, format, entries)
+    let mut listing = build_listing_from_volumes(&vol_set, format, entries)?;
+    if has_udf {
+        listing.format_label += " • without its UDF part";
+    }
+    Ok(listing)
 }
 
 pub fn extract(
@@ -1298,6 +1428,10 @@ pub fn extract(
 ) -> Result<(), RustyRarError> {
     single_volume(path, format)?;
     let job = Job { path, format, cancel: ex.cancel, progress: Some(ex.tracker) };
+    let archive_name = path.file_name().unwrap_or_default().to_string_lossy();
+    if check_file(job, true)? {
+        ex.report(&archive_name, UDF_IGNORED);
+    }
     let has_extra_data = if is_stream(format) {
         ex.tracker.set_totals(1, 0);
         // First, so that an archive that cannot be read asks no questions.
@@ -1309,7 +1443,7 @@ pub fn extract(
         };
         io::copy(&mut stream, &mut out).map_err(from_io)?;
         // Before the file is put in place, because this can find damage.
-        let has_extra_data = stream.finish()?;
+        let has_extra_data = stream.finish(u64::MAX)?;
         out.commit()?;
         job.finished();
         has_extra_data
@@ -1317,8 +1451,7 @@ pub fn extract(
         extract_entries(job, selected, ex)?
     };
     if has_extra_data {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        ex.report(&name, EXTRA_DATA);
+        ex.report(&archive_name, EXTRA_DATA);
     }
     Ok(())
 }
@@ -1415,13 +1548,14 @@ pub fn test(
     cancel.check()?;
     let vol_set = single_volume(path, format)?;
     let job = Job { path, format, cancel, progress: Some(tracker) };
+    check_file(job, true)?;
     let mut sink = TrackedWriter::new(io::sink(), tracker, cancel);
     let (mut files, mut bytes) = (0, 0u64);
     if is_stream(format) {
         tracker.set_totals(1, 0);
         let mut stream = Stream::open(job)?;
         bytes = io::copy(&mut stream, &mut sink).map_err(from_io)?;
-        stream.finish()?;
+        stream.finish(u64::MAX)?;
         job.finished();
         files = 1;
         tracker.inc_files(1);
@@ -1474,6 +1608,7 @@ pub fn preview(
     let limit = (max_preview_bytes_for_entry(entry_path) + 1) as u64;
     let cancel = CancelToken::new();
     let job = Job { path, format, cancel: &cancel, progress: None };
+    check_file(job, false)?;
     let mut buf = Vec::new();
     if is_stream(format) {
         Stream::open(job)?.take(limit).read_to_end(&mut buf).map_err(from_io)?;
