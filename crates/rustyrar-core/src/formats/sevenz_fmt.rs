@@ -39,8 +39,9 @@ use crate::volume::{ArchiveSink, MultiVolumeReader, VolumeSet, resolve_volume_se
 /// 7-Zip on Unix sets this attribute and puts the mode in the high half.
 const UNIX_MODE: u32 = 0x8000;
 /// The most memory for the list of files. It is compressed as a whole, so a small archive can ask for
-/// much more. This is enough for some million entries.
-const MAX_HEADER_KB: usize = 1 << 20;
+/// much more, and the library says no only when it has used this much. A million entries with
+/// paths of 100 letters need 400 MB, and the 128 MB of names that are allowed 384 MB.
+const MAX_HEADER_KB: usize = 640 << 10;
 
 // ---- Reading ----
 
@@ -76,9 +77,20 @@ impl<R: Read + Seek> Reader<R> {
         let mut read = |limit_kb| Archive::read_with_memory_limit(&mut source, &password, limit_kb);
         let header_kb = limit_kb.min(MAX_HEADER_KB);
         let archive = match read(header_kb) {
-            // The library keeps this limit for the decoders, and has no other way to change it.
-            Ok(archive) if header_kb < limit_kb && needs_more(&archive, header_kb) => read(limit_kb),
-            result => result,
+            Ok(archive) => {
+                let mut names = Names::new(ArchiveFormat::SevenZ, true);
+                archive.files.iter().try_for_each(|entry| names.add(entry.name().len()))?;
+                // The library keeps this limit for the decoders, and has no other way to change it.
+                // The list is read again, so the first one has to go before: both would be there
+                // at the same time.
+                if header_kb < limit_kb && needs_more(&archive, header_kb) {
+                    drop(archive);
+                    read(limit_kb)
+                } else {
+                    Ok(archive)
+                }
+            }
+            error => error,
         };
         let archive = archive.map_err(|e| {
             // With a password, the library reports any damage as a wrong one.
@@ -89,8 +101,6 @@ impl<R: Read + Seek> Reader<R> {
                 reading_error(&e, None)
             }
         })?;
-        let mut names = Names::new(ArchiveFormat::SevenZ, true);
-        archive.files.iter().try_for_each(|entry| names.add(entry.name().len()))?;
         Ok(Self { archive, source, password, header_kb, verified: 0 })
     }
 
@@ -1082,6 +1092,11 @@ mod tests {
     /// The archive of one file with 5 bytes, which names a dictionary of 4 GiB and a size of `size`
     /// bytes. The header is not compressed.
     fn hostile_archive(size: u64) -> Vec<u8> {
+        hostile_archive_with("a", size)
+    }
+
+    /// The same, with this name for the file.
+    fn hostile_archive_with(name: &str, size: u64) -> Vec<u8> {
         let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
         let entry = Entry::new_file("a");
         writer.push_archive_entry(entry, Some(&b"hello"[..])).unwrap();
@@ -1099,6 +1114,13 @@ mod tests {
         changed.push(0xff);
         changed.extend(size.to_le_bytes());
         changed.extend(&header[sizes + 2..]);
+        // The names: their length, a zero, and each one in UTF-16 with a zero at its end.
+        let names = changed.windows(7).position(|w| w == [0x11, 5, 0, b'a', 0, 0, 0]).unwrap();
+        let text: Vec<u8> = name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        let len = text.len() + 1;
+        assert!(len < 1 << 21);
+        let len = [0xc0 | (len >> 16) as u8, len as u8, (len >> 8) as u8];
+        changed.splice(names + 1..names + 7, [&len[..], &[0], &text].concat());
 
         bytes[20..28].copy_from_slice(&(changed.len() as u64).to_le_bytes());
         bytes[28..32].copy_from_slice(&crc32fast::hash(&changed).to_le_bytes());
@@ -1117,6 +1139,42 @@ mod tests {
         let result = extract_entries(reader, &[], &ex);
         drop(ex);
         (result, dest.exists())
+    }
+
+    /// Counts what is read.
+    struct Tallied<'a>(Cursor<Vec<u8>>, &'a std::cell::Cell<usize>);
+
+    impl Read for Tallied<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let count = self.0.read(buf)?;
+            self.1.set(self.1.get() + count);
+            Ok(count)
+        }
+    }
+
+    impl Seek for Tallied<'_> {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+
+    /// For a large dictionary, the list of files is read again with another limit. The first one
+    /// must be gone by then, and names that are refused need no second one.
+    #[test]
+    fn names_are_refused_before_the_list_is_read_again() {
+        let read = std::cell::Cell::new(0);
+        let open = |name: &str| {
+            let archive = hostile_archive_with(name, 5);
+            let len = archive.len();
+            read.set(0);
+            let result = Reader::new(Tallied(Cursor::new(archive), &read), None, 8 << 30);
+            (result.map(|reader| reader.archive.files.len()), read.get() as f64 / len as f64)
+        };
+        let (result, times) = open("a");
+        assert!(matches!(result, Ok(1)) && times > 1.5, "{times}");
+        let (result, times) = open(&"n".repeat(70_000));
+        assert!(result.unwrap_err().to_string().contains("more than 64 KB"));
+        assert!(times < 1.5, "{times}");
     }
 
     #[test]
