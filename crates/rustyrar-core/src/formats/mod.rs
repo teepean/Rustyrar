@@ -5,7 +5,7 @@ pub mod zip_fmt;
 pub mod zstd_fmt;
 
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -22,11 +22,92 @@ use crate::RustyRarError;
 pub struct InputItem {
     pub disk_path: PathBuf,
     pub archive_path: String,
-    pub is_dir: bool,
+    pub kind: ItemKind,
+    /// The Unix file type and permissions, without the set-ID and sticky bits.
+    pub mode: Option<u32>,
+    pub modified: Option<SystemTime>,
     pub size: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemKind {
+    File,
+    Dir,
+    /// A symbolic link with its target. Only on Unix, other systems pack what it points to.
+    Symlink(PathBuf),
+}
+
+impl InputItem {
+    pub fn is_dir(&self) -> bool {
+        self.kind == ItemKind::Dir
+    }
+
+    /// `meta` must not follow a link, on Unix.
+    fn new(
+        disk_path: &Path,
+        archive_path: String,
+        meta: &fs::Metadata,
+    ) -> Result<Self, RustyRarError> {
+        let kind = if meta.is_dir() {
+            ItemKind::Dir
+        } else if cfg!(unix) && meta.is_symlink() {
+            let target = fs::read_link(disk_path).map_err(|e| input_error(disk_path, e))?;
+            ItemKind::Symlink(target)
+        } else {
+            ItemKind::File
+        };
+        #[cfg(unix)]
+        let mode = Some(std::os::unix::fs::MetadataExt::mode(meta) & 0o170_777);
+        #[cfg(not(unix))]
+        let mode = None;
+        Ok(Self {
+            disk_path: disk_path.to_path_buf(),
+            archive_path,
+            size: if kind == ItemKind::File { meta.len() } else { 0 },
+            kind,
+            mode,
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+/// An error about an input, with its name.
+pub(crate) fn input_error(path: &Path, error: io::Error) -> io::Error {
+    let message = format!("cannot read '{}': {error}", path.display());
+    io::Error::new(error.kind(), message)
+}
+
+/// Names the input file in the errors of reading it.
+pub(crate) struct InputReader<'a, R> {
+    inner: R,
+    path: &'a Path,
+}
+
+impl<'a, R> InputReader<'a, R> {
+    pub fn new(inner: R, path: &'a Path) -> Self {
+        Self { inner, path }
+    }
+}
+
+impl<R: Read> Read for InputReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf).map_err(|e| input_error(self.path, e))
+    }
+}
+
+pub(crate) fn open_input(path: &Path) -> io::Result<InputReader<'_, File>> {
+    let file = File::open(path).map_err(|e| input_error(path, e))?;
+    Ok(InputReader::new(file, path))
+}
+
+/// Seconds since 1970. Earlier dates become 1970.
+pub(crate) fn unix_seconds(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 /// Recursively scan input paths with `walkdir` into clean relative archive entries.
+///
+/// Links are not followed, also when one is an input itself.
 ///
 /// An older archive at `output_path` is skipped when it is inside one of the input folders, so it
 /// is not packed into the archive that replaces it.
@@ -46,35 +127,41 @@ pub fn collect_input_items(
     let mut total_bytes = 0u64;
 
     for raw_input in inputs {
-        if !raw_input.exists() {
-            return Err(RustyRarError::InvalidInput(format!(
+        let meta = if cfg!(unix) {
+            fs::symlink_metadata(raw_input)
+        } else {
+            fs::metadata(raw_input)
+        };
+        let meta = meta.map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => RustyRarError::InvalidInput(format!(
                 "input path does not exist: {}",
                 raw_input.display()
-            )));
-        }
+            )),
+            _ => input_error(raw_input, e).into(),
+        })?;
 
         let base_parent = raw_input.parent().unwrap_or_else(|| Path::new(""));
-        if raw_input.is_file() {
+        if !meta.is_dir() {
             let file_name = raw_input
                 .file_name()
                 .and_then(|s| s.to_str())
                 .ok_or_else(|| RustyRarError::InvalidInput("invalid input filename".to_owned()))?;
             let archive_path = normalize_archive_entry_path(file_name)?;
             if seen.insert(archive_path.clone()) {
-                let size = fs::metadata(raw_input)?.len();
-                total_bytes = total_bytes.saturating_add(size);
-                items.push(InputItem {
-                    disk_path: raw_input.clone(),
-                    archive_path,
-                    is_dir: false,
-                    size,
-                });
+                let item = InputItem::new(raw_input, archive_path, &meta)?;
+                total_bytes = total_bytes.saturating_add(item.size);
+                items.push(item);
             }
             continue;
         }
 
         // Directory: walk recursively including the root folder name.
-        for entry_res in WalkDir::new(raw_input).follow_links(false) {
+        let walk = WalkDir::new(raw_input)
+            .follow_links(false)
+            .into_iter()
+            // The files the Finder leaves in folders, unless one is an input itself.
+            .filter_entry(|e| !cfg!(unix) || e.depth() == 0 || e.file_name() != ".DS_Store");
+        for entry_res in walk {
             let entry = entry_res.map_err(|e| RustyRarError::Io(e.into()))?;
             // The name is compared first because resolving the path of every file is slow.
             if let Some(old) = &old_archive
@@ -96,19 +183,10 @@ pub fn collect_input_items(
             if !seen.insert(archive_path.clone()) {
                 continue;
             }
-            let is_dir = entry.file_type().is_dir();
-            let size = if is_dir {
-                0
-            } else {
-                entry.metadata().map(|m| m.len()).unwrap_or(0)
-            };
-            total_bytes = total_bytes.saturating_add(size);
-            items.push(InputItem {
-                disk_path: entry.path().to_path_buf(),
-                archive_path,
-                is_dir,
-                size,
-            });
+            let meta = entry.metadata().map_err(|e| RustyRarError::Io(e.into()))?;
+            let item = InputItem::new(entry.path(), archive_path, &meta)?;
+            total_bytes = total_bytes.saturating_add(item.size);
+            items.push(item);
         }
     }
 

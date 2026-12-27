@@ -9,8 +9,8 @@ use tar::{Archive, Builder};
 
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::{
-    WholeEntry, build_listing_from_volumes, collect_input_items, format_unix_timestamp, make_entry,
-    matches_selection,
+    InputItem, InputReader, ItemKind, WholeEntry, build_listing_from_volumes, collect_input_items,
+    format_unix_timestamp, input_error, make_entry, matches_selection, open_input, unix_seconds,
 };
 use crate::model::{
     ArchiveEntry, ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent,
@@ -219,13 +219,13 @@ pub fn create_tar_or_gz(
                 ));
             }
             let src = &inputs[0];
-            let total = fs::metadata(src)?.len();
+            let total = fs::metadata(src).map_err(|e| input_error(src, e))?.len();
             tracker.set_totals(1, total);
             tracker.set_current_file(src.file_name().unwrap_or_default().to_string_lossy());
 
             let sink = ArchiveSink::create(output_path, volume_size)?;
             let mut encoder = GzEncoder::new(sink, Compression::new(level.gzip_level()));
-            let mut reader = TrackedReader::new(BufReader::new(File::open(src)?), tracker, cancel);
+            let mut reader = TrackedReader::new(BufReader::new(open_input(src)?), tracker, cancel);
             io::copy(&mut reader, &mut encoder)?;
             let sink = encoder.finish()?;
             let (final_path, volume_count) = sink.commit()?;
@@ -246,7 +246,7 @@ pub fn create_tar_or_gz(
         }
         ArchiveFormat::Tar | ArchiveFormat::TarGz => {
             let (items, total_bytes) = collect_input_items(inputs, output_path)?;
-            let file_count = items.iter().filter(|i| !i.is_dir).count() as u64;
+            let file_count = items.iter().filter(|i| !i.is_dir()).count() as u64;
             tracker.set_totals(file_count, total_bytes);
 
             let sink = ArchiveSink::create(output_path, volume_size)?;
@@ -283,27 +283,53 @@ pub fn create_tar_or_gz(
 
 pub fn write_tar_items<W: Write>(
     builder: &mut Builder<W>,
-    items: &[crate::formats::InputItem],
+    items: &[InputItem],
     tracker: &ProgressTracker,
     cancel: &CancelToken,
 ) -> Result<(), RustyRarError> {
     for item in items {
         cancel.check()?;
         tracker.set_current_file(&item.archive_path);
-        if item.is_dir {
-            builder.append_dir(&item.archive_path, &item.disk_path)?;
-        } else {
-            let mut file = TrackedReader::new(File::open(&item.disk_path)?, tracker, cancel);
-            let meta = fs::metadata(&item.disk_path)?;
-            let mut header = tar::Header::new_gnu();
-            header.set_metadata(&meta);
-            header.set_size(meta.len());
-            header.set_cksum();
-            builder.append_data(&mut header, &item.archive_path, &mut file)?;
-            tracker.inc_files(1);
+        let path = item.disk_path.as_path();
+        let failed = |e| input_error(path, e);
+        match &item.kind {
+            ItemKind::Dir => {
+                let meta = fs::metadata(path).map_err(failed)?;
+                let mut header = tar_header(&meta, item);
+                builder.append_data(&mut header, &item.archive_path, io::empty())?;
+            }
+            ItemKind::Symlink(target) => {
+                let meta = fs::symlink_metadata(path).map_err(failed)?;
+                let mut header = tar_header(&meta, item);
+                builder.append_link(&mut header, &item.archive_path, target)?;
+            }
+            ItemKind::File => {
+                let file = File::open(path).map_err(failed)?;
+                let meta = file.metadata().map_err(failed)?;
+                let mut header = tar_header(&meta, item);
+                header.set_size(meta.len());
+                // The header already has the size, so no more and no less may follow.
+                let data = WholeEntry::new(file.take(meta.len()), meta.len());
+                let mut data = TrackedReader::new(InputReader::new(data, path), tracker, cancel);
+                builder.append_data(&mut header, &item.archive_path, &mut data)?;
+                tracker.inc_files(1);
+            }
         }
     }
     Ok(())
+}
+
+fn tar_header(meta: &fs::Metadata, item: &InputItem) -> tar::Header {
+    let mut header = tar::Header::new_gnu();
+    header.set_metadata(meta);
+    // The entry type has the file type.
+    if let Some(mode) = item.mode {
+        header.set_mode(mode & 0o777);
+    }
+    if let Some(modified) = item.modified {
+        header.set_mtime(unix_seconds(modified));
+    }
+    header
 }
 
 pub fn extract_tar(

@@ -1,17 +1,18 @@
+use chrono::{Datelike, Timelike};
 use rayon::prelude::*;
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 use zip::read::ZipFile;
-use zip::write::SimpleFileOptions;
+use zip::write::{FileOptions, FullFileOptions, SimpleFileOptions};
 use zip::{AesMode, CompressionMethod, System, ZipArchive, ZipWriter};
 
 use crate::extract_out::{EntryMeta, Extractor, entry_key};
 use crate::formats::{
-    add_symlink, build_listing_from_volumes, collect_input_items, is_symlink_mode, make_entry,
-    matches_selection, read_link_target,
+    InputItem, ItemKind, add_symlink, build_listing_from_volumes, collect_input_items, input_error,
+    is_symlink_mode, make_entry, matches_selection, open_input, read_link_target, unix_seconds,
 };
 use crate::model::{
     ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent, TestSummary,
@@ -138,18 +139,6 @@ pub fn list_zip(path: &Path, password: Option<&str>) -> Result<ArchiveListing, R
     build_listing_from_volumes(&vol_set, ArchiveFormat::Zip, entries)
 }
 
-enum PreparedZipPayload {
-    InMemory(Vec<u8>),
-    StreamFromDisk,
-}
-
-struct PreparedZipEntry {
-    archive_path: String,
-    disk_path: std::path::PathBuf,
-    is_dir: bool,
-    payload: PreparedZipPayload,
-}
-
 /// Create a `.zip` (or split `.zip.001`..) archive with Rayon parallel file loading + optional AES-256 encryption.
 pub fn create_zip(
     inputs: &[std::path::PathBuf],
@@ -164,40 +153,22 @@ pub fn create_zip(
     cancel.check()?;
 
     let (items, total_bytes) = collect_input_items(inputs, output_path)?;
-    let file_count = items.iter().filter(|i| !i.is_dir).count() as u64;
+    let file_count = items.iter().filter(|i| !i.is_dir()).count() as u64;
     tracker.set_totals(file_count, total_bytes);
 
     let pool = build_rayon_pool(threads)?;
     const PARALLEL_READ_CAP: u64 = 16 * 1024 * 1024;
-    let prepared: Vec<PreparedZipEntry> = pool.install(|| {
+    // The content of the small files. Larger ones are read while the archive is written.
+    let prepared: Vec<Option<Vec<u8>>> = pool.install(|| {
         items
             .par_iter()
             .map(|item| {
                 cancel.check()?;
-                if item.is_dir {
-                    return Ok(PreparedZipEntry {
-                        archive_path: item.archive_path.clone(),
-                        disk_path: item.disk_path.clone(),
-                        is_dir: true,
-                        payload: PreparedZipPayload::StreamFromDisk,
-                    });
+                if item.kind != ItemKind::File || item.size > PARALLEL_READ_CAP {
+                    return Ok(None);
                 }
-                if item.size <= PARALLEL_READ_CAP {
-                    let data = fs::read(&item.disk_path)?;
-                    Ok(PreparedZipEntry {
-                        archive_path: item.archive_path.clone(),
-                        disk_path: item.disk_path.clone(),
-                        is_dir: false,
-                        payload: PreparedZipPayload::InMemory(data),
-                    })
-                } else {
-                    Ok(PreparedZipEntry {
-                        archive_path: item.archive_path.clone(),
-                        disk_path: item.disk_path.clone(),
-                        is_dir: false,
-                        payload: PreparedZipPayload::StreamFromDisk,
-                    })
-                }
+                let path = &item.disk_path;
+                Ok(Some(fs::read(path).map_err(|e| input_error(path, e))?))
             })
             .collect::<Result<Vec<_>, RustyRarError>>()
     })?;
@@ -219,41 +190,50 @@ pub fn create_zip(
         base_options
     };
 
-    for entry in prepared {
+    for (item, data) in items.iter().zip(prepared) {
         cancel.check()?;
-        tracker.set_current_file(&entry.archive_path);
-        if entry.is_dir {
-            writer.add_directory(&entry.archive_path, SimpleFileOptions::default())?;
-            continue;
-        }
-
-        match entry.payload {
-            PreparedZipPayload::InMemory(data) => {
-                writer.start_file(&entry.archive_path, file_options)?;
-                let mut tw = TrackedWriter::new(&mut writer, tracker, cancel);
-                tw.write_all(&data)?;
-                tracker.inc_files(1);
+        tracker.set_current_file(&item.archive_path);
+        let path = item.disk_path.as_path();
+        match &item.kind {
+            ItemKind::Dir => {
+                let options = with_details(SimpleFileOptions::default(), item)?;
+                writer.add_directory(&item.archive_path, options)?;
+                continue;
             }
-            PreparedZipPayload::StreamFromDisk => {
-                let opts = if fs::metadata(&entry.disk_path)?.len() > u32::MAX as u64 {
-                    file_options.large_file(true)
+            ItemKind::Symlink(target) => {
+                let target = target.to_str().ok_or_else(|| {
+                    RustyRarError::InvalidInput(format!(
+                        "the target of the link '{}' is not valid UTF-8",
+                        path.display()
+                    ))
+                })?;
+                let options = with_details(file_options, item)?;
+                writer.add_symlink(&item.archive_path, target, options)?;
+            }
+            ItemKind::File => {
+                let options = with_details(file_options, item)?;
+                if let Some(data) = data {
+                    writer.start_file(&item.archive_path, options)?;
+                    let mut tw = TrackedWriter::new(&mut writer, tracker, cancel);
+                    tw.write_all(&data)?;
                 } else {
-                    file_options
-                };
-                writer.start_file(&entry.archive_path, opts)?;
-                let mut f = BufReader::with_capacity(1024 * 1024, File::open(&entry.disk_path)?);
-                let mut tw = TrackedWriter::new(&mut writer, tracker, cancel);
-                let mut buf = vec![0u8; 1024 * 1024];
-                loop {
-                    let n = f.read(&mut buf)?;
-                    if n == 0 {
-                        break;
+                    let mut f = open_input(path)?;
+                    let len = fs::metadata(path).map_err(|e| input_error(path, e))?.len();
+                    let options = options.large_file(len > u32::MAX.into());
+                    writer.start_file(&item.archive_path, options)?;
+                    let mut tw = TrackedWriter::new(&mut writer, tracker, cancel);
+                    let mut buf = vec![0u8; 1024 * 1024];
+                    loop {
+                        let n = f.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        tw.write_all(&buf[..n])?;
                     }
-                    tw.write_all(&buf[..n])?;
                 }
-                tracker.inc_files(1);
             }
         }
+        tracker.inc_files(1);
     }
 
     let sink = writer.finish()?;
@@ -271,6 +251,48 @@ pub fn create_zip(
         volume_count,
         skipped: Vec::new(),
     })
+}
+
+/// Add the mode and date of `item` to the options of its entry.
+fn with_details<'k>(
+    mut options: FileOptions<'k, 'static, ()>,
+    item: &InputItem,
+) -> Result<FullFileOptions<'k, 'static>, RustyRarError> {
+    if let Some(mode) = item.mode {
+        options = options.unix_permissions(mode);
+    }
+    let Some(modified) = item.modified else {
+        return Ok(options.into_full_options());
+    };
+    // The extended timestamp has no time zone, unlike the DOS date.
+    let seconds = unix_seconds(modified);
+    let timestamp = u32::try_from(seconds).unwrap_or(u32::MAX);
+    Ok(options
+        .last_modified_time(dos_time(seconds))
+        .with_extended_timestamp(Some(timestamp), None, None)?)
+}
+
+/// The DOS date is in local time and holds the years 1980 to 2107.
+fn dos_time(seconds: u64) -> zip::DateTime {
+    // Beyond 2107, and small enough for `chrono`.
+    let seconds = seconds.min(1 << 33) as i64;
+    let Some(utc) = chrono::DateTime::from_timestamp(seconds, 0) else {
+        return zip::DateTime::default();
+    };
+    let time = utc.with_timezone(&chrono::Local).naive_local();
+    if time.year() > 2107 {
+        return zip::DateTime::from_date_and_time(2107, 12, 31, 23, 59, 58).unwrap_or_default();
+    }
+    // Before 1980 this fails, and the default is 1980-01-01.
+    zip::DateTime::from_date_and_time(
+        time.year() as u16,
+        time.month() as u8,
+        time.day() as u8,
+        time.hour() as u8,
+        time.minute() as u8,
+        time.second() as u8,
+    )
+    .unwrap_or_default()
 }
 
 /// Extract a `.zip` (or split `.zip.001`..) archive in parallel using Rayon worker-local `ZipArchive` handles.

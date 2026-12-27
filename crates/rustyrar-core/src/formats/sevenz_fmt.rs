@@ -3,14 +3,14 @@ use sevenz_rust::{
     AesEncoderOptions, Password, SevenZArchiveEntry, SevenZMethodConfiguration, SevenZReader,
     SevenZWriter,
 };
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::{
-    WholeEntry, add_symlink, build_listing_from_volumes, collect_input_items, from_windows_time,
-    is_symlink_mode, make_entry, matches_selection, read_link_target,
+    ItemKind, WholeEntry, add_symlink, build_listing_from_volumes, collect_input_items,
+    from_windows_time, is_symlink_mode, make_entry, matches_selection, open_input, read_link_target,
 };
 use crate::model::{
     ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent, TestSummary,
@@ -74,8 +74,24 @@ pub fn create_7z(
 ) -> Result<OperationSummary, RustyRarError> {
     cancel.check()?;
 
-    let (items, total_bytes) = collect_input_items(inputs, output_path)?;
-    let file_count = items.iter().filter(|i| !i.is_dir).count() as u64;
+    let (items, mut total_bytes) = collect_input_items(inputs, output_path)?;
+    // The writer stores what a link to a file points to, and cannot store any other link.
+    for item in &items {
+        if matches!(item.kind, ItemKind::Symlink(_)) {
+            match fs::metadata(&item.disk_path) {
+                Ok(target) if target.is_file() => {
+                    total_bytes = total_bytes.saturating_add(target.len());
+                }
+                _ => {
+                    return Err(RustyRarError::InvalidInput(format!(
+                        "7Z cannot store the link '{}', which does not lead to a file",
+                        item.disk_path.display()
+                    )));
+                }
+            }
+        }
+    }
+    let file_count = items.iter().filter(|i| !i.is_dir()).count() as u64;
     tracker.set_totals(file_count, total_bytes);
 
     let sink = ArchiveSink::create(output_path, volume_size)?;
@@ -98,12 +114,12 @@ pub fn create_7z(
         cancel.check()?;
         tracker.set_current_file(&item.archive_path);
         let entry = SevenZArchiveEntry::from_path(&item.disk_path, item.archive_path.clone());
-        if item.is_dir {
+        if item.is_dir() {
             writer
                 .push_archive_entry::<File>(entry, None)
                 .map_err(|e| map_7z_error(e, false))?;
         } else {
-            let f = TrackedReader::new(File::open(&item.disk_path)?, tracker, cancel);
+            let f = TrackedReader::new(open_input(&item.disk_path)?, tracker, cancel);
             writer
                 .push_archive_entry(entry, Some(f))
                 .map_err(|e| map_7z_error(e, false))?;

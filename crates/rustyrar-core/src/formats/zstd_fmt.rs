@@ -1,11 +1,12 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
 use tar::Builder;
 
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::{
-    build_listing_from_volumes, collect_input_items, make_entry, tar_fmt::write_tar_items,
+    build_listing_from_volumes, collect_input_items, input_error, make_entry, open_input,
+    tar_fmt::write_tar_items,
 };
 use crate::model::{
     ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent, TestSummary,
@@ -62,15 +63,16 @@ pub fn create_zst(
 
     if !use_tar {
         let src = &inputs[0];
-        let total = fs::metadata(src)?.len();
+        let total = fs::metadata(src).map_err(|e| input_error(src, e))?.len();
         tracker.set_totals(1, total);
         tracker.set_current_file(src.file_name().unwrap_or_default().to_string_lossy());
 
         let sink = ArchiveSink::create(output_path, volume_size)?;
         let mut encoder = zstd::stream::write::Encoder::new(sink, level.zstd_level())?;
+        encoder.include_checksum(true)?;
         let _ = encoder.multithread(worker_count);
 
-        let mut reader = TrackedReader::new(BufReader::new(File::open(src)?), tracker, cancel);
+        let mut reader = TrackedReader::new(BufReader::new(open_input(src)?), tracker, cancel);
         io::copy(&mut reader, &mut encoder)?;
         let sink = encoder.finish()?;
         let (final_path, volume_count) = sink.commit()?;
@@ -91,11 +93,12 @@ pub fn create_zst(
     }
 
     let (items, total_bytes) = collect_input_items(inputs, output_path)?;
-    let file_count = items.iter().filter(|i| !i.is_dir).count() as u64;
+    let file_count = items.iter().filter(|i| !i.is_dir()).count() as u64;
     tracker.set_totals(file_count, total_bytes);
 
     let sink = ArchiveSink::create(output_path, volume_size)?;
     let mut encoder = zstd::stream::write::Encoder::new(sink, level.zstd_level())?;
+    encoder.include_checksum(true)?;
     let _ = encoder.multithread(worker_count);
 
     let mut builder = Builder::new(encoder);

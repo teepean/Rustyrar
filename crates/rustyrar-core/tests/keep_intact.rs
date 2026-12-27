@@ -8,7 +8,7 @@ use rustyrar_core::{
     extract_archive_with, list_archive, preview_entry, test_archive,
 };
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -99,6 +99,21 @@ impl Fixture {
         archive
     }
 
+    /// Pack `inputs` with RustyRAR into the file `name`.
+    fn pack_own(
+        &self,
+        name: &str,
+        format: ArchiveFormat,
+        inputs: &[PathBuf],
+        password: Option<&str>,
+    ) -> Result<PathBuf, RustyRarError> {
+        let archive = self.path(name);
+        let tracker = ProgressTracker::noop("create");
+        let opts = create_opts(&archive, format, inputs, password);
+        create_archive(&opts, &tracker, &CancelToken::new())?;
+        Ok(archive)
+    }
+
     fn write(&self, name: &str, data: &[u8]) -> PathBuf {
         fs::write(self.path(name), data).unwrap();
         self.path(name)
@@ -165,6 +180,51 @@ impl Fixture {
         self.assert_date("ro");
         assert_eq!(self.names(), ["link", "ro", "run.sh"]);
     }
+}
+
+fn create_opts(
+    output: &Path,
+    format: ArchiveFormat,
+    inputs: &[PathBuf],
+    password: Option<&str>,
+) -> CreateOptions {
+    CreateOptions {
+        inputs: inputs.to_vec(),
+        output_path: output.to_path_buf(),
+        format,
+        level: CompressionLevel::Fast,
+        password: password.map(str::to_owned),
+        threads: 2,
+        volume_size: None,
+    }
+}
+
+/// The formats that store permissions, dates and links.
+const DETAIL_FORMATS: [ArchiveFormat; 4] = [
+    ArchiveFormat::Zip,
+    ArchiveFormat::Tar,
+    ArchiveFormat::TarGz,
+    ArchiveFormat::TarZst,
+];
+
+/// Extract with the tool of the system into the new folder `dest`.
+fn system_extract(archive: &Path, format: ArchiveFormat, dest: &Path) {
+    fs::create_dir(dest).unwrap();
+    let mut command = if format == ArchiveFormat::Zip {
+        let mut unzip = Command::new("/usr/bin/unzip");
+        unzip.arg("-q").arg(archive).arg("-d").arg(dest);
+        unzip
+    } else {
+        let mut tar = Command::new("/usr/bin/tar");
+        tar.arg("-xpf").arg(archive).arg("-C").arg(dest);
+        tar
+    };
+    let out = command.output().unwrap();
+    assert!(out.status.success(), "{format:?}: {out:?}");
+}
+
+fn set_date(path: &Path, date: SystemTime) {
+    File::options().write(true).open(path).unwrap().set_modified(date).unwrap();
 }
 
 fn names_in(dir: &Path) -> Vec<String> {
@@ -248,6 +308,314 @@ fn wrong_zip_password_leaves_nothing() {
     fx.assert_link("link", "run.sh");
 }
 
+// ---- Archives made by RustyRAR ----
+
+#[test]
+fn created_archives_keep_details() {
+    for (format, password) in [
+        (ArchiveFormat::Zip, None),
+        (ArchiveFormat::Zip, Some("pw")),
+        (ArchiveFormat::Tar, None),
+        (ArchiveFormat::TarGz, None),
+        (ArchiveFormat::TarZst, None),
+    ] {
+        let fx = Fixture::new();
+        let src = fx.source();
+        let inputs = ITEMS.map(|name| src.join(name));
+        let name = format!("t.{}", format.extension());
+        let archive = fx.pack_own(&name, format, &inputs, password).unwrap();
+
+        let summary = fx.extract_with(&archive, password, None).unwrap();
+        assert!(summary.skipped.is_empty(), "{format:?}: {:?}", summary.skipped);
+        assert_eq!(fx.names(), ["link", "ro", "run.sh"], "{format:?}");
+        let mut outputs = vec![fx.out()];
+        // `unzip` cannot read AES.
+        if password.is_none() {
+            let dest = fx.path("system");
+            system_extract(&archive, format, &dest);
+            outputs.push(dest);
+        }
+        for dir in outputs {
+            let meta = |name: &str| fs::symlink_metadata(dir.join(name)).unwrap();
+            assert_eq!(meta("run.sh").mode() & 0o7777, 0o755, "{format:?} {dir:?}");
+            assert_eq!(meta("ro").mode() & 0o7777, 0o555, "{format:?} {dir:?}");
+            assert_eq!(meta("run.sh").mtime(), DATE, "{format:?} {dir:?}");
+            assert_eq!(meta("ro").mtime(), DATE, "{format:?} {dir:?}");
+            assert_eq!(fs::read_link(dir.join("link")).unwrap(), Path::new("run.sh"));
+            assert_eq!(fs::read_to_string(dir.join("ro/f.txt")).unwrap(), "inside");
+        }
+    }
+}
+
+#[test]
+fn modes_are_stored_without_special_bits() {
+    let fx = Fixture::new();
+    let src = fx.source();
+    fs::set_permissions(src.join("run.sh"), fs::Permissions::from_mode(0o4755)).unwrap();
+    let inputs = ITEMS.map(|name| src.join(name));
+
+    let archive = fx.pack_own("t.zip", ArchiveFormat::Zip, &inputs, None).unwrap();
+    let mut zip = zip::ZipArchive::new(File::open(archive).unwrap()).unwrap();
+    for (name, mode) in [("run.sh", 0o100755), ("ro/", 0o040555)] {
+        assert_eq!(zip.by_name(name).unwrap().unix_mode(), Some(mode), "{name}");
+    }
+    let link = zip.by_name("link").unwrap();
+    assert_eq!(link.unix_mode().unwrap() & 0o170000, 0o120000);
+
+    let archive = fx.pack_own("t.tar", ArchiveFormat::Tar, &inputs, None).unwrap();
+    let mut tar = tar::Archive::new(File::open(archive).unwrap());
+    let mut found = Vec::new();
+    for entry in tar.entries().unwrap() {
+        let header = entry.unwrap().header().clone();
+        if !header.entry_type().is_symlink() {
+            found.push((header.path().unwrap().into_owned(), header.mode().unwrap()));
+        }
+    }
+    found.sort();
+    let expected = [("ro", 0o555), ("ro/f.txt", 0o644), ("run.sh", 0o755)];
+    assert_eq!(found, expected.map(|(name, mode)| (PathBuf::from(name), mode)));
+}
+
+#[test]
+fn folder_link_is_stored_as_a_link() {
+    for (format, password) in DETAIL_FORMATS
+        .map(|format| (format, None))
+        .into_iter()
+        .chain([(ArchiveFormat::Zip, Some("pw"))])
+    {
+        let fx = Fixture::new();
+        let src = fx.path("src");
+        fs::create_dir_all(src.join("real")).unwrap();
+        // Compressed data before the links.
+        fs::write(src.join("real/f.txt"), "text ".repeat(10_000)).unwrap();
+        for (name, target) in [("d", "real"), ("gone", "nowhere"), ("outside", "../../secret")] {
+            symlink(target, src.join(name)).unwrap();
+        }
+        fs::create_dir(fx.path("secret")).unwrap();
+        fs::write(fx.path("secret/s.txt"), "secret").unwrap();
+
+        // The whole folder, and a link that is an input itself.
+        for (input, name) in [(src.clone(), "whole"), (src.join("d"), "single")] {
+            let name = format!("{name}.{}", format.extension());
+            let archive = fx.pack_own(&name, format, &[input], password).unwrap();
+            let listing = list_archive(&archive, password).unwrap();
+            let mut names: Vec<_> = listing.entries.iter().map(|e| e.path.as_str()).collect();
+            names.sort();
+            if name.starts_with("single") {
+                assert_eq!(names, ["d"], "{format:?}");
+                continue;
+            }
+            let expected =
+                ["src", "src/d", "src/gone", "src/outside", "src/real", "src/real/f.txt"];
+            assert_eq!(names, expected, "{format:?}");
+
+            let summary = fx.extract_with(&archive, password, None).unwrap();
+            assert_eq!(skipped(&summary), ["src/outside"], "{format:?}");
+            fx.assert_link("src/d", "real");
+            fx.assert_link("src/gone", "nowhere");
+            // Apple's `unzip` refuses a link that leads outside, so ZIP is read directly.
+            if format == ArchiveFormat::Zip {
+                let mut zip = zip::ZipArchive::new(File::open(&archive).unwrap()).unwrap();
+                let options = zip::read::ZipReadOptions::new()
+                    .password(password.map(str::as_bytes));
+                let mut entry = zip.by_name_with_options("src/outside", options).unwrap();
+                assert_eq!(entry.unix_mode().unwrap() & 0o170000, 0o120000);
+                let mut target = String::new();
+                io::Read::read_to_string(&mut entry, &mut target).unwrap();
+                assert_eq!(target, "../../secret");
+            } else {
+                let dest = fx.path("system");
+                system_extract(&archive, format, &dest);
+                let target = fs::read_link(dest.join("src/outside")).unwrap();
+                assert_eq!(target, Path::new("../../secret"), "{format:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_single_stream_follows_a_linked_input() {
+    for format in [ArchiveFormat::Gz, ArchiveFormat::Zst] {
+        let fx = Fixture::new();
+        fx.write("real", b"content");
+        symlink("real", fx.path("a")).unwrap();
+        let name = format!("a.{}", format.extension());
+        let archive = fx.pack_own(&name, format, &[fx.path("a")], None).unwrap();
+        fx.extract(&archive).unwrap();
+        assert_eq!(fx.read("a"), "content", "{format:?}");
+    }
+}
+
+#[test]
+fn ds_store_is_left_out() {
+    let fx = Fixture::new();
+    let src = fx.path("src");
+    fs::create_dir_all(src.join("sub/.DS_Store.d")).unwrap();
+    for name in [".DS_Store", "sub/.DS_Store", "sub/a"] {
+        fs::write(src.join(name), "x").unwrap();
+    }
+    fs::create_dir(fx.path("picked")).unwrap();
+    let picked = fx.write("picked/.DS_Store", b"x");
+    for format in DETAIL_FORMATS.into_iter().chain([ArchiveFormat::SevenZ]) {
+        let name = format!("t.{}", format.extension());
+        let inputs = [src.clone(), picked.clone()];
+        let archive = fx.pack_own(&name, format, &inputs, None).unwrap();
+        let listing = list_archive(&archive, None).unwrap();
+        let mut names: Vec<_> =
+            listing.entries.iter().map(|e| e.path.trim_end_matches('/')).collect();
+        names.sort();
+        let expected = [".DS_Store", "src", "src/sub", "src/sub/.DS_Store.d", "src/sub/a"];
+        assert_eq!(names, expected, "{format:?}");
+    }
+}
+
+#[test]
+fn unreadable_input_names_the_file_and_keeps_the_old_archive() {
+    // Larger ZIP inputs are read while the archive is written, smaller ones before.
+    let large = 17 * 1024 * 1024;
+    for (format, len) in DETAIL_FORMATS
+        .into_iter()
+        .chain([ArchiveFormat::SevenZ, ArchiveFormat::Gz, ArchiveFormat::Zst])
+        .map(|format| (format, 3))
+        .chain([(ArchiveFormat::Zip, large)])
+    {
+        let fx = Fixture::new();
+        fs::create_dir(fx.path("src")).unwrap();
+        fx.write("src/a.txt", b"fine");
+        let locked = fx.path("src/locked.bin");
+        File::create(&locked).unwrap().set_len(len).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::create_dir(fx.path("dest")).unwrap();
+        let output = fx.write("dest/old", b"old");
+        let input = match format {
+            ArchiveFormat::Gz | ArchiveFormat::Zst => locked.clone(),
+            _ => fx.path("src"),
+        };
+
+        let res = fx.pack_own("dest/old", format, &[input], None);
+        let message = res.expect_err(&format!("{format:?}")).to_string();
+        assert!(message.contains("locked.bin"), "{format:?}: {message}");
+        assert_eq!(fs::read(output).unwrap(), b"old", "{format:?}");
+        assert_eq!(names_in(&fx.path("dest")), ["old"], "{format:?}");
+    }
+}
+
+/// Create an archive of `a` and `b`, and call `act` while the first of them is being read.
+fn create_while(
+    format: ArchiveFormat,
+    b_len: u64,
+    act: impl Fn(&Path, &Path) + Send + Sync + 'static,
+) -> String {
+    let fx = Fixture::new();
+    let a = fx.write("a.bin", &noise(8 * 1024 * 1024));
+    let b = fx.path("b.bin");
+    File::create(&b).unwrap().set_len(b_len).unwrap();
+    fs::create_dir(fx.path("dest")).unwrap();
+    let output = fx.write("dest/old", b"old");
+    let inputs = [a.clone(), b.clone()];
+    let (tracker, at) = act_mid_entry(move || act(&a, &b));
+    let opts = create_opts(&output, format, &inputs, None);
+    let res = create_archive(&opts, &tracker, &CancelToken::new());
+    assert!(at.load(Ordering::SeqCst) > 0, "{format:?}: nothing was done to the files");
+    let message = res.expect_err(&format!("{format:?}")).to_string();
+    assert_eq!(fs::read(&output).unwrap(), b"old", "{format:?}");
+    assert_eq!(names_in(&fx.path("dest")), ["old"], "{format:?}");
+    message
+}
+
+#[test]
+fn a_file_that_disappears_is_named() {
+    for format in DETAIL_FORMATS {
+        // Large enough that ZIP has not read it in advance.
+        let message = create_while(format, 17 * 1024 * 1024, |_, b| fs::remove_file(b).unwrap());
+        assert!(message.contains("b.bin"), "{format:?}: {message}");
+    }
+}
+
+#[test]
+fn a_file_that_shrinks_while_tar_reads_it_is_named() {
+    let shrink = |a: &Path, _: &Path| {
+        File::options().write(true).open(a).unwrap().set_len(10).unwrap();
+    };
+    for format in [ArchiveFormat::Tar, ArchiveFormat::TarGz, ArchiveFormat::TarZst] {
+        let message = create_while(format, 1, shrink);
+        assert!(message.contains("a.bin"), "{format:?}: {message}");
+    }
+}
+
+#[test]
+fn dates_that_do_not_fit_are_clamped() {
+    let year = 365 * 24 * 3600;
+    let early = SystemTime::UNIX_EPOCH - Duration::from_secs(10 * year);
+    let late = SystemTime::UNIX_EPOCH + Duration::from_secs(230 * year);
+    // An odd second, which the DOS date of ZIP cannot hold.
+    let odd = SystemTime::UNIX_EPOCH + Duration::from_secs(DATE as u64 + 1);
+    for format in DETAIL_FORMATS {
+        let fx = Fixture::new();
+        let inputs = [("early", early), ("late", late), ("odd", odd)].map(|(name, date)| {
+            let path = fx.write(name, b"x");
+            set_date(&path, date);
+            path
+        });
+        let name = format!("t.{}", format.extension());
+        let archive = fx.pack_own(&name, format, &inputs, None).unwrap();
+        fx.extract(&archive).unwrap();
+        let date = |name: &str| fs::metadata(fx.out().join(name)).unwrap().mtime();
+        assert_eq!(date("early"), 0, "{format:?}");
+        let last = if format == ArchiveFormat::Zip { i64::from(u32::MAX) } else { 230 * year as i64 };
+        assert_eq!(date("late"), last, "{format:?}");
+        assert_eq!(date("odd"), DATE + 1, "{format:?}");
+        if format == ArchiveFormat::Zip {
+            let mut zip = zip::ZipArchive::new(File::open(&archive).unwrap()).unwrap();
+            for (name, year) in [("early", 1980), ("late", 2107)] {
+                let dos = zip.by_name(name).unwrap().last_modified().unwrap();
+                assert_eq!(dos.year(), year, "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_changed_byte_in_a_split_zst_is_found() {
+    for format in [ArchiveFormat::Zst, ArchiveFormat::TarZst] {
+        let fx = Fixture::new();
+        let input = fx.write("a.txt", &noise(100_000));
+        let output = fx.path(&format!("a.txt.{}", format.extension()));
+        let mut opts = create_opts(&output, format, &[input], None);
+        opts.volume_size = Some(16 * 1024);
+        let tracker = ProgressTracker::noop("create");
+        let summary = create_archive(&opts, &tracker, &CancelToken::new()).unwrap();
+        assert!(summary.volume_count > 2, "{format:?}");
+        let first = PathBuf::from(format!("{}.001", output.display()));
+        fx.extract(&first).unwrap();
+        fs::remove_dir_all(fx.out()).unwrap();
+
+        let second = PathBuf::from(format!("{}.002", output.display()));
+        let mut bytes = fs::read(&second).unwrap();
+        bytes[100] ^= 1;
+        fs::write(&second, bytes).unwrap();
+        assert!(fx.extract(&first).is_err(), "{format:?}");
+        assert!(fx.names().is_empty(), "{format:?}: {:?}", fx.names());
+        let tracker = ProgressTracker::noop("test");
+        let res = test_archive(&first, None, &tracker, &CancelToken::new());
+        assert!(res.is_err(), "{format:?}: the test found nothing");
+    }
+}
+
+#[test]
+fn sevenz_refuses_a_link_it_cannot_store() {
+    for target in ["real", "nowhere"] {
+        let fx = Fixture::new();
+        let src = fx.path("src");
+        fs::create_dir_all(src.join("real")).unwrap();
+        symlink(target, src.join("d")).unwrap();
+        let res = fx.pack_own("t.7z", ArchiveFormat::SevenZ, &[src], None);
+        let message = res.expect_err(target).to_string();
+        assert!(message.contains("src/d"), "{message}");
+        assert!(!fx.path("t.7z").exists());
+    }
+}
+
 // ---- Rules for every format ----
 
 #[test]
@@ -304,12 +672,6 @@ fn a_damaged_entry_is_never_put_in_place() {
         let fx = Fixture::new();
         let archive = match format {
             ArchiveFormat::Rar => fx.write("a.rar", &rar5(&[RarEntry::file("a.txt", &data)])),
-            // RustyRAR's own ZST files have no checksum.
-            ArchiveFormat::Zst => fx.write("a.txt.zst", &zst_with_checksum(&data)),
-            ArchiveFormat::TarZst => {
-                let tar = fs::read(fx.create(ArchiveFormat::Tar, &data, None)).unwrap();
-                fx.write("a.tar.zst", &zst_with_checksum(&tar))
-            }
             _ => fx.create(format, &data, password),
         };
         // The content fills nearly the whole archive, so its middle is a byte of the entry.
@@ -324,13 +686,6 @@ fn a_damaged_entry_is_never_put_in_place() {
         let res = test_archive(&archive, password, &tracker, &CancelToken::new());
         assert!(res.is_err(), "{format:?} {password:?}: the test found nothing");
     }
-}
-
-fn zst_with_checksum(data: &[u8]) -> Vec<u8> {
-    let mut zst = zstd::Encoder::new(Vec::new(), 1).unwrap();
-    zst.include_checksum(true).unwrap();
-    zst.write_all(data).unwrap();
-    zst.finish().unwrap()
 }
 
 #[test]
