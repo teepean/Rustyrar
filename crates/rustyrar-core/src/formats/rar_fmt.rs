@@ -17,6 +17,7 @@ use crate::extract_out::{EntryMeta, Extractor, OutFile};
 use crate::formats::{
     PASSWORD_CHECK_LEN, build_listing_from_volumes, from_windows_time, make_entry,
     matches_selection,
+    rar_end::{TOO_EARLY, ends_too_early},
 };
 use crate::model::{ArchiveFormat, ArchiveListing, PreviewContent, TestSummary};
 use crate::preview::build_preview;
@@ -622,6 +623,7 @@ pub fn extract_rar(
     // Header-only pass for the totals. It reads no file data, so it is cheap.
     let (mut files, mut bytes, mut all_bytes) = (0, 0u64, 0u64);
     let (mut solid, mut encrypted) = (false, false);
+    let mut not_found: Vec<&String> = selected.iter().collect();
     let counted = walk_rar_archive(&source, password, sys::RAR_OM_LIST, ex.cancel, |handle, meta| {
         ex.cancel.check()?;
         solid = meta.archive_flags & sys::ROADF_SOLID != 0;
@@ -629,8 +631,11 @@ pub fn extract_rar(
         // The size of a link is not that of data in the archive.
         let size = if meta.is_dir || meta.redirect.is_some() { 0 } else { meta.size };
         all_bytes = all_bytes.saturating_add(size);
-        let is_wanted = normalize_archive_entry_path(&meta.raw_name)
-            .is_ok_and(|norm| !norm.is_empty() && matches_selection(&norm, selected));
+        let norm = normalize_archive_entry_path(&meta.raw_name).unwrap_or_default();
+        let is_wanted = !norm.is_empty() && matches_selection(&norm, selected);
+        if is_wanted {
+            not_found.retain(|chosen| !matches_selection(&norm, std::slice::from_ref(*chosen)));
+        }
         if is_wanted && !meta.is_dir {
             files += 1;
             bytes = bytes.saturating_add(size);
@@ -642,6 +647,10 @@ pub fn extract_rar(
     }
     if counted.is_err() || encrypted {
         check_password(&source, password, selected, ex.tracker, ex.cancel)?;
+    }
+    let is_cut = ends_too_early(&source.files, ex.cancel)?;
+    if is_cut && counted.is_ok() && !not_found.is_empty() {
+        return Err(RustyRarError::Damaged(TOO_EARLY.to_owned()));
     }
 
     let position = Position { tracker: ex.tracker, done: Cell::new(0), size: all_bytes };
@@ -682,6 +691,10 @@ pub fn extract_rar(
     if solid {
         // The sizes in the headers can be wrong.
         ex.tracker.set_archive_position(1, 1);
+    }
+    if is_cut {
+        // Each file was compared with its own checksum, so they are fine.
+        ex.report(&archive_path.file_name().unwrap_or_default().to_string_lossy(), TOO_EARLY);
     }
     Ok(())
 }
@@ -891,6 +904,9 @@ pub fn test_rar(
         tracker.inc_files(1);
         Ok(true)
     })?;
+    if ends_too_early(&source.files, cancel)? {
+        return Err(RustyRarError::Damaged(TOO_EARLY.to_owned()));
+    }
 
     tracker.finish();
     Ok(TestSummary {

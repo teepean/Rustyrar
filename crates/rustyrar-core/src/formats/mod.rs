@@ -2,6 +2,7 @@
 mod cab_table;
 #[cfg(target_os = "macos")]
 pub mod libarchive_fmt;
+mod rar_end;
 pub mod rar_fmt;
 pub mod sevenz_fmt;
 pub mod sevenz_plan;

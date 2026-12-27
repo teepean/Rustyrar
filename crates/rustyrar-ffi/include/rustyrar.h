@@ -33,6 +33,9 @@
  *   job for each task. A job that is only paused can be used again, and is still paused.
  * - A cancelled or failed extraction removes what it has made. A cancelled or failed creation
  *   leaves an older archive as it was, except for one that is split into volumes.
+ * - After a cancelled creation of a ZST, the memory of the encoder is released only when its threads
+ *   have finished their current part, so several quick cancels in a row can use more memory for a
+ *   while.
  * - `list`, `sevenz_defaults` and `destination` look at the job only when they start.
  *
  *
@@ -62,6 +65,10 @@
  *                      the password can also be wrong. If the last volume of an archive that is split
  *                      into .001, .002 and so on is missing, the archive just ends too early. Then the
  *                      message names that volume, unless the sizes of the others do not show it.
+ *                      `test` also gives this for a RAR 5 whose last record is missing, such as after
+ *                      an interrupted download. Other operations: see `extract`. This cannot be
+ *                      noticed in older RAR formats, where that record is optional, and if the names
+ *                      are encrypted. Then a RAR that ends between two entries can look complete.
  *   io                 A problem with a disk or file: no space, no permission, a file that is not
  *                      found or cannot be read. Also when the next .partN.rar of a RAR is missing.
  *   invalid_request    The operation or the request is wrong, or it names something that does not
@@ -94,7 +101,10 @@
  *   `selectedEntries` has paths as `list` gives them. A folder comes with all that is in it, and an
  *   empty list means everything.
  *   `overwrite` is only used without the callback for conflicts.
- *   In the reply, `skipped` has everything that was left out or altered.
+ *   In the reply, `skipped` has everything that was left out or altered. If a RAR 5 ends too early,
+ *   what is there is extracted, and `skipped` has the name of the archive with that reason. But if
+ *   something in `selectedEntries` is not there then, the error is `damaged`. `extract_entry` does
+ *   the same, and `list` does not tell.
  *
  *   extract request: {"archivePath": "/tmp/a.zip", "target": {"mode": "custom", "path": "/tmp/out"}, "password": null, "selectedEntries": ["d/a.txt"], "overwrite": false}
  *   extract reply: {"ok": {"outputPath": "/tmp/out", "format": "zip", "filesProcessed": 1, "bytesProcessed": 5, "elapsedMs": 12, "averageSpeedMbS": 0.4, "volumeCount": 1, "skipped": [{"path": "d/link", "reason": "link to '/etc' leads outside the destination"}]}}

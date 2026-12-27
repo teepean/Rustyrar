@@ -460,6 +460,29 @@ fn a_rar_cut_off_in_a_header_is_damaged() {
     }
 }
 
+/// UnRAR itself takes this for complete.
+#[test]
+fn a_rar_without_its_last_record_ends_too_early() {
+    const TEXT: &str = "the archive ends too early, files may be missing";
+    let fx = Fixture::new();
+    let whole = rar(0, b"some data");
+    let archive = fx.write("t.rar", &whole[..whole.len() - rar_end().len()]);
+    assert_eq!(ok(call("list", json!({"path": archive})))["entryCount"], 1);
+    let is_damaged = |reply: Value| {
+        assert_code(&reply, "damaged");
+        assert_eq!(reply["error"]["message"], TEXT);
+    };
+    is_damaged(call("test", json!({"path": archive})));
+    let note = json!([{"path": "t.rar", "reason": TEXT}]);
+    assert_eq!(ok(call("extract", fx.extract(&archive)))["skipped"], note);
+    let entry = |name: &str| {
+        call("extract_entry", json!({"path": archive, "entry": name, "dir": fx.path("out")}))
+    };
+    assert_eq!(ok(entry("a"))["skipped"], note);
+    is_damaged(entry("b"));
+    assert_eq!(fx.out(), ["a", "a 2"]);
+}
+
 #[test]
 fn a_missing_volume_is_named() {
     let fx = Fixture::new();
