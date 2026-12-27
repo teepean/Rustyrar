@@ -325,14 +325,8 @@ struct DetailList: View {
         ))?.password
     }
 
-    func conflict(_ file: URL) async -> (ConflictChoice, applyToAll: Bool) {
-        let choices: [ConflictChoice] = [.keepBoth, .replace, .skip]
-        let question = Question(
-            title: fill(L("\"%@\" already exists."), singleLine(file.lastPathComponent)),
-            text: fill(L("Do you want to keep both files, or replace the one in \"%@\"?"),
-                       singleLine(file.deletingLastPathComponent().lastPathComponent)),
-            checkbox: L("Apply to All"), buttons: [L("Keep Both"), L("Replace"), L("Skip")], cancel: L("Cancel")
-        )
+    func conflict(_ file: URL, isNeeded: Bool) async -> (ConflictChoice, applyToAll: Bool) {
+        let (question, choices) = conflictQuestion(file, isNeeded: isNeeded)
         let answer = await progress.withSheet(forJob: true) { [progress] host -> Answer? in
             while !Task.isCancelled {
                 if let answer = await ask(question, over: host) { return answer }
@@ -351,6 +345,16 @@ struct DetailList: View {
     }
 
     func confirmLarge(_ warning: ExtractWarning) async -> Bool { await askInSheet(largeQuestion(warning)) != nil }
+}
+
+func conflictQuestion(_ file: URL, isNeeded: Bool) -> (Question, [ConflictChoice]) {
+    let title = fill(L("\"%@\" already exists."), singleLine(file.lastPathComponent)), folder = singleLine(file.deletingLastPathComponent().lastPathComponent)
+    if isNeeded {
+        return (Question(title: title, text: L("It can't be replaced now, because RustyRAR still needs this archive for a window or for other work."),
+                         checkbox: L("Apply to All"), buttons: [L("Keep Both"), L("Skip")], cancel: L("Cancel")), [.keepBoth, .skip])
+    }
+    return (Question(title: title, text: fill(L("Do you want to keep both files, or replace the one in \"%@\"?"), folder),
+                     checkbox: L("Apply to All"), buttons: [L("Keep Both"), L("Replace"), L("Skip")], cancel: L("Cancel")), [.keepBoth, .replace, .skip])
 }
 
 func refusedText(_ refused: RefusedPasswords) -> String {

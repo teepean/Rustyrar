@@ -44,7 +44,11 @@ struct ExtractSheet: View {
                 .padding(20)
             }
             Divider()
-            FormButtons(action: L("Extract"), isOnReturn: !form.replaces, finish: finish).padding(.horizontal, 20).padding(.vertical, 14)
+            VStack(alignment: .leading, spacing: 10) {
+                if let trouble = form.trouble { Problem(text: trouble) }
+                FormButtons(action: L("Extract"), isEnabled: !form.isStarting, isOnReturn: !form.replaces, finish: finish)
+            }
+            .padding(.horizontal, 20).padding(.vertical, 14)
         }
         .frame(width: 500)
     }
@@ -66,13 +70,17 @@ struct ExtractSheet: View {
     }
 }
 
-/// Returns whether the user agreed.
-@MainActor func runExtractSheet(_ form: ExtractForm, title: String, over host: NSWindow?) async -> Bool {
+/// Returns whether the user agreed. If the extraction can't start, the sheet stays open and says why. `problem` finds what
+/// only the caller knows.
+@MainActor func runExtractSheet(_ form: ExtractForm, title: String, over host: NSWindow?, problem: @escaping @MainActor () -> String? = { nil }) async -> Bool {
     await FormWindow.make(L("Extract Files")) { window, finish in
         ExtractSheet(form: form, title: title, chooseFolder: { [weak window] in
             guard let window else { return nil }
             return await chooseFolder(L("Choose where to extract to."), over: window, startingAt: form.folder)
-        }, finish: finish)
+        }, finish: { isAgreed in
+            guard isAgreed else { return finish(false) }
+            Task { if await form.canStart(problem) { finish(true) } }
+        })
     }.run(over: host)
 }
 

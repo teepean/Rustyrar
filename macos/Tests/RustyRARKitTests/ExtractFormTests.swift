@@ -60,6 +60,27 @@ import XCTest
         XCTAssertEqual(targets(), ["", "", "", ""])
     }
 
+    func testWhyItCannotStart() async throws {
+        let archive = try folder.file("a.zip"), form = await make([archive]), locked = folder.folder("locked")
+        var isRight = await form.canStart()
+        XCTAssertTrue(isRight)
+        isRight = await form.canStart { "changed" }
+        XCTAssertFalse(isRight)
+        XCTAssertEqual(form.trouble, "changed")
+        chmod(locked.exactPath, 0o500)
+        form.folder = locked
+        XCTAssertNil(form.trouble)
+        isRight = await form.canStart()
+        XCTAssertFalse(isRight)
+        XCTAssertEqual(form.trouble, "You don't have permission to write to this folder.")
+        form.folder = folder.url
+        unlink(archive.exactPath)
+        isRight = await form.canStart()
+        XCTAssertFalse(isRight)
+        XCTAssertEqual(form.trouble, "\"a.zip\" no longer exists.")
+        XCTAssertFalse(form.isStarting)
+    }
+
     func testLastFolders() async throws {
         let archive = try folder.file("a.zip")
         for number in 1...10 {

@@ -358,6 +358,15 @@ private final class MemoryDefaults: UserDefaults {
         XCTAssertEqual(after, none, accuracy: 1)
     }
 
+    /// So no extraction replaces it.
+    func testTheWindowNeedsItsArchive() async throws {
+        let holiday = holiday, listing = listing(holiday)
+        try await open { listing }
+        XCTAssertTrue(queue.needed.contains(archive))
+        controller.window?.close()
+        XCTAssertFalse(queue.needed.contains(archive))
+    }
+
     func testExtractFilesNeedsAnArchive() async throws {
         let holiday = holiday, listing = listing(holiday)
         try await open { listing }

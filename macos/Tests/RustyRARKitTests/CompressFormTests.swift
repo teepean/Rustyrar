@@ -102,6 +102,16 @@ private let mib: UInt32 = 1 << 20
             XCTAssertEqual(form.ignoresPassword, !can)
             XCTAssertEqual(form.canEncryptNames, format == .sevenZ)
         }
+        // What the archive tells without the password.
+        form.format = .zip
+        XCTAssertTrue(form.namesStayReadable)
+        form.format = .sevenZ
+        XCTAssertFalse(form.namesStayReadable)
+        form.advanced.encryptNames = false
+        XCTAssertTrue(form.namesStayReadable)
+        form.advanced.encryptNames = true
+        form.format = .tar
+        XCTAssertFalse(form.namesStayReadable)
         form.format = .tarGz
         form.passwordAgain = "x"
         XCTAssertEqual(form.problems, [])
@@ -171,17 +181,63 @@ private let mib: UInt32 = 1 << 20
         form.level = .ultra
         XCTAssertEqual(form.advanced.dictionarySize, 256 * mib)
         XCTAssertEqual(form.memoryNeeded, 11 * 256 << 20)
-        XCTAssertFalse(form.usesMuchMemory)
-        form.threads = 2
-        XCTAssertEqual(form.memoryNeeded, 2 * 11 * 256 << 20)
-        XCTAssertTrue(form.usesMuchMemory)
-        // It is no reason not to go on.
-        XCTAssertEqual(form.problems, [])
+        // It is one block, so more threads have nothing to do.
+        form.threads = 10
+        XCTAssertEqual(form.memoryNeeded, 11 * 256 << 20)
+        XCTAssertFalse(form.usesFewerThreads)
         XCTAssertEqual(form.threadChoices, Array(1...10))
         form.level = .store
         XCTAssertNil(form.memoryNeeded)
         form.format = .zip
         XCTAssertNil(form.memoryNeeded)
+    }
+
+    /// As in `blocks_at_once` of the engine.
+    func testMemoryOfSeveralBlocks() async throws {
+        let files = try (1...4).map { try folder.file("\($0)") }
+        for file in files { XCTAssertEqual(truncate(file.exactPath, 400 << 20), 0) }
+        let encoder: UInt64 = 11 * 256 << 20
+        await make(files, memory: 32 << 30)
+        form.format = .sevenZ
+        form.level = .ultra
+        XCTAssertEqual(form.memoryNeeded, encoder)
+        form.threads = 10
+        // 1.6 GB in blocks of 1 GB.
+        XCTAssertEqual(form.memoryNeeded, 2 * encoder)
+        XCTAssertFalse(form.usesFewerThreads)
+        form.advanced.solidBlockSize = 0
+        XCTAssertEqual(form.memoryNeeded, 4 * encoder)
+        XCTAssertFalse(form.usesFewerThreads)
+        form.advanced.solidBlockSize = 1 << 20
+        XCTAssertEqual(form.memoryNeeded, 4 * encoder, "a file is never in two blocks")
+        form.threads = 3
+        XCTAssertEqual(form.memoryNeeded, 3 * encoder)
+
+        // Never more than half, and then it says so.
+        await make(files, memory: 8 << 30)
+        form.format = .sevenZ
+        form.level = .ultra
+        form.advanced.solidBlockSize = 0
+        form.threads = 1
+        XCTAssertFalse(form.usesFewerThreads)
+        form.threads = 4
+        XCTAssertEqual(form.memoryNeeded, 4 << 30)
+        XCTAssertTrue(form.usesFewerThreads)
+        XCTAssertEqual(form.problems, [])
+        // The encoders alone would fit here, but not together with their results.
+        await make(files, memory: 24 << 30)
+        form.format = .sevenZ
+        form.level = .ultra
+        form.advanced.solidBlockSize = 0
+        form.threads = 4
+        XCTAssertEqual(form.memoryNeeded, 4 * encoder)
+        XCTAssertTrue(form.usesFewerThreads)
+        // A small computer: a larger dictionary is not offered, as the engine would make it smaller.
+        await make(files, memory: 4 << 30)
+        form.format = .sevenZ
+        form.level = .ultra
+        form.advanced.dictionarySize = mib
+        XCTAssertEqual(form.dictionaryChoices.last, 128 * mib)
     }
 
     // ---- Splitting ----
@@ -386,6 +442,34 @@ private let mib: UInt32 = 1 << 20
         unlink(outside.exactPath)
         await make([outside])
         XCTAssertEqual(form.problems, ["\"outside\" no longer exists."])
+    }
+
+    /// `fts` can stop in the middle, for example when a disk is pulled out.
+    func testAWalkThatEndsTooEarly() throws {
+        let top = folder.folder("top")
+        for number in 1...3 { try Data().write(to: top.appending(exactName: "\(number)")) }
+        var left = 2, visits: [(String, Bool, Int32?)] = []
+        try walk(top, {}, read: { files in
+            left -= 1
+            if left >= 0 { return fts_read(files) }
+            errno = EIO
+            return nil
+        }) { path, isInside, item in
+            var error: Int32?
+            if case .unreadable(let number) = item { error = number }
+            visits.append((path, isInside, error))
+        }
+        XCTAssertEqual(visits.count, 3)
+        XCTAssertEqual(visits.last?.0, top.exactPath)
+        XCTAssertEqual(visits.last?.1, true)
+        XCTAssertEqual(visits.last?.2, EIO)
+        // A whole one says nothing.
+        errno = EIO
+        visits = []
+        try walk(top, {}) { path, isInside, item in
+            if case .unreadable(let number) = item { visits.append((path, isInside, number)) }
+        }
+        XCTAssertEqual(visits.count, 0)
     }
 
     func testCountingCanBeStopped() async throws {

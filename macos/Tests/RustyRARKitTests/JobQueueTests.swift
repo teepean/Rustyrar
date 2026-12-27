@@ -380,7 +380,7 @@ final class JobQueueTests: XCTestCase {
         func request(_ password: String) -> JobWork { .extract(ExtractRequest(archivePath: archive, target: .here, password: password)) }
         // It can be listed with any password.
         engine.onList = { path, _ in
-            var listing = listing(path)
+            var listing = listing(path, entries: [ArchiveEntry(path: "a", name: "a", parent: "", isDir: false, size: 1, encrypted: true)])
             listing.hasEncryptedEntries = true
             return listing
         }
@@ -397,6 +397,29 @@ final class JobQueueTests: XCTestCase {
         await queue.waitUntilFinished()
         XCTAssertEqual(known.all, ["right"])
         XCTAssertEqual(prompter.asked, ["wrong password"])
+    }
+
+    /// The archive has encrypted files, but none of them was extracted.
+    func testAPasswordIsNotProvedByOtherFiles() async throws {
+        let archive = try folder.file("a.zip"), known = KnownPasswords()
+        engine.onList = { path, _ in
+            var listing = listing(path, entries: [ArchiveEntry(path: "open.txt", name: "open.txt", parent: "", isDir: false, size: 1),
+                                                  ArchiveEntry(path: "secret/s.txt", name: "s.txt", parent: "secret", isDir: false, size: 1, encrypted: true)])
+            listing.hasEncryptedEntries = true
+            return listing
+        }
+        func extract(_ entries: [String]) async {
+            queue.add(.extract(ExtractRequest(archivePath: archive, target: .here, password: "typo", selectedEntries: entries)), known: known)
+            await queue.waitUntilFinished()
+        }
+        await extract(["open.txt"])
+        XCTAssertEqual(known.all, [])
+        engine.onExtract = { request, _ in summary(request.archivePath, skipped: [SkippedEntry(path: "secret/s.txt", reason: "exists")]) }
+        await extract([])
+        XCTAssertEqual(known.all, [])
+        engine.onExtract = { request, _ in summary(request.archivePath) }
+        await extract(["secret"])
+        XCTAssertEqual(known.all, ["typo"])
     }
 
     func testAFileThatCouldNotBePutBackIsToldAfterACancel() {
@@ -452,7 +475,7 @@ final class JobQueueTests: XCTestCase {
         let archive = try folder.file("a.zip")
         let choice = Shared<ConflictChoice?>(nil)
         engine.onExtract = { request, call in
-            let answer = call.conflict(request.archivePath)
+            let answer = call.conflict(URL(exactPath: "/x/other"))
             choice.change { $0 = answer }
             return summary(request.archivePath)
         }
@@ -827,7 +850,7 @@ final class JobQueueTests: XCTestCase {
     func testChecksumsAreKept() async throws {
         let file = try folder.file("a")
         let values = [FileChecksums.Value(kind: .md5, value: "00")]
-        engine.onChecksum = { files, _ in files.map { FileChecksums(path: $0, size: 5, values: values) } }
+        engine.onChecksum = { files, _, _ in files.map { FileChecksums(path: $0, size: 5, values: values) } }
         queue.add(.checksum([file], [.md5]))
         await queue.waitUntilFinished()
         guard case .checksums(let report) = queue.jobs[0].result else { return XCTFail() }

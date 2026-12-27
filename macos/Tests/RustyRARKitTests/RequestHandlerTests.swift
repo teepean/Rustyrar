@@ -417,3 +417,13 @@ final class RequestHandlerTests: XCTestCase {
         }
     }
 }
+
+final class RequestTextTests: XCTestCase {
+    /// The user can only decide if the question says what will be done.
+    func testEveryCommandIsNamed() {
+        for command in FinderCommand.allCases { XCTAssertFalse(requestText(command).contains("use these items"), command.rawValue) }
+        for command in [FinderCommand.email, .email7z, .emailZip] { XCTAssertTrue(requestText(command).contains("email")) }
+        XCTAssertTrue(requestText(.checksum).contains("checksums"))
+        for command in [FinderCommand.extractFiles, .extractHere, .extractToFolder] { XCTAssertTrue(requestText(command).hasPrefix("extract")) }
+    }
+}

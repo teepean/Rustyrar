@@ -4,13 +4,14 @@ import RustyRARKit
 
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
     private let engine = RustEngine()
-    private lazy var queue = JobQueue(
+    private lazy var queue: JobQueue = JobQueue(
         engine: engine,
         email: { [unowned self] archive in handle { [self] in await mailer.compose(archive.outputPath) } },
         checksums: { ChecksumWindow.show($0) })
-    private lazy var mailer = Mailer(
+    private lazy var mailer: Mailer = Mailer(
         reveal: { NSWorkspace.shared.activateFileViewerSelecting([$0]) },
-        tell: { _ = await ask(Question(title: L("RustyRAR can't open a message with the archive."), text: $0, buttons: [L("OK")])) })
+        tell: { _ = await ask(Question(title: L("RustyRAR can't open a message with the archive."), text: $0, buttons: [L("OK")])) },
+        moved: { [unowned self] in queue.moved($0, to: $1) })
     private lazy var progress = ProgressWindow(queue: queue)
     private lazy var prompter = Prompter(progress: progress)
     private lazy var requests = RequestHandler(
@@ -224,18 +225,9 @@ import RustyRARKit
 
     /// For requests that did not come from the Finder extension of this app.
     private func confirm(_ command: FinderCommand, _ paths: [String]) async -> Bool {
-        let action: String
-        switch command {
-        case .extractHere: action = L("extract these archives into the folders that they are in")
-        case .extractToFolder: action = L("extract these archives into new folders beside them")
-        case .test: action = L("test these archives")
-        case .open: action = L("show what is in these archives")
-        case .add7z, .addZip: action = L("put these items into a new archive beside them")
-        default: action = L("use these items")
-        }
         return await ask(Question(
             title: L("Do you want to allow this?"),
-            text: fill(L("Another app or a web page asks RustyRAR to %@."), action) + "\n"
+            text: fill(L("Another app or a web page asks RustyRAR to %@."), requestText(command)) + "\n"
                 + fill(L("Number of items: %@"), "\(paths.count)"),
             details: paths.map(singleLine), buttons: [L("Allow")], cancel: L("Cancel"), hasDefault: false, isUninvited: true)) != nil
     }

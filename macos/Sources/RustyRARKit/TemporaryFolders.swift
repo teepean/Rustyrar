@@ -114,7 +114,12 @@ func lastChange(in folder: URL) -> Date? {
     guard let files = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else { return nil }
     defer { fts_close(files) }
     var newest: Double?
-    while let file = fts_read(files) {
+    while true {
+        errno = 0
+        guard let file = fts_read(files) else {
+            if errno != 0 { return nil }
+            break
+        }
         if [FTS_DNR, FTS_ERR, FTS_NS].contains(Int32(file.pointee.fts_info)) { return nil }
         guard let time = file.pointee.fts_statp?.pointee.st_ctimespec else { return nil }
         newest = max(newest ?? 0, Double(time.tv_sec))

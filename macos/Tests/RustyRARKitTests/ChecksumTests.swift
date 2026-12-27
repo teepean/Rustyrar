@@ -25,7 +25,10 @@ import XCTest
         let queue = queue(engine)
         queue.add(.checksum(files, kinds))
         await queue.waitUntilFinished()
-        guard case .checksums(let report)? = queue.jobs[0].result else { throw XCTSkip("\(queue.jobs[0].state)") }
+        guard case .checksums(let report)? = queue.jobs[0].result else {
+            XCTFail("\(queue.jobs[0].state)")
+            return ChecksumReport(kinds: kinds)
+        }
         return report
     }
 
@@ -81,9 +84,12 @@ import XCTest
 
     func testCancelling() async throws {
         let engine = FakeEngine(), started = Signal()
-        engine.onChecksum = { _, _ in
+        let calls = Shared(0)
+        engine.onChecksum = { _, _, call in
+            calls.change { $0 += 1 }
             started.set()
-            usleep(20_000)
+            // It ends only when it is told to.
+            guard call.cancelled.wait(timeout: .now() + 10) == .success else { throw EngineError(code: "io", message: "not cancelled") }
             throw cancelled
         }
         let files = try (1...3).map { try folder.file("\($0)") }
@@ -92,6 +98,21 @@ import XCTest
         await started.wait()
         await queue.cancelAll()
         XCTAssertEqual(queue.jobs[0].state, .cancelled)
+        XCTAssertEqual(reports, [])
+        XCTAssertEqual(calls.value, 1)
+    }
+
+    /// 400 MB that take no place on the disk.
+    func testCancellingTheRealEngine() async throws {
+        let file = try folder.file("big")
+        XCTAssertEqual(truncate(file.exactPath, 400 << 20), 0)
+        let queue = queue()
+        queue.add(.checksum([file], ChecksumKind.allCases))
+        await queue.wait { $0[0].progress.map { $0.bytesDone > 0 && $0.bytesDone < 200 << 20 } ?? false || $0[0].state.isFinished }
+        XCTAssertFalse(queue.jobs[0].state.isFinished)
+        await queue.cancelAll()
+        XCTAssertEqual(queue.jobs[0].state, .cancelled)
+        XCTAssertLessThan(queue.jobs[0].progress?.bytesDone ?? .max, 300 << 20)
         XCTAssertEqual(reports, [])
     }
 

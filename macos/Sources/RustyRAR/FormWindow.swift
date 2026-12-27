@@ -26,6 +26,8 @@ final class FormWindow: NSWindow, NSWindowDelegate {
             self.continuation = continuation
             // A window can have only one sheet at a time.
             if let host, host.isVisible, host.attachedSheet == nil {
+                // The user may have dropped files from Finder.
+                Front.open(host)
                 host.beginSheet(self)
             } else {
                 center()
@@ -97,6 +99,18 @@ struct Caption: View {
         }
         .font(.callout).foregroundColor(.secondary)
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// Why it can't go on.
+struct Problem: View {
+    let text: String
+
+    var body: some View {
+        Label { Text(verbatim: text).lineLimit(3).truncationMode(.middle).fixedSize(horizontal: false, vertical: true) } icon: {
+            Image(systemName: "exclamationmark.triangle").foregroundColor(.orange)
+        }
+        .font(.callout)
     }
 }
 

@@ -113,6 +113,17 @@ private final class MemoryDefaults: UserDefaults {
         XCTAssertEqual(ends, [true, true, false])
     }
 
+    func testTheQuestionAboutANeededArchive() {
+        let file = folder.appending(exactName: "a.zip")
+        let (usual, choices) = conflictQuestion(file, isNeeded: false)
+        XCTAssertEqual(usual.buttons, ["Keep Both", "Replace", "Skip"])
+        XCTAssertEqual(choices, [.keepBoth, .replace, .skip])
+        let (needed, fewer) = conflictQuestion(file, isNeeded: true)
+        XCTAssertEqual(needed.buttons, ["Keep Both", "Skip"])
+        XCTAssertEqual(fewer, [.keepBoth, .skip])
+        XCTAssertTrue(needed.text.contains("can't be replaced"))
+    }
+
     func testLongNamesDoNotWidenTheSheets() async throws {
         let long = String(repeating: "long name ", count: 20), form = await compressForm([file(long + ".txt")])
         form.format = .sevenZ
@@ -210,11 +221,16 @@ private final class MemoryDefaults: UserDefaults {
         form.name = "taken"
         await form.settle()
         try await save(window(form), "problems")
-        form = await compressForm([big], memory: 6 << 30)
+        form = await compressForm([big, file("second.mov", 300 << 20)], memory: 6 << 30)
         form.level = .ultra
         form.threads = 4
         form.format = .sevenZ
-        try await save(window(form, showsAdvanced: true), "much-memory")
+        form.advanced.solidBlockSize = 0
+        try await save(window(form, showsAdvanced: true), "fewer-threads")
+        form.format = .zip
+        form.password = "x"
+        form.passwordAgain = "x"
+        try await save(window(form), "zip-names")
         form.password = "x"
         form.format = .tar
         try await save(window(form), "tar")
@@ -224,6 +240,8 @@ private final class MemoryDefaults: UserDefaults {
 
         var extract = await ExtractForm.make(for: [file("a.zip")], engine: RustEngine(), defaults: MemoryDefaults())
         try await save(window(extract), "extract-light")
+        _ = await extract.canStart { "This archive has changed since it was opened." }
+        try await save(window(extract), "extract-problem")
         extract = await ExtractForm.make(for: [file("b.zip"), file("c.zip")], engine: RustEngine(), defaults: MemoryDefaults())
         extract.existing = .replace
         try await save(window(extract, "Extract 2 Archives"), "extract-replace-dark", dark: true)

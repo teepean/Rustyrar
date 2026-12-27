@@ -266,13 +266,32 @@ struct CompressSettings: Codable, Equatable {
     /// Whether dictionary, words, blocks and threads have a meaning.
     public var hasCompressionSettings: Bool { format == .sevenZ && level != .store }
 
-    /// About the most that the compression takes: 11 times the dictionary for each thread. Nil if there is nothing
-    /// to say, or not yet.
-    public var memoryNeeded: UInt64? {
-        hasCompressionSettings && count != nil ? 11 * UInt64(advanced.dictionarySize) * UInt64(threads) : nil
+    /// One encoder takes 11 times its dictionary.
+    private var encoderMemory: UInt64 { 11 * UInt64(advanced.dictionarySize) }
+
+    /// How many solid blocks the files need: about, as the engine sorts them first. A file is never in two blocks.
+    private var blocks: UInt64 {
+        guard let count else { return 1 }
+        let block = advanced.solidBlockSize, files = UInt64(max(count.files, 1))
+        return max(block == 0 ? files : min(count.bytes / block + (count.bytes % block == 0 ? 0 : 1), files), 1)
     }
 
-    public var usesMuchMemory: Bool { memoryNeeded.map { $0 > memory / 2 } ?? false }
+    /// Each thread compresses a block.
+    private var parallelBlocks: UInt64 { min(blocks, UInt64(threads)) }
+
+    /// About the most that the compression takes. The engine stays below half of the memory. Nil if there is nothing
+    /// to say, or not yet.
+    public var memoryNeeded: UInt64? {
+        hasCompressionSettings && count != nil ? min(encoderMemory * parallelBlocks, memory / 2) : nil
+    }
+
+    /// Whether the engine will use fewer threads because of the memory. In its `blocks_at_once`, each block also needs
+    /// room for its result, twice its size.
+    public var usesFewerThreads: Bool {
+        guard hasCompressionSettings, let count, parallelBlocks > 1 else { return false }
+        let each = Double(encoderMemory) + 2 * Double(count.bytes) / Double(blocks)
+        return each * Double(parallelBlocks) > Double(memory / 2)
+    }
 
     // ---- Passwords ----
 
@@ -280,6 +299,9 @@ struct CompressSettings: Codable, Equatable {
     public var canEncryptNames: Bool { format == .sevenZ && !password.isEmpty }
     /// One was typed, and then another format was chosen.
     public var ignoresPassword: Bool { !canEncrypt && !password.isEmpty }
+
+    /// With a password. A ZIP can't hide them.
+    public var namesStayReadable: Bool { canEncrypt && !password.isEmpty && !(canEncryptNames && advanced.encryptNames) }
 
     private var passwordProblem: String? {
         guard canEncrypt, password != passwordAgain else { return nil }

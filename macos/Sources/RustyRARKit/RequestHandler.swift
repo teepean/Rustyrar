@@ -213,3 +213,18 @@ func tokensMatch(_ stored: String, _ sent: String?) -> Bool {
     guard !stored.isEmpty, stored.count == sent.count else { return false }
     return zip(stored, sent).reduce(0) { $0 | ($1.0 ^ $1.1) } == 0
 }
+
+/// What another app or a web page asks for, as the end of "asks RustyRAR to …".
+public func requestText(_ command: FinderCommand) -> String {
+    switch command {
+    case .extractHere: return L("extract these archives into the folders that they are in")
+    case .extractToFolder: return L("extract these archives into new folders beside them")
+    case .extractFiles: return L("extract these archives into a folder that you choose")
+    case .test: return L("test these archives")
+    case .open: return L("show what is in these archives")
+    case .add: return L("put these items into a new archive")
+    case .add7z, .addZip: return L("put these items into a new archive beside them")
+    case .email, .email7z, .emailZip: return L("compress these items and prepare an email with them")
+    case .checksum: return L("compute checksums of these items")
+    }
+}

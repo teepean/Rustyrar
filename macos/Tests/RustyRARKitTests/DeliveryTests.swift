@@ -174,6 +174,17 @@ import XCTest
         XCTAssertEqual(files, ["new": "theirs", "both": "mine", "both 2": "theirs", "over": "theirs"])
     }
 
+    /// The user agreed, and since then a job needs the file.
+    func testAFileThatIsNeededByNowIsNotReplaced() throws {
+        let staging = try Staging(in: target)
+        write(staging.url.appending(exactName: "a"), "theirs")
+        write(target.appending(exactName: "a"), "mine")
+        let move = Move(from: staging.url.appending(exactName: "a"), to: target.appending(exactName: "a"), kind: .replace)
+        XCTAssertEqual(try carryOut([move], isNeeded: { $0 == move.to }).map(\.lastPathComponent), ["a 2"])
+        staging.remove()
+        XCTAssertEqual(files, ["a": "mine", "a 2": "theirs"])
+    }
+
     /// The hidden folder has the user's file then, so it stays and the user is told.
     func testAFileThatCannotBePutBackIsNotLost() throws {
         let staging = try Staging(in: target)

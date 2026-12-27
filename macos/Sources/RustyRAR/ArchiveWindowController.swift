@@ -63,6 +63,8 @@ import SwiftUI
     var shownPreview = ArchiveBrowser.Preview.none
 
     private let queue: JobQueue
+    /// For what must not be replaced while the window is open.
+    private let id = UUID()
     private let engine: ArchiveEngine
     private let defaults: UserDefaults
     private let add: (NSWindow) -> Void
@@ -126,6 +128,7 @@ import SwiftUI
             hasNews = true
             DispatchQueue.main.async { self.update() }
         }
+        queue.needed.hold(id, [archive])
         browser.load()
         update()
     }
@@ -149,7 +152,7 @@ import SwiftUI
 
     private func makeContent() -> NSView {
         let notices = NSHostingView(rootView: ArchiveNotices(
-            browser: browser, loadAgain: { [weak self] in self?.browser.load() }, showUnsafe: { [weak self] in self?.showUnsafe() },
+            browser: browser, loadAgain: { [weak self] in self?.loadAgain(nil) }, showUnsafe: { [weak self] in self?.showUnsafe() },
             onHeight: { [weak self] in self?.noticeHeight?.constant = $0 }))
         // Its own size would be that of texts on one line.
         notices.sizingOptions = []
@@ -214,6 +217,7 @@ import SwiftUI
         closePreview()
         watching = nil
         browser.close()
+        queue.needed.release(id)
         // This is still in use now, but the app looks right afterwards whether a window is left.
         DispatchQueue.main.async { withExtendedLifetime(self) {} }
         onClose()
@@ -253,7 +257,8 @@ import SwiftUI
         case #selector(extractHere(_:)), #selector(extractToFolder(_:)), #selector(extractToOther(_:)), #selector(testArchive(_:)):
             return browser.isUsable
         case #selector(find(_:)): return browser.state == .open
-        case #selector(loadAgain(_:)): return browser.state != .reading
+        // A sheet is about what the list shows.
+        case #selector(loadAgain(_:)): return browser.state != .reading && window?.attachedSheet == nil
         case #selector(toggleColumn(_:)), #selector(addToArchive(_:)): return true
         default: return true
         }
@@ -293,7 +298,7 @@ import SwiftUI
     }
 
     @objc func find(_ sender: Any?) { search.beginSearchInteraction() }
-    @objc func loadAgain(_ sender: Any?) { browser.load() }
+    @objc func loadAgain(_ sender: Any?) { if canDo(#selector(loadAgain(_:))) { browser.load() } }
     @objc func addToArchive(_ sender: Any?) { if let window, window.attachedSheet == nil { add(window) } }
     @objc func testArchive(_ sender: Any?) {
         if browser.isUsable { queue.add(browser.test, known: browser.passwords) }
@@ -310,11 +315,16 @@ import SwiftUI
         guard browser.isUsable, let window, window.attachedSheet == nil else { return }
         let nodes = list.selection
         Task {
+            // What is selected now, whatever happens while the sheet is open.
+            guard let work = await browser.extraction(of: nodes, to: .here) else { return }
             let form = await ExtractForm.make(for: [browser.archive], engine: engine, defaults: defaults)
-            guard await runExtractSheet(form, title: extractTitle(nodes), over: window), browser.isUsable,
-                  let work = await browser.extraction(of: nodes, to: .custom(form.folder)) else { return }
+            let isAgreed = await runExtractSheet(form, title: extractTitle(nodes), over: window) { [browser] in
+                guard let browser, !browser.isUsable else { return nil }
+                return browser.trouble.map(troubleText) ?? L("Nothing can be extracted from this archive now.")
+            }
+            guard isAgreed else { return }
             form.save()
-            queue.add(work.with(password: form.password), known: browser.passwords, existing: form.existing.choice)
+            queue.add(work.with(target: .custom(form.folder), password: form.password), known: browser.passwords, existing: form.existing.choice)
         }
     }
 

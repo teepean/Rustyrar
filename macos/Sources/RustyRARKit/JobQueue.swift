@@ -31,6 +31,8 @@ import Foundation
     private let email: @MainActor (OperationSummary) -> Void
     private let checksums: @MainActor (ChecksumReport) -> Void
     private let freeSpace: @Sendable (URL) -> UInt64?
+    /// What no extraction replaces. Windows add theirs.
+    public let needed = NeededArchives()
     private var running: Running?
     /// For the jobs of archive windows that have not ended.
     private var known: [Job.ID: KnownPasswords] = [:]
@@ -47,6 +49,8 @@ import Foundation
         var choiceForAll: ConflictChoice?
         /// How many passwords of the user did not work.
         var refused = 0
+        /// Files that the user wanted to replace, and that are still needed.
+        var kept: [URL] = []
         let known: KnownPasswords?
 
         init(_ job: Job, known: KnownPasswords?) {
@@ -80,6 +84,7 @@ import Foundation
     public func add(_ work: JobWork, known passwords: KnownPasswords? = nil, existing: ConflictChoice? = nil) -> Job.ID {
         let job = Job(work: work, existing: existing)
         known[job.id] = passwords
+        needed.hold(job.id, work.archives)
         jobs.append(job)
         startNext()
         return job.id
@@ -91,6 +96,15 @@ import Foundation
             if case .create(let request, _) = job.work { return request.outputPath.exactPath }
             return nil
         })
+    }
+
+    /// The archive of a finished job has another place now.
+    public func moved(_ old: URL, to new: URL) {
+        for index in jobs.indices {
+            guard case .created(var summary)? = jobs[index].result, summary.outputPath == old else { continue }
+            summary.outputPath = new
+            jobs[index].result = .created(summary)
+        }
     }
 
     /// Only a job that runs can be paused.
@@ -140,7 +154,10 @@ import Foundation
         let waiting = jobs.filter { $0.state == .waiting }.map(\.id)
         defer { waiting.forEach { tellWatchers(of: $0, .cancelled) } }
         guard !waiting.isEmpty else { return }
-        waiting.forEach { known[$0] = nil }
+        waiting.forEach {
+            known[$0] = nil
+            needed.release($0)
+        }
         jobs = jobs.map { job in
             guard job.state == .waiting else { return job }
             var job = job
@@ -165,6 +182,7 @@ import Foundation
 
     private func finish(_ id: Job.ID, _ state: State, _ result: JobResult? = nil) {
         known[id] = nil
+        needed.release(id)
         change(id) { job in
             job.work.forgetPassword()
             job.result = result
@@ -281,24 +299,41 @@ import Foundation
         let need = try await onDisk { [selected = request.selectedEntries] in SpaceNeed(listing, selected: selected) }
         try await confirm(need, in: folder, running)
 
+        // Files that are not encrypted say nothing about a password.
+        let encrypted = try await onDisk { [selected = Set(request.selectedEntries)] in
+            listing.entries.filter { $0.encrypted && !$0.isDir && (selected.isEmpty || isSelected($0.path, selected)) }.map(\.path)
+        }
+        let proves: (OperationSummary) -> Bool = { summary in
+            let skipped = Set(summary.skipped.map(\.path))
+            return encrypted.contains { !skipped.contains($0) }
+        }
+        if request.overwrite { running.choiceForAll = .replace }
         let overwrite = request.overwrite
-        let conflict: @Sendable (URL) -> ConflictChoice = { [weak self] file in
-            if overwrite { return .replace }
+        let conflict: @Sendable (URL) -> ConflictChoice = { [weak self, needed] file in
+            let isNeeded = needed.contains(file)
+            if overwrite, !isNeeded { return .replace }
             // The engine's thread waits here. `cancel` ends the question, so this always returns.
             let answer = Answer()
             Task { @MainActor in
-                answer.choice = await self?.choice(for: file, running) ?? .skip
+                answer.choice = await self?.choice(for: file, isNeeded: isNeeded, running) ?? .skip
                 answer.given.signal()
             }
             answer.given.wait()
             return answer.choice
         }
-        // Files that are not encrypted say nothing about a password.
-        return try await withPassword(&request.password, archive, running, provesFirst: listing.hasEncryptedEntries) { [engine, request] password in
+        var summary = try await withPassword(&request.password, archive, running, proves: proves) { [engine, request] password in
             var request = request
             request.password = password
+            // It begins anew after a wrong password.
+            running.kept = []
             return try await engine.extract(request, job: running.engineJob, progress: progress, conflict: conflict)
         }
+        let start = folder.exactPath.hasSuffix("/") ? folder.exactPath : folder.exactPath + "/"
+        summary.skipped += running.kept.map { file in
+            let path = file.exactPath
+            return SkippedEntry(path: path.hasPrefix(start) ? String(path.dropFirst(start.count)) : file.lastPathComponent, reason: neededText)
+        }
+        return summary
     }
 
     /// Extracts into a hidden folder beside the destination, and moves the result there only when all of
@@ -336,7 +371,8 @@ import Foundation
                                                         reason: reason))
                 case .taken(let byFolder):
                     // As in an extraction: a file never replaces a folder.
-                    switch await choice(for: to, running) {
+                    let isNeeded = try await onDisk { [needed] in needed.contains(to) }
+                    switch await choice(for: to, isNeeded: isNeeded, running) {
                     case .replace where !byFolder: moves.append(Move(from: from, to: to, kind: .replace))
                     case .replace, .keepBoth: moves.append(Move(from: from, to: to, kind: .keepBoth))
                     case .skip:
@@ -347,7 +383,12 @@ import Foundation
                 }
                 try stopIfCancelled(running)
             }
-            let placed = try await onDisk { [moves] in try carryOut(moves) }
+            let (placed, late) = try await onDisk { [moves, needed] in
+                let placed = try carryOut(moves, isNeeded: needed.contains)
+                // Something needs them since the question.
+                return (placed, zip(moves, placed).filter { $0.kind == .replace && $1 != $0.to && needed.contains($0.to) }.map(\.0.to))
+            }
+            summary.skipped += (running.kept + late).map { SkippedEntry(path: $0.lastPathComponent, reason: neededText) }
             summary.outputPath = placed.count == 1 && moves[0].from == source ? placed[0] : request.destination
             try await onDisk { staging.remove() }
             return summary
@@ -439,19 +480,19 @@ import Foundation
     // ---- Questions ----
 
     /// Does `work`. Tries the known passwords, and then asks until one is right or the user gives up.
-    /// - Parameter provesFirst: whether the password that came with the request must be right if `work` succeeds.
-    ///   Most archives can be listed with any.
-    private func withPassword<Value>(_ password: inout String?, _ archive: URL, _ running: Running, provesFirst: Bool = false,
+    /// - Parameter proves: whether the password must be right with this result. Without it, only one that the user was
+    ///   asked for is: most archives can be listed with any.
+    private func withPassword<Value>(_ password: inout String?, _ archive: URL, _ running: Running, proves: ((Value) -> Bool)? = nil,
                                      _ work: (String?) async throws -> Value) async throws -> Value {
         var tried: Set<String> = []
         // Entered together with the request, or for an earlier step.
         var isAnswer = password.map { !(running.known?.all.contains($0) ?? false) } ?? false
-        var isProven = provesFirst
+        var isAsked = false
         if password == nil { password = running.known?.all.first }
         while true {
             do {
                 let value = try await work(password)
-                if isAnswer, isProven, let password { running.known?.remember(password) }
+                if isAnswer, proves?(value) ?? isAsked, let password { running.known?.remember(password) }
                 return value
             } catch let error as EngineError where isAboutPassword(error) {
                 if let password { tried.insert(password) }
@@ -469,20 +510,28 @@ import Foundation
                 else { throw CancellationError() }
                 password = answer
                 isAnswer = true
-                isProven = true
+                isAsked = true
             }
         }
     }
 
-    private func choice(for file: URL, _ running: Running) async -> ConflictChoice {
-        if let choice = running.choiceForAll { return choice }
-        guard let (choice, applyToAll) = try? await ask(running, { await $0.conflict(file) }) else {
+    private func choice(for file: URL, isNeeded: Bool, _ running: Running) async -> ConflictChoice {
+        if let choice = running.choiceForAll { return keeping(file, isNeeded, choice, running) }
+        guard let (choice, applyToAll) = try? await ask(running, { await $0.conflict(file, isNeeded: isNeeded) }) else {
             // Nobody answered, so nothing may be left out silently.
             cancel(running)
             return .skip
         }
         if applyToAll { running.choiceForAll = choice }
-        return choice
+        // Another job may need it since the question.
+        let isNeededNow = choice == .replace ? (try? await onDisk { [needed] in needed.contains(file) }) ?? true : isNeeded
+        return keeping(file, isNeeded || isNeededNow, choice, running)
+    }
+
+    private func keeping(_ file: URL, _ isNeeded: Bool, _ choice: ConflictChoice, _ running: Running) -> ConflictChoice {
+        guard choice == .replace, isNeeded else { return choice }
+        if !running.kept.contains(file) { running.kept.append(file) }
+        return .keepBoth
     }
 
     /// Asks the user. Throws `CancellationError` as soon as the job is cancelled, even if the
@@ -528,22 +577,12 @@ struct SpaceNeed: Sendable {
         if chosen.isEmpty, !listing.hasUnknownSizes {
             total.known = listing.totalUncompressed
         } else {
-            for entry in listing.entries where !entry.isDir && (chosen.isEmpty || Self.isSelected(entry.path, chosen)) {
+            for entry in listing.entries where !entry.isDir && (chosen.isEmpty || isSelected(entry.path, chosen)) {
                 total.add(TotalSize(known: entry.knownSize ?? 0, isComplete: entry.knownSize != nil))
             }
         }
         self.init(total, zipBombRatio: listing.zipBombRatio)
         if chosen.isEmpty { zipBombRatio = listing.zipBombRatio }
-    }
-
-    /// Whether the entry or a folder that it is in was selected.
-    private static func isSelected(_ path: String, _ selected: Set<String>) -> Bool {
-        var path = Substring(path)
-        while !selected.contains(String(path)) {
-            guard let slash = path.lastIndex(of: "/") else { return false }
-            path = path[..<slash]
-        }
-        return true
     }
 
     func warning(free: UInt64?) -> ExtractWarning? {
@@ -552,6 +591,18 @@ struct SpaceNeed: Sendable {
         return bytes > Self.large ? .large(bytes: bytes) : nil
     }
 }
+
+/// Whether the entry or a folder that it is in was selected.
+private func isSelected(_ path: String, _ selected: Set<String>) -> Bool {
+    var path = Substring(path)
+    while !selected.contains(String(path)) {
+        guard let slash = path.lastIndex(of: "/") else { return false }
+        path = path[..<slash]
+    }
+    return true
+}
+
+private let neededText = L("saved with a number, because the archive with this name is still needed")
 
 /// Carries an answer from the main actor to a thread that waits for it.
 private final class Answer: @unchecked Sendable {

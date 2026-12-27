@@ -12,11 +12,23 @@ public enum JobWork: Equatable, Sendable {
 }
 
 extension JobWork {
-    /// An extraction that tries this password first. An empty one is none.
-    public func with(password: String) -> JobWork {
-        guard case .extract(var request) = self, !password.isEmpty else { return self }
-        request.password = password
+    /// An extraction to another place, that tries this password first. An empty one is none.
+    public func with(target: ExtractTarget, password: String) -> JobWork {
+        guard case .extract(var request) = self else { return self }
+        request.target = target
+        if !password.isEmpty { request.password = password }
         return .extract(request)
+    }
+
+    /// Which must stay until the job has ended.
+    var archives: [URL] {
+        switch self {
+        case .extract(let request): return [request.archivePath]
+        case .deliver(let request): return [request.archivePath]
+        case .test(let archive): return [archive]
+        case .create(let request, _): return request.inputs.filter(isArchive)
+        case .checksum(let files, _): return files.filter(isArchive)
+        }
     }
 
     mutating func forgetPassword() {
@@ -121,7 +133,8 @@ public enum RefusedPasswords: Sendable {
 @MainActor public protocol JobPrompter: AnyObject {
     /// Nil cancels the job.
     func password(for archive: URL, _ refused: RefusedPasswords) async -> String?
-    func conflict(_ file: URL) async -> (ConflictChoice, applyToAll: Bool)
+    /// `isNeeded` if it is an archive that a job or a window still needs. Then `.replace` counts as `.keepBoth`.
+    func conflict(_ file: URL, isNeeded: Bool) async -> (ConflictChoice, applyToAll: Bool)
     /// Another folder, because `insteadOf` can't be used. Nil cancels the job.
     func destination(insteadOf: URL, reason: String) async -> URL?
     /// False cancels the job.

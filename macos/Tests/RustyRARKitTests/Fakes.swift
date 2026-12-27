@@ -17,7 +17,7 @@ final class FakeEngine: ArchiveEngine, @unchecked Sendable {
     var onCreate: (CreateRequest, Call) throws -> OperationSummary = { request, _ in summary(request.outputPath) }
     var onTest: (URL, String?, Call) throws -> TestSummary = { path, _, _ in tested(path) }
     var onEntry: (String, String?, URL, Call) throws -> ExtractedEntry = { _, _, dir, _ in ExtractedEntry(path: dir) }
-    var onChecksum: ([URL], [ChecksumKind]) throws -> [FileChecksums] = { _, _ in [] }
+    var onChecksum: ([URL], [ChecksumKind], Call) throws -> [FileChecksums] = { _, _, _ in [] }
 
     let extracted = Shared<[ExtractRequest]>([])
     let created = Shared<[CreateRequest]>([])
@@ -68,7 +68,8 @@ final class FakeEngine: ArchiveEngine, @unchecked Sendable {
 
     func checksum(_ paths: [URL], kinds: [ChecksumKind], job: EngineJob,
                   progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> [FileChecksums] {
-        try await run(Call()) { try self.onChecksum(paths, kinds) }
+        let call = Call(progress: progress)
+        return try await run(call) { try self.onChecksum(paths, kinds, call) }
     }
 
     func sevenZDefaults(level: CompressionLevel, totalBytes: UInt64) throws -> SevenZAdvanced {
@@ -107,6 +108,8 @@ let cancelled = EngineError(code: "cancelled", message: "")
     var onPassword: (Bool) async -> String? = { _ in nil }
     var onConflict: (URL) async -> (ConflictChoice, Bool) = { _ in (.skip, false) }
     var onDestination: () async -> URL? = { nil }
+    /// Those that could not be replaced.
+    var needed: [String] = []
     var onLarge: () async -> Bool = { false }
     var warnings: [ExtractWarning] = []
 
@@ -117,8 +120,9 @@ let cancelled = EngineError(code: "cancelled", message: "")
         return await onPassword(wrong)
     }
 
-    func conflict(_ file: URL) async -> (ConflictChoice, applyToAll: Bool) {
+    func conflict(_ file: URL, isNeeded: Bool) async -> (ConflictChoice, applyToAll: Bool) {
         asked.append("conflict \(file.lastPathComponent)")
+        if isNeeded { needed.append(file.lastPathComponent) }
         return await onConflict(file)
     }
 

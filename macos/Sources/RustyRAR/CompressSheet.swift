@@ -28,21 +28,12 @@ struct CompressSheet: View {
                         Caption(text: fill(L("%@ archives can't have a password, so this one will not be encrypted."), form.format.label), symbol: "lock.open")
                     }
                     if form.hasCompressionSettings || form.canEncryptNames { advanced }
-                    if form.usesMuchMemory {
-                        Caption(text: L("This can take more than half of the memory of this Mac, and other apps may become slow. A smaller dictionary or fewer threads take less."),
-                                symbol: "memorychip")
-                    }
                 }
                 .padding(20)
             }
             Divider()
             VStack(alignment: .leading, spacing: 10) {
-                ForEach(form.problems, id: \.self) { problem in
-                    Label { Text(verbatim: problem).lineLimit(3).truncationMode(.middle).fixedSize(horizontal: false, vertical: true) } icon: {
-                        Image(systemName: "exclamationmark.triangle").foregroundColor(.orange)
-                    }
-                    .font(.callout)
-                }
+                ForEach(form.problems, id: \.self) { Problem(text: $0) }
                 FormButtons(action: L("Compress"), isEnabled: form.problems.isEmpty, finish: finish)
             }
             .padding(.horizontal, 20).padding(.vertical, 14)
@@ -121,6 +112,7 @@ struct CompressSheet: View {
             PasswordField(label: L("Repeat the password"), text: $form.passwordAgain, isShown: showsPassword)
                 .disabled(form.password.isEmpty && form.passwordAgain.isEmpty)
             Toggle(L("Show Password"), isOn: $showsPassword)
+            if form.namesStayReadable { Caption(text: L("The names of the files can be read without the password."), symbol: "eye") }
         }
     }
 
@@ -157,6 +149,7 @@ struct CompressSheet: View {
                     FormRow(label: L("Memory")) {
                         Text(verbatim: form.memoryNeeded.map { fill(L("About %@"), memoryText($0)) } ?? "…").monospacedDigit()
                             .accessibilityLabel(fill(L("Memory needed: %@"), form.memoryNeeded.map(memoryText) ?? L("not known yet")))
+                        if form.usesFewerThreads { Caption(text: L("RustyRAR uses fewer threads when memory is short.")) }
                     }
                 }
                 if form.canEncryptNames {

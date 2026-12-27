@@ -29,11 +29,14 @@ import Foundation
     public let archives: [URL]
     /// The last ones that were used and are still there.
     public let recentFolders: [URL]
-    @Published public var folder: URL
+    @Published public var folder: URL { didSet { trouble = nil } }
     @Published public var existing = Existing.ask
     @Published public var password = ""
     /// Gives each of several archives a folder with its name.
     @Published public var usesOwnFolders: Bool
+    /// Why the extraction could not start, for the user.
+    @Published public private(set) var trouble: String?
+    @Published public private(set) var isStarting = false
 
     private let engine: ArchiveEngine
     private let defaults: UserDefaults
@@ -64,6 +67,17 @@ import Foundation
     public var canUseOwnFolders: Bool { archives.count > 1 }
     /// Then the button to extract is not on the Return key.
     public var replaces: Bool { existing == .replace }
+
+    /// Whether it can start now. If not, `trouble` says why. `problem` finds what only the caller knows.
+    public func canStart(_ problem: @MainActor () -> String? = { nil }) async -> Bool {
+        guard !isStarting else { return false }
+        isStarting = true
+        defer { isStarting = false }
+        trouble = nil
+        let found = try? await onDisk { [archives, folder] in firstMissing(of: archives).map(missingText) ?? RustyRARKit.problem(withFolder: folder) }
+        trouble = found ?? problem()
+        return trouble == nil
+    }
 
     /// One for each archive.
     public func jobs() -> [Extraction] {

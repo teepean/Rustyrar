@@ -65,6 +65,20 @@
 				<string>r00</string>
 			</array>
 		</dict>
+		<!-- For drops on the icon in the Dock. With the rank None, macOS never chooses the app to open such a file. -->
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>File or Folder</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>None</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.data</string>
+				<string>public.directory</string>
+			</array>
+		</dict>
 	</array>
 	<key>CFBundleURLTypes</key>
 	<array>

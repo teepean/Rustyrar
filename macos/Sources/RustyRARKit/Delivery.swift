@@ -66,14 +66,15 @@ func isKind(_ kind: EntryKind, _ file: URL) throws -> Bool {
 func swapFiles(_ a: URL, _ b: URL) -> Int32 { renamex_np(a.exactPath, b.exactPath, UInt32(RENAME_SWAP)) == 0 ? 0 : errno }
 
 /// Does all moves, or none if one fails. Returns the new places. Without the user's `.replace`, nothing is
-/// ever replaced: a name that was taken in the meantime gets a number. `swap` is another one only in tests.
-func carryOut(_ moves: [Move], swap: @escaping (URL, URL) -> Int32 = swapFiles) throws -> [URL] {
+/// ever replaced: a name that was taken in the meantime gets a number. The same if the file there `isNeeded`. `swap` is
+/// another one only in tests.
+func carryOut(_ moves: [Move], isNeeded: (URL) -> Bool = { _ in false }, swap: @escaping (URL, URL) -> Int32 = swapFiles) throws -> [URL] {
     var undo: [() -> (name: String, place: URL)?] = []
     do {
         return try moves.map { move in
             var kind = move.kind
             // The user has agreed to replace a file. It can be a folder by now, and that would be exchanged too.
-            if kind == .replace, try isKind(.folder, move.to) { kind = .keepBoth }
+            if kind == .replace, try isKind(.folder, move.to) || isNeeded(move.to) { kind = .keepBoth }
             if kind == .replace {
                 // The old file goes into the hidden folder, and back if something fails.
                 let error = swap(move.from, move.to)

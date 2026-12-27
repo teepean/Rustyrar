@@ -19,8 +19,10 @@ enum FoundItem {
 }
 
 /// Visits `root` and all that is in it, and follows no link. The folder comes before what is in it, and else
-/// there is no order. `isInside` is false only for `root`.
+/// there is no order. `isInside` is false only for `root`. If it ends too early, that is an unreadable item with the
+/// path of `root`. `read` is another one only in tests.
 func walk(_ root: URL, _ check: () throws -> Void,
+          read: (UnsafeMutablePointer<FTS>) -> UnsafeMutablePointer<FTSENT>? = { fts_read($0) },
           _ visit: (_ path: String, _ isInside: Bool, FoundItem) throws -> Void) throws {
     guard let path = strdup(root.exactPath) else { return }
     defer { free(path) }
@@ -29,7 +31,14 @@ func walk(_ root: URL, _ check: () throws -> Void,
         return try visit(root.exactPath, false, .unreadable(errno))
     }
     defer { fts_close(files) }
-    while let file = fts_read(files) {
+    while true {
+        // It is the only sign of whether all was read.
+        errno = 0
+        guard let file = read(files) else {
+            let error = errno
+            if error != 0 { try visit(root.exactPath, true, .unreadable(error)) }
+            return
+        }
         try check()
         let item: FoundItem, size = UInt64(max(file.pointee.fts_statp?.pointee.st_size ?? 0, 0))
         switch Int32(file.pointee.fts_info) {
