@@ -25,6 +25,7 @@ use crate::model::{
 };
 use crate::progress::{CancelToken, ProgressTracker, TrackedWriter};
 use crate::security::{clean_entry_path, normalize_archive_entry_path};
+use crate::volume::reserve_and_persist;
 
 /// Gatekeeper warns before it runs a downloaded app. This marks one as downloaded.
 #[cfg(target_os = "macos")]
@@ -79,6 +80,10 @@ struct State {
     placed: HashMap<String, Placed>,
     /// Every file and folder made by this extraction. Tells them from what was there before.
     written: HashSet<FileId>,
+    /// Those files and links that have a number. Such a name can also be that of another entry, which
+    /// must not replace them: nobody would learn that the numbered one is gone. A hard link has the
+    /// identity of its file, so then the other name of that file is protected as well.
+    numbered: HashSet<FileId>,
     /// Folders made by this extraction that have an entry of their own.
     dirs: HashMap<FileId, Dir>,
     /// Files and links to remove if the extraction fails: those that took a free name. A file
@@ -120,8 +125,15 @@ struct Dir {
 #[derive(Clone)]
 struct NewFile {
     path: PathBuf,
+    identity: Identity,
+}
+
+/// Tells whether a file is still the same one, and was not written to.
+#[derive(Clone, PartialEq)]
+struct Identity {
     id: FileId,
-    /// These show a change by someone else, also where an identity can be used again.
+    /// These show a change by someone else, also where an identity can be used again or is only the
+    /// path.
     len: u64,
     modified: Option<SystemTime>,
 }
@@ -134,8 +146,7 @@ struct SetAside {
 }
 
 struct Placed {
-    path: PathBuf,
-    id: FileId,
+    file: NewFile,
     seq: u64,
 }
 
@@ -161,7 +172,7 @@ struct Link {
 /// Something that already has the name an entry asks for.
 #[derive(Clone, PartialEq)]
 struct Existing {
-    id: FileId,
+    identity: Identity,
     ours: bool,
     is_dir: bool,
 }
@@ -258,14 +269,15 @@ impl State {
         let file = NewFile::read(path)?;
         // The name was free before this extraction if one of its own new files was replaced.
         // That file may have had another spelling, so see which of its names leads here now.
+        let id = &file.identity.id;
         let is_new = replaced.is_none_or(|old| {
-            let names = self.new_files.get(&old.id).map_or(&[][..], Vec::as_slice);
-            names.iter().any(|f| id_of(&f.path).is_ok_and(|now| now == file.id))
+            let names = self.new_files.get(&old.identity.id).map_or(&[][..], Vec::as_slice);
+            names.iter().any(|f| id_of(&f.path).is_ok_and(|now| now == *id))
         });
         if is_new {
-            self.new_files.entry(file.id.clone()).or_default().push(file.clone());
+            self.new_files.entry(id.clone()).or_default().push(file.clone());
         }
-        self.written.insert(file.id.clone());
+        self.written.insert(id.clone());
         Ok(file)
     }
 
@@ -295,11 +307,11 @@ impl State {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        let id = file_id(path, &meta)?;
+        let identity = Identity::of(path, &meta)?;
         Ok(Some(Existing {
-            ours: self.written.contains(&id),
+            ours: self.written.contains(&identity.id),
             is_dir: meta.is_dir(),
-            id,
+            identity,
         }))
     }
 }
@@ -681,10 +693,11 @@ impl<'a> Extractor<'a> {
         // The same name again: the last one wins. But if the first one is no longer there, what is
         // there now was not made by this extraction.
         if let Some(placed) = state.placed.get(&slot.key) {
-            match state.existing(&placed.path)? {
-                None => return Ok(Decision::Place(placed.path.clone())),
-                Some(now) if now.id == placed.id => {
-                    return Ok(Decision::Replace(placed.path.clone(), now));
+            let NewFile { path, identity } = &placed.file;
+            match state.existing(path)? {
+                None => return Ok(Decision::Place(path.clone())),
+                Some(now) if now.identity == *identity => {
+                    return Ok(Decision::Replace(path.clone(), now));
                 }
                 Some(_) => {}
             }
@@ -698,6 +711,10 @@ impl<'a> Extractor<'a> {
         let Some(existing) = state.existing(&slot.path)? else {
             return Ok(Decision::Place(slot.path.clone()));
         };
+        // It belongs to its own entry, and that was handled above.
+        if state.numbered.contains(&existing.identity.id) {
+            return Ok(Decision::KeepBoth);
+        }
         // Permission to replace one file does not cover another one that took its place.
         match earlier {
             Some((agreed, _)) if *agreed == existing => {
@@ -769,18 +786,22 @@ impl<'a> Extractor<'a> {
                     }
                     // Any question takes time, so look again, and decide again if it is not the
                     // same file. Nothing slow may come between this and the replacement.
-                    if state.existing(&path)?.is_none_or(|now| now.id != agreed.id) {
+                    if state.existing(&path)?.is_none_or(|now| now != agreed) {
                         continue;
                     }
                     if slot.is_link {
-                        let old = move_aside(&path)?;
-                        let path = path.clone();
-                        state.set_aside.push(SetAside { path, link: None, old });
+                        if let Some(back) = replace_with_link(state, slot, temp, &path, &agreed)? {
+                            // Not again, so that this ends whatever the other program does.
+                            temp = back;
+                            refused = true;
+                            continue;
+                        }
+                    } else {
+                        temp.persist(&path).map_err(|e| e.error)?;
                     }
-                    temp.persist(&path).map_err(|e| e.error)?;
                     if agreed.ours && !state.placed.contains_key(&slot.key) {
                         // The entry with the other name has lost its file.
-                        state.placed.retain(|_, p| p.id != agreed.id);
+                        state.placed.retain(|_, p| p.file.identity.id != agreed.identity.id);
                     }
                     replaced = Some(agreed);
                     break path;
@@ -811,12 +832,11 @@ impl<'a> Extractor<'a> {
         {
             set_aside.link = Some(landed.clone());
         }
-        let placed = Placed {
-            path,
-            id: landed.id.clone(),
-            seq: slot.seq,
-        };
-        state.note(&slot.name, slot.seq, Ok(placed.path.clone()));
+        if path != slot.path {
+            state.numbered.insert(landed.identity.id.clone());
+        }
+        state.note(&slot.name, slot.seq, Ok(path));
+        let placed = Placed { file: landed.clone(), seq: slot.seq };
         state.placed.insert(slot.key.clone(), placed);
         Ok(Some(landed))
     }
@@ -936,7 +956,7 @@ impl<'a> Extractor<'a> {
     /// Whether a created link leads outside. False for one that a later link has replaced. Where
     /// the identity is a path, only the target tells those two apart.
     fn leads_out(&self, link: &Link, landed: &NewFile) -> bool {
-        if !id_of(&landed.path).is_ok_and(|id| id == landed.id) {
+        if !id_of(&landed.path).is_ok_and(|id| id == landed.identity.id) {
             return false;
         }
         fs::read_link(&landed.path).map_or(true, |target| {
@@ -956,13 +976,19 @@ impl<'a> Extractor<'a> {
             return Ok(());
         };
         // Already the same file. Renaming one name of a file over another does nothing.
-        let (source, id) = (source.path.clone(), source.id.clone());
-        let current = state.placed.get(&slot.key).map_or(&slot.path, |p| &p.path);
-        if state.existing(current)?.is_some_and(|e| e.id == id) {
+        let NewFile { path: source, identity } = source.file.clone();
+        let current = state.placed.get(&slot.key).map_or(&slot.path, |p| &p.file.path);
+        if state.existing(current)?.is_some_and(|e| e.identity.id == identity.id) {
             return Ok(());
         }
         let temp = temp_builder().make_in(parent_of(&slot.path), |p| fs::hard_link(&source, p));
         match temp {
+            // Looked at only now, so that nothing can change in between.
+            Ok(temp) if !identity.has_hard_link(temp.path())? => {
+                let target = &link.target;
+                let reason = format!("link to '{target}', which was changed by another program");
+                state.skip_at(&slot.name, slot.seq, reason);
+            }
             Ok(temp) => {
                 if let Some(landed) = self.place(state, slot, temp.into_temp_path())? {
                     self.check_mark(&landed.path);
@@ -1050,19 +1076,35 @@ impl Drop for Extractor<'_> {
 
 impl NewFile {
     fn read(path: &Path) -> io::Result<Self> {
-        let meta = fs::symlink_metadata(path)?;
-        Ok(Self {
-            path: path.to_path_buf(),
-            id: file_id(path, &meta)?,
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        })
+        Ok(Self { path: path.to_path_buf(), identity: Identity::read(path)? })
     }
 
     fn is_unchanged(&self) -> bool {
-        Self::read(&self.path).is_ok_and(|now| {
-            now.id == self.id && now.len == self.len && now.modified == self.modified
-        })
+        Identity::read(&self.path).is_ok_and(|now| now == self.identity)
+    }
+}
+
+impl Identity {
+    fn read(path: &Path) -> io::Result<Self> {
+        Self::of(path, &fs::symlink_metadata(path)?)
+    }
+
+    fn of(path: &Path, meta: &fs::Metadata) -> io::Result<Self> {
+        Ok(Self { id: file_id(path, meta)?, len: meta.len(), modified: meta.modified().ok() })
+    }
+
+    /// Whether `path` is a second name of this file, which was not written to.
+    fn has_hard_link(&self, path: &Path) -> io::Result<bool> {
+        let now = Self::read(path)?;
+        // Otherwise the identity is only the first name.
+        let is_same = cfg!(any(not(unix), path_ids)) || now.id == self.id;
+        Ok(is_same && self.fits(&now))
+    }
+
+    /// Like `==` for a file that was renamed. Some disks give it another number then, so only the
+    /// length and the date count.
+    fn fits(&self, renamed: &Self) -> bool {
+        self.len == renamed.len && self.modified == renamed.modified
     }
 }
 
@@ -1148,17 +1190,53 @@ fn exists(path: &Path) -> io::Result<bool> {
 }
 
 /// Rename to a name that must be free. Returns the file if it is not.
-fn persist_new(temp: TempPath, path: &Path) -> io::Result<Option<TempPath>> {
+fn persist_new(temp: TempPath, path: &Path) -> Result<Option<TempPath>, RustyRarError> {
     let Err(e) = temp.persist_noclobber(path) else {
         return Ok(None);
     };
     if exists(path)? {
         return Ok(Some(e.path));
     }
-    // Some file systems, such as exFAT, cannot rename without replacing. The name is free, and
-    // the caller holds the lock.
-    e.path.persist(path).map_err(|e| e.error)?;
-    Ok(None)
+    // Some file systems, such as exFAT, cannot rename without replacing.
+    reserve_and_persist(e.path, path)
+}
+
+/// Put a link in the place of the file `agreed` at `path`, which is kept until the end. Returns the
+/// link if there is something else, and that stays.
+fn replace_with_link(
+    state: &mut State,
+    slot: &Slot,
+    link: TempPath,
+    path: &Path,
+    agreed: &Existing,
+) -> Result<Option<TempPath>, RustyRarError> {
+    let old = move_aside(path)?;
+    // Unlike `path`, nobody else knows this name, so the answer stays true.
+    if !Identity::read(&old).is_ok_and(|now| agreed.identity.fits(&now)) {
+        put_back(state, slot, old, path);
+        return Ok(Some(link));
+    }
+    // From here on it goes back if the extraction fails.
+    state.set_aside.push(SetAside { path: path.to_path_buf(), link: None, old });
+    let back = persist_new(link, path)?;
+    if back.is_some()
+        && let Some(SetAside { old, .. }) = state.set_aside.pop()
+    {
+        // Another file has taken the name just now, so this one was not replaced by the link.
+        put_back(state, slot, old, path);
+    }
+    Ok(back)
+}
+
+/// Give a file that was moved aside its name again. If that is taken, both stay, and the hidden name
+/// is reported.
+fn put_back(state: &mut State, slot: &Slot, mut old: TempPath, path: &Path) {
+    old.disable_cleanup(true);
+    let hidden = old.to_path_buf();
+    if !matches!(persist_new(old, path), Ok(None)) {
+        let hidden = hidden.display();
+        state.report(&slot.name, format!("the file that had this name before is now '{hidden}'"));
+    }
 }
 
 /// Rename a file that a link will replace, so that it can be put back.
@@ -1231,6 +1309,84 @@ fn set_details(_file: &File, _meta: EntryMeta) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    fn slot(path: &Path) -> Slot {
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        Slot { key: name.clone(), name, path: path.into(), seq: 0, is_link: true }
+    }
+
+    fn link_in(folder: &Path) -> TempPath {
+        let made = temp_builder().make_in(folder, |p| make_symlink("t", p));
+        made.unwrap().into_temp_path()
+    }
+
+    /// Another program puts its file there after the last look at the path.
+    #[test]
+    fn a_link_puts_back_a_file_that_is_not_the_agreed_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a");
+        let mut state = State::default();
+        fs::write(&path, "agreed").unwrap();
+        let agreed = state.existing(&path).unwrap().unwrap();
+        fs::write(tmp.path().join("saved"), "the user's").unwrap();
+        fs::rename(tmp.path().join("saved"), &path).unwrap();
+        let link = link_in(tmp.path());
+        let back = replace_with_link(&mut state, &slot(&path), link, &path, &agreed).unwrap();
+        assert!(back.is_some_and(|link| link.is_symlink()));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "the user's");
+        assert!(state.set_aside.is_empty() && state.skipped.is_empty());
+
+        // The agreed one is replaced, and kept for a failure.
+        let agreed = state.existing(&path).unwrap().unwrap();
+        let link = link_in(tmp.path());
+        let back = replace_with_link(&mut state, &slot(&path), link, &path, &agreed).unwrap();
+        assert!(back.is_none() && path.is_symlink());
+        assert_eq!(fs::read_to_string(&state.set_aside[0].old).unwrap(), "the user's");
+    }
+
+    #[test]
+    fn a_file_that_cannot_go_back_stays_and_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a");
+        fs::write(&path, "old").unwrap();
+        let old = move_aside(&path).unwrap();
+        let hidden = old.to_path_buf();
+        fs::write(&path, "the user's").unwrap();
+        let mut state = State::default();
+        put_back(&mut state, &slot(&path), old, &path);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "the user's");
+        assert_eq!(fs::read_to_string(&hidden).unwrap(), "old");
+        assert_eq!(state.skipped.len(), 1);
+        assert!(state.skipped[0].reason.contains(hidden.to_str().unwrap()));
+    }
+
+    /// The answer would be old when the job goes on.
+    #[test]
+    fn nobody_is_asked_about_a_replacement_during_a_pause() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a");
+        fs::write(&path, "old").unwrap();
+        let (tracker, cancel) = (ProgressTracker::noop("extract"), CancelToken::new());
+        let (resumed, asked) = (AtomicBool::new(false), AtomicBool::new(false));
+        let check = |_: &Path| {
+            assert!(resumed.load(Ordering::SeqCst), "asked during the pause");
+            asked.store(true, Ordering::SeqCst);
+            true
+        };
+        let ex = Extractor::new(tmp.path(), true, None, &tracker, &cancel).unwrap();
+        let ex = ex.with_replace_check(Some(&check));
+        let link = link_in(tmp.path());
+        cancel.pause();
+        std::thread::scope(|scope| {
+            let work = scope.spawn(|| ex.place(&mut ex.lock(), &slot(&path), link).map(drop));
+            // Time for a mistake to show. The test is right without it too.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            resumed.store(true, Ordering::SeqCst);
+            cancel.resume();
+            work.join().unwrap().unwrap();
+        });
+        assert!(asked.load(Ordering::SeqCst) && path.is_symlink());
+    }
+
     /// The system may store a target in another form than the one asked for. An inode identity
     /// still says that this is the link, so it must be checked where it really leads.
     #[test]
@@ -1242,13 +1398,7 @@ mod tests {
         let path = tmp.path().join("y");
         make_symlink("..", &path).unwrap();
         let link = Link {
-            slot: Slot {
-                key: "y".into(),
-                name: "y".into(),
-                path: path.clone(),
-                seq: 0,
-                is_link: true,
-            },
+            slot: slot(&path),
             target: "asked for".into(),
             hard: false,
         };

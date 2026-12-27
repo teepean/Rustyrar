@@ -1169,30 +1169,40 @@ fn persist_new(temp: TempPath, path: &Path) -> Result<(), RustyRarError> {
         }
         Err(e) => e.path,
     };
-    reserve_and_persist(temp, path)
+    match reserve_and_persist(temp, path)? {
+        None => Ok(()),
+        Some(_) => Err(already_exists(path)),
+    }
 }
 
 /// For disks that cannot rename without replacing, such as exFAT, FAT32 and many on a network. An
 /// empty file takes the name first, which only works on a free one, and then that is replaced.
 ///
 /// This is not as safe as one step: a program that writes into the empty file, or replaces it,
-/// between the last look at it and the rename loses its data.
-fn reserve_and_persist(temp: TempPath, path: &Path) -> Result<(), RustyRarError> {
+/// between the last look at it and the rename loses its data. Returns the file if the name is taken.
+pub(crate) fn reserve_and_persist(
+    temp: TempPath,
+    path: &Path,
+) -> Result<Option<TempPath>, RustyRarError> {
     let reserved = match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(already_exists(path)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(Some(temp)),
         Err(e) => return Err(e.into()),
     };
     let ours = Identity::of(&reserved.metadata().map_err(|e| unsure(path, e))?).file;
-    check_placeholder(path, &ours)?;
+    match check_placeholder(path, &ours) {
+        Err(RustyRarError::AlreadyExists(_)) => return Ok(Some(temp)),
+        result => result?,
+    }
     // Windows does not replace an open file.
     drop(reserved);
     temp.persist(path).map_err(|e| {
         if check_placeholder(path, &ours).is_ok() {
             let _ = fs::remove_file(path);
         }
-        e.error.into()
-    })
+        e.error
+    })?;
+    Ok(None)
 }
 
 /// Whether the empty file at `path` is still ours. The name only counts as taken if there is clearly
@@ -1369,13 +1379,13 @@ mod tests {
             file.write_all(b"new").unwrap();
             file.into_temp_path()
         };
-        reserve_and_persist(temp(), &target).unwrap();
+        assert!(reserve_and_persist(temp(), &target).unwrap().is_none());
         assert_eq!(fs::read(&target).unwrap(), b"new");
 
         fs::write(&target, "old").unwrap();
-        let result = reserve_and_persist(temp(), &target);
-        assert!(matches!(result, Err(RustyRarError::AlreadyExists(_))), "{result:?}");
-        assert_eq!(fs::read(&target).unwrap(), b"old");
+        let back = reserve_and_persist(temp(), &target).unwrap().unwrap();
+        assert_eq!((fs::read(&target).unwrap(), fs::read(&back).unwrap()), (b"old".into(), b"new".into()));
+        drop(back);
 
         // The name is free again if the rename fails.
         fs::remove_file(&target).unwrap();

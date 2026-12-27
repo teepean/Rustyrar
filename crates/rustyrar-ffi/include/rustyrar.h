@@ -304,24 +304,45 @@ typedef int32_t (*RR_SENDABLE rr_conflict_cb)(void *RR_NULLABLE ctx, const char 
  * the user may have started to use the file. It is also asked if `overwrite` allowed the replacement,
  * and before a file that this extraction has made is replaced, as when an archive has a name twice.
  *
- * True replaces the file at once. So from this answer on, it must be treated as gone: decide and note
- * that in one step, under the same lock as anything that starts to use a file. False keeps the file,
- * and the new one gets a number, as with RR_CONFLICT_KEEP_BOTH. It is not in `skipped` then.
+ * True replaces the file at once, so from this answer on it must be treated as gone. False keeps the
+ * file, and the new one gets a number, as with RR_CONFLICT_KEEP_BOTH. It is not in `skipped` then.
+ * If the archive has an entry with that numbered name too, that one gets another number, and nobody
+ * is asked about it.
+ *
+ * An app that starts to use files at the same time has to answer in this order, or a file can be lost
+ * between the look at it and the replacement:
+ *
+ * 1. Under a lock that is only held for a moment, note `path` and its inode as being replaced.
+ * 2. Without the lock, look at the disk: is it one of the files that are needed, or a volume of one,
+ *    whichever of the two is found from the other?
+ * 3. Under the lock again: if the list of needed files has changed since step 2 began, repeat step 2
+ *    with the new list. If the file is needed, withdraw the note and answer false. Otherwise keep the note and
+ *    answer true.
+ *
+ * What starts to use a file puts it in the list first, and then looks at the notes, for its volumes
+ * too. If there is one, it tries again later. It must never wait for the note, or for this callback.
+ *
+ * The replacement is over, whether it was done or not, as soon as rr_replace_cb or rr_conflict_cb is
+ * called again by the same call, or that returns. Then the note can go. Progress events do not tell
+ * this. A file that a link had replaced can still get its name back before the call returns, if the
+ * call fails or if the link turns out to lead outside of the destination.
  *
  * It is called on a thread of the engine, like rr_conflict_cb, and the extraction waits for it. It must
- * answer at once from what is known already. It must not ask the user and must not wait for the main
- * thread, as every moment here is one in which the answer can become wrong. A pause takes effect
- * before the question or after the replacement, never between them. Cancelling, also from the
- * callback, takes effect when it returns, and then nothing is replaced, whatever the answer is.
+ * answer quickly. A look at the disk is fine, but it must not ask the user and must not wait for the
+ * main thread. A pause takes effect before the question or after the replacement, never between them.
+ * Cancelling, also from the callback, takes effect when it returns, and then nothing is replaced,
+ * whatever the answer is.
  *
  * `path` is spelled as the destination and the archive have it. On a disk that ignores case, or below
- * a link, the file can be known by another path, so compare the device and inode, not the text.
+ * a link, the file can be known by another path, so compare the device and inode, not the text. For the
+ * notes too: the file at `path` has another inode after the replacement.
  *
  * With this callback, a file that has taken the place of the one that rr_conflict_cb was asked about
- * (another device or inode) is kept as if the answer were false, without asking anybody.
+ * (another device or inode), or was changed since (another length or date), is kept as if the answer
+ * were false, without asking anybody. That is also so if it happens during this callback.
  *
- * Without it, the first answer stands. rr_conflict_cb is asked again about a file that has taken the
- * place of the other one, and if there is only `overwrite`, that file is replaced too.
+ * Without it, the first answer stands. rr_conflict_cb is asked again about a file that is not the same
+ * any more, and if there is only `overwrite`, that file is replaced too.
  */
 typedef bool (*RR_SENDABLE rr_replace_cb)(void *RR_NULLABLE ctx, const char *RR_NONNULL path);
 

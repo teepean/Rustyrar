@@ -55,8 +55,8 @@ impl Fixture {
         fs::read_to_string(self.dest.join(name)).unwrap()
     }
 
-    /// Another file takes the name, as when an editor saves.
-    #[cfg(all(unix, not(path_ids)))]
+    /// Another file takes the name, as when an editor saves. It has another length than the ones
+    /// before, which is all that shows it where files are identified by their path.
     fn swap(&self, name: &str) {
         let new = self.parent.join("saved");
         fs::write(&new, "the user's").unwrap();
@@ -91,6 +91,9 @@ fn skipped(summary: &OperationSummary) -> Vec<&str> {
 fn replace(_: &Path) -> ConflictChoice {
     ConflictChoice::Replace
 }
+/// What an entry can be. Links are not created on Windows.
+const KINDS: &[&str] = if cfg!(unix) { &["file", "soft", "hard"] } else { &["file"] };
+
 fn refuse(_: &Path) -> bool {
     false
 }
@@ -245,9 +248,77 @@ fn an_entry_that_comes_twice_asks_before_it_replaces_the_first() {
     }
 }
 
+// ---- A number that is also the name of an entry ----
+
+/// Add an entry with the content `text`, as a file or as a link to a file with that name.
+fn add(ex: &Extractor<'_>, kind: &str, name: &str, text: &str) {
+    match kind {
+        "file" => put(ex, name, text),
+        "soft" => ex.symlink(name, text).unwrap(),
+        _ => ex.hardlink(name, text).unwrap(),
+    }
+}
+
+/// The new `a` gets the name `a 2`, and the archive has an entry with that name too.
+#[test]
+fn a_numbered_file_is_not_replaced_by_the_entry_with_that_name() {
+    let both = |p: &Path| {
+        if p.ends_with("a") { ConflictChoice::KeepBoth } else { ConflictChoice::Replace }
+    };
+    let refuse_a = |p: &Path| !p.ends_with("a");
+    let ways: [(ConflictHandler<'_>, Option<ReplaceCheck<'_>>); 3] =
+        [(&replace, Some(&refuse_a)), (&both, None), (&both, Some(&refuse_a))];
+    for (way, (answer, check)) in ways.into_iter().enumerate() {
+        for (first, second) in KINDS.iter().flat_map(|a| KINDS.iter().map(move |b| (*a, *b))) {
+            for reversed in [false, true] {
+                let case = format!("{way}: {first}, {second}, reversed {reversed}");
+                let fx = Fixture::new(&["a"]);
+                let asked = Mutex::new(Vec::new());
+                let ask = |p: &Path| {
+                    asked.lock().unwrap().push(p.to_path_buf());
+                    answer(p)
+                };
+                let ex = fx.open(false, Some(&ask), check);
+                put(&ex, "one", "one");
+                put(&ex, "two", "two");
+                let mut entries = [(first, "a", "one"), (second, "a 2", "two")];
+                if reversed {
+                    entries.reverse();
+                }
+                for (kind, name, text) in entries {
+                    add(&ex, kind, name, text);
+                }
+                let summary = done(ex);
+                assert_eq!(*asked.lock().unwrap(), [fx.dest.join("a")], "{case}");
+                assert!(summary.skipped.is_empty(), "{case}");
+                assert_eq!(summary.files_processed, 4, "{case}");
+                assert_eq!(fx.read("a"), "old a", "{case}");
+                let names = fx.names();
+                assert_eq!(names.len(), 5, "{case}: {names:?}");
+                let mut new: Vec<_> = names[1..3].iter().map(|name| fx.read(name)).collect();
+                new.sort();
+                assert_eq!(new, ["one", "two"], "{case}: {names:?}");
+            }
+        }
+    }
+}
+
+/// The number stays with its entry when that comes again.
+#[test]
+fn a_numbered_file_is_replaced_by_its_own_entry() {
+    let both = |_: &Path| ConflictChoice::KeepBoth;
+    let fx = Fixture::new(&["a"]);
+    let ex = fx.open(false, Some(&both), None);
+    put(&ex, "a", "one");
+    put(&ex, "a", "two");
+    put(&ex, "a 2", "other");
+    done(ex);
+    assert_eq!((fx.read("a 2"), fx.read("a 2 2")), ("two".into(), "other".into()));
+    assert_eq!(fx.names(), ["a", "a 2", "a 2 2"]);
+}
+
 // ---- Another file at the path ----
 
-#[cfg(all(unix, not(path_ids)))]
 mod swapped {
     use super::*;
 
@@ -278,9 +349,12 @@ mod swapped {
     /// While the caller is asked, which is the last moment.
     #[test]
     fn a_file_swapped_in_during_the_check_is_kept() {
-        for kind in ["file", "soft", "hard"] {
+        for &kind in KINDS {
             let fx = Fixture::new(&["a"]);
+            let asked = AtomicBool::new(false);
             let check = |_: &Path| {
+                // Without this, a mistake would go on forever.
+                assert!(!asked.swap(true, Ordering::SeqCst), "asked again after a swap");
                 fx.swap("a");
                 true
             };
@@ -341,6 +415,60 @@ mod swapped {
         done(ex);
         assert_eq!((fx.read("a"), fx.read("a 2")), ("the user's".into(), "two".into()));
         assert_eq!(fx.names().len(), 2);
+    }
+
+    /// The user edits the file without replacing it, so its inode is the same.
+    #[test]
+    fn a_file_changed_in_place_is_kept() {
+        for twice in [false, true] {
+            let fx = Fixture::new(&["a"]);
+            let ex = fx.open(true, None, Some(&allow));
+            if twice {
+                put(&ex, "a", "one");
+            }
+            let mut out = ex.file("a", EntryMeta::default()).unwrap().unwrap();
+            out.write_all(b"new").unwrap();
+            fs::write(fx.dest.join("a"), "the user's").unwrap();
+            out.commit().unwrap();
+            done(ex);
+            assert_eq!((fx.read("a"), fx.read("a 2")), ("the user's".into(), "new".into()));
+            assert_eq!(fx.names().len(), 2);
+        }
+    }
+
+    /// Only the date tells the two apart here, apart from the inode.
+    #[test]
+    fn a_file_of_the_same_length_is_noticed_by_its_date() {
+        let fx = Fixture::new(&["a"]);
+        let ex = fx.open(true, None, Some(&allow));
+        let mut out = ex.file("a", EntryMeta::default()).unwrap().unwrap();
+        out.write_all(b"new").unwrap();
+        fs::write(fx.dest.join("a"), "OLD A").unwrap();
+        let date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let file = fs::File::options().write(true).open(fx.dest.join("a")).unwrap();
+        file.set_modified(date).unwrap();
+        drop(file);
+        out.commit().unwrap();
+        done(ex);
+        assert_eq!((fx.read("a"), fx.read("a 2")), ("OLD A".into(), "new".into()));
+    }
+
+    /// The link would lead to a file that is not from the archive.
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_link_to_a_swapped_file_is_skipped_and_reported() {
+        let fx = Fixture::new(&["h"]);
+        let ex = fx.open(true, None, None);
+        put(&ex, "t", "new");
+        ex.hardlink("h", "t").unwrap();
+        ex.hardlink("free", "t").unwrap();
+        fx.swap("t");
+        let summary = done(ex);
+        assert_eq!(skipped(&summary), ["h", "free"]);
+        assert!(summary.skipped[0].reason.contains("'t'"), "{:?}", summary.skipped);
+        assert_eq!((fx.read("h"), fx.read("t")), ("old h".into(), "the user's".into()));
+        assert_eq!(fx.names(), ["h", "t"]);
+        assert_eq!(summary.files_processed, 1);
     }
 }
 
