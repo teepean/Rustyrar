@@ -11,6 +11,12 @@ import XCTest
         defaults = MemoryDefaults()
     }
 
+    /// Removes it. XCTest keeps the test itself until the end.
+    override func tearDown() async throws {
+        folder = nil
+        defaults = nil
+    }
+
     private func make(_ archives: [URL]) async -> ExtractForm {
         await ExtractForm.make(for: archives, engine: RustEngine(), defaults: defaults)
     }

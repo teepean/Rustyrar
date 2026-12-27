@@ -11,6 +11,12 @@ import XCTest
         reports = []
     }
 
+    /// Removes it. XCTest keeps the test itself until the end.
+    override func tearDown() async throws {
+        folder = nil
+        reports = []
+    }
+
     private func queue(_ engine: ArchiveEngine = RustEngine()) -> JobQueue {
         JobQueue(engine: engine, email: { _ in }, checksums: { [unowned self] in reports.append($0) })
     }

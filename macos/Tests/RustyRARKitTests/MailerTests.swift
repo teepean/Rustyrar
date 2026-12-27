@@ -30,6 +30,12 @@ import XCTest
         told = []
     }
 
+    /// Removes it. XCTest keeps the test itself until the end.
+    override func tearDown() async throws {
+        folder = nil
+        mail = nil
+    }
+
     private func mailer(_ service: MailService?) -> Mailer {
         Mailer(service: { service }, reveal: { [unowned self] in revealed.append($0) }, tell: { [unowned self] in told.append($0) }, patience: .milliseconds(50))
     }
