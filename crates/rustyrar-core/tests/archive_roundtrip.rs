@@ -595,9 +595,8 @@ fn extraction_cancel_leaves_no_partial_files() {
         );
         assert!(matches!(res, Err(RustyRarError::Cancelled)), "{format:?}: {res:?}");
 
-        // Nothing may be left behind: no file, whole or partial, and no temporary file.
-        let left: Vec<_> = fs::read_dir(&out_dir).unwrap().map(|e| e.unwrap().path()).collect();
-        assert!(left.is_empty(), "{format:?}: left behind: {left:?}");
+        // Nothing may be left behind: no file, no temporary file, and no output folder.
+        assert!(!out_dir.exists(), "{format:?}: left behind: {:?}", fs::read_dir(&out_dir));
     }
 }
 

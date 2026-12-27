@@ -611,6 +611,26 @@ fn rar_links_are_created_or_reported() {
     fx.assert_link("win", "d/f");
 }
 
+#[test]
+fn a_damaged_rar_removes_the_finished_files() {
+    let fx = Fixture::new();
+    let data = noise(100_000);
+    let mut bytes = rar5(&[RarEntry::file("d/first", b"good"), RarEntry::file("last", &data)]);
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    let mut opts = fx.opts(&fx.write("t.rar", &bytes), None);
+    let tracker = ProgressTracker::noop("extract");
+    let res = extract_archive_with(&opts, 1, &tracker, &CancelToken::new(), None);
+    assert!(matches!(res, Err(RustyRarError::Rar(_))), "{res:?}");
+    assert_eq!(tracker.snapshot().files_done, 1);
+    assert!(!fx.out().exists());
+
+    // Without the damaged entry it is fine.
+    opts.selected_entries = vec!["d".to_owned()];
+    extract_archive_with(&opts, 1, &tracker, &CancelToken::new(), None).unwrap();
+    assert_eq!(fx.names(), ["d"]);
+}
+
 /// The library shows the target of such a link only by creating it itself, unchecked.
 #[test]
 fn an_old_rar_symlink_is_reported() {

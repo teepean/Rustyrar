@@ -96,7 +96,9 @@ pub fn list_rar(path: &Path, password: Option<&str>) -> Result<ArchiveListing, R
 }
 
 /// `RARHeaderDataEx` of the library, which packs its structs. `unrar_sys::HeaderDataEx` does not,
-/// so on 64-bit systems all its fields after `file_attr` are in the wrong place.
+/// so on 64-bit systems all its fields after `file_attr` are in the wrong place. Dates and link
+/// targets come from there, so with a wrong layout `rar_keeps_details` and
+/// `rar_links_are_created_or_reported` in `tests/keep_intact.rs` fail.
 #[repr(C, packed)]
 struct RawHeader {
     archive_name: [c_char; 1024],

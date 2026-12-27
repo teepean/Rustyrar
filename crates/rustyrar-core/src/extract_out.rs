@@ -5,6 +5,7 @@
 //!   links are created in `finish()`, after every file.
 //! - A file is written beside its target under a temporary name and renamed when it is complete.
 //! - A folder is never replaced, and no file is replaced without a decision (see `decide`).
+//! - An extraction that does not succeed removes what it made (see `clean_up`).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -34,6 +35,8 @@ pub struct EntryMeta {
 ///
 /// When one name occurs several times, the last one to be opened wins, whatever the order of the
 /// commits. So entries must be opened in archive order where that matters.
+///
+/// Dropping it before `finish()` has succeeded removes everything that it made.
 pub struct Extractor<'a> {
     dest: PathBuf,
     /// `dest` with all links resolved.
@@ -43,6 +46,8 @@ pub struct Extractor<'a> {
     pub(crate) tracker: &'a ProgressTracker,
     pub(crate) cancel: &'a CancelToken,
     state: Mutex<State>,
+    /// Set when nothing can fail any more, so that the result is kept.
+    succeeded: bool,
 }
 
 #[derive(Default)]
@@ -54,6 +59,12 @@ struct State {
     written: HashSet<FileId>,
     /// Folders made by this extraction that have an entry of their own.
     dirs: HashMap<FileId, Dir>,
+    /// Files and links to remove if the extraction fails: those that took a free name. One that
+    /// replaced an older file is not here, because its removal would leave a gap. A hard link
+    /// has the identity of its file, so there can be several.
+    new_files: HashMap<FileId, Vec<NewFile>>,
+    /// All folders made, parents first, with the destination and those above it.
+    new_dirs: Vec<(PathBuf, FileId)>,
     /// Decisions already made, by `Slot::key`, so nobody is asked twice.
     choices: HashMap<String, (Existing, ConflictChoice)>,
     links: Vec<Link>,
@@ -66,6 +77,13 @@ struct Dir {
     /// The cleaned entry path, for reports.
     name: String,
     meta: EntryMeta,
+}
+
+struct NewFile {
+    path: PathBuf,
+    /// These show a change by someone else, also where an identity can be used again.
+    len: u64,
+    modified: Option<SystemTime>,
 }
 
 struct Placed {
@@ -145,6 +163,34 @@ pub(crate) fn entry_key(raw: &str) -> String {
 }
 
 impl State {
+    fn add_dir(&mut self, path: &Path) -> io::Result<()> {
+        let id = id_of(path)?;
+        self.written.insert(id.clone());
+        self.new_dirs.push((path.to_path_buf(), id));
+        Ok(())
+    }
+
+    /// Note a file or link that was put in place. `replaced` is what had the name before.
+    fn add_file(&mut self, path: &Path, replaced: Option<&Existing>) -> io::Result<FileId> {
+        let meta = fs::symlink_metadata(path)?;
+        let id = file_id(path, &meta)?;
+        // The name was free before this extraction if one of its own new files was replaced.
+        // That file may have had another spelling, so see which of its names leads here now.
+        let is_new = replaced.is_none_or(|old| {
+            let names = self.new_files.get(&old.id).map_or(&[][..], Vec::as_slice);
+            names.iter().any(|f| id_of(&f.path).is_ok_and(|now| now == id))
+        });
+        if is_new {
+            self.new_files.entry(id.clone()).or_default().push(NewFile {
+                path: path.to_path_buf(),
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            });
+        }
+        self.written.insert(id.clone());
+        Ok(id)
+    }
+
     fn skip(&mut self, name: &str, reason: impl Into<String>) {
         self.skipped.push(SkippedEntry {
             path: name.to_owned(),
@@ -175,16 +221,38 @@ impl<'a> Extractor<'a> {
         tracker: &'a ProgressTracker,
         cancel: &'a CancelToken,
     ) -> Result<Self, RustyRarError> {
-        fs::create_dir_all(dest)?;
-        Ok(Self {
+        let mut ex = Self {
             dest: dest.to_path_buf(),
-            root: fs::canonicalize(dest)?,
+            root: PathBuf::new(),
             overwrite,
             on_conflict,
             tracker,
             cancel,
             state: Mutex::default(),
-        })
+            succeeded: false,
+        };
+        ex.make_dest()?;
+        ex.root = fs::canonicalize(dest)?;
+        Ok(ex)
+    }
+
+    /// Like `create_dir_all`, but notes which folders are new.
+    fn make_dest(&self) -> io::Result<()> {
+        let mut state = self.lock();
+        let missing: Vec<&Path> = self
+            .dest
+            .ancestors()
+            .take_while(|p| !p.as_os_str().is_empty() && !p.exists())
+            .collect();
+        for path in missing.into_iter().rev() {
+            match fs::create_dir(path) {
+                Ok(()) => state.add_dir(path)?,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        // Reports it if the destination is not a folder.
+        fs::create_dir_all(&self.dest)
     }
 
     /// Create a folder. Its details are set in `finish()`, and only if this extraction made it.
@@ -273,7 +341,7 @@ impl<'a> Extractor<'a> {
 
     /// Create the links, set the folder details and report the result.
     pub fn finish(
-        self,
+        mut self,
         format: ArchiveFormat,
         volume_count: usize,
     ) -> Result<OperationSummary, RustyRarError> {
@@ -283,11 +351,12 @@ impl<'a> Extractor<'a> {
         restore_dirs(&mut state);
         let skipped = std::mem::take(&mut state.skipped);
         drop(state);
+        self.succeeded = true;
 
         self.tracker.finish();
         let snap = self.tracker.snapshot();
         Ok(OperationSummary {
-            output_path: self.dest,
+            output_path: self.dest.clone(),
             format,
             files_processed: snap.files_done,
             bytes_processed: snap.bytes_done,
@@ -357,7 +426,7 @@ impl<'a> Extractor<'a> {
                 Ok(meta) => meta.is_dir(),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     fs::create_dir(&path)?;
-                    state.written.insert(id_of(&path)?);
+                    state.add_dir(&path)?;
                     true
                 }
                 Err(e) => return Err(e.into()),
@@ -432,6 +501,7 @@ impl<'a> Extractor<'a> {
             return Ok(None);
         }
         let mut old = None;
+        let mut replaced = None;
         let path = loop {
             let path = match self.decide(state, slot)? {
                 Decision::Skip => return Ok(None),
@@ -444,6 +514,7 @@ impl<'a> Extractor<'a> {
                         if slot.is_link {
                             old = Some(move_aside(&path)?);
                         }
+                        replaced = Some(existing);
                     }
                     if let Err(e) = temp.persist(&path) {
                         restore(old, &path);
@@ -459,8 +530,7 @@ impl<'a> Extractor<'a> {
                 Some(back) => temp = back,
             }
         };
-        let id = id_of(&path)?;
-        state.written.insert(id.clone());
+        let id = state.add_file(&path, replaced.as_ref())?;
         let placed = Placed {
             path: path.clone(),
             id: id.clone(),
@@ -468,6 +538,45 @@ impl<'a> Extractor<'a> {
         };
         state.placed.insert(slot.key.clone(), placed);
         Ok(Some(Landed { path, id, old }))
+    }
+
+    /// Remove what this extraction made: first the files and links, then the folders that are
+    /// empty, the deepest first. Only things that are still as they were made are removed, and
+    /// only through real folders. Errors are ignored, since the extraction has its own to report.
+    fn clean_up(&self) {
+        let mut state = self.lock();
+        let new_files = std::mem::take(&mut state.new_files);
+        let new_dirs = std::mem::take(&mut state.new_dirs);
+        drop(state);
+
+        let dest_moved = !fs::canonicalize(&self.dest).is_ok_and(|now| now == self.root);
+        let is_reached = |path: &Path| match path.strip_prefix(&self.dest) {
+            Ok(inside) if inside.as_os_str().is_empty() => true,
+            Ok(inside) => !dest_moved && !self.passes_a_link(parent_of(inside)),
+            Err(_) => true, // A folder above the destination.
+        };
+        for (id, files) in new_files {
+            for file in files {
+                if is_reached(&file.path) && file.is_unchanged(&id) {
+                    let _ = fs::remove_file(&file.path);
+                }
+            }
+        }
+        // Parents are made before what is in them.
+        for (path, id) in new_dirs.into_iter().rev() {
+            if is_reached(&path) && id_of(&path).is_ok_and(|now| now == id) {
+                let _ = fs::remove_dir(&path);
+            }
+        }
+    }
+
+    /// Whether any part of `folder`, a path below the destination, is a link or is missing.
+    fn passes_a_link(&self, folder: &Path) -> bool {
+        let mut path = self.dest.clone();
+        folder.components().any(|part| {
+            path.push(part);
+            fs::symlink_metadata(&path).map_or(true, |meta| meta.is_symlink())
+        })
     }
 
     /// "name 2.ext", "name 3.ext" and so on.
@@ -636,6 +745,25 @@ impl<'a> Extractor<'a> {
             }
         }
         true
+    }
+}
+
+impl Drop for Extractor<'_> {
+    /// Also runs after a panic, in this thread or in one that worked for it.
+    fn drop(&mut self) {
+        if !self.succeeded {
+            self.clean_up();
+        }
+    }
+}
+
+impl NewFile {
+    fn is_unchanged(&self, id: &FileId) -> bool {
+        fs::symlink_metadata(&self.path).is_ok_and(|meta| {
+            meta.len() == self.len
+                && meta.modified().ok() == self.modified
+                && file_id(&self.path, &meta).is_ok_and(|now| now == *id)
+        })
     }
 }
 

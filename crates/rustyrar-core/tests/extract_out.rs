@@ -686,14 +686,23 @@ mod unix {
     #[test]
     fn links_are_checked_even_when_finish_fails() {
         let fx = Fixture::new();
-        let ex = fx.open(false, None);
+        fs::write(fx.dest.join("y"), "old").unwrap();
+        let ask = |p: &Path| {
+            if p.ends_with("z") {
+                fx.cancel.cancel();
+            }
+            ConflictChoice::Replace
+        };
+        let ex = fx.open(false, Some(&ask));
         ex.symlink("y", "x/..").unwrap();
         ex.symlink("x", ".").unwrap();
         ex.symlink("z", "x").unwrap();
         fs::write(fx.dest.join("z"), "appeared").unwrap();
         let res = ex.finish(ArchiveFormat::Tar, 1);
-        assert!(matches!(res, Err(RustyRarError::AlreadyExists(_))));
-        assert_eq!(fx.names(), ["x", "z"]);
+        assert!(matches!(res, Err(RustyRarError::Cancelled)));
+        // `y` would stay as a replaced file, but it leads outside.
+        assert_eq!(fx.read("y"), "old");
+        assert_eq!(fx.names(), ["y", "z"]);
     }
 
     /// `P` takes the place of `p` and is then removed, which brings `p` back.
