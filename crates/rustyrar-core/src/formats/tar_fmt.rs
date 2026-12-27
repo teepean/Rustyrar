@@ -9,14 +9,14 @@ use tar::{Archive, Builder};
 
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::{
-    ArchiveData, EXTRA_DATA, InputFile, InputItem, Inputs, ItemKind, build_listing_from_volumes,
+    ArchiveData, Cancellable, EXTRA_DATA, InputFile, InputItem, Inputs, ItemKind, Listed,
     collect_input_items, format_unix_timestamp, from_io, input_error, make_entry,
     matches_selection, reading_error,
     tar_sparse::{self, Sparse},
     unix_seconds,
 };
 use crate::model::{
-    ArchiveEntry, ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent,
+    ArchiveFormat, ArchiveListing, CompressionLevel, LinkKind, OperationSummary, PreviewContent,
     SkippedEntry, TestSummary,
 };
 use crate::preview::{build_preview, max_preview_bytes_for_entry};
@@ -162,42 +162,51 @@ fn real_size<R: Read>(entry: &tar::Entry<'_, R>, sparse: Option<&Sparse>) -> u64
     sparse.and_then(|sparse| sparse.size).unwrap_or_else(|| entry.size())
 }
 
-pub fn list_tar(path: &Path, format: ArchiveFormat) -> Result<ArchiveListing, RustyRarError> {
+pub fn list_tar(
+    path: &Path,
+    format: ArchiveFormat,
+    cancel: &CancelToken,
+) -> Result<ArchiveListing, RustyRarError> {
+    cancel.check()?;
     let vol_set = resolve_volume_set(path)?;
-    let entries = match format {
-        ArchiveFormat::Tar => read_tar_entries(BufReader::new(MultiVolumeReader::open(&vol_set)?))?,
+    let open = || -> Result<_, RustyRarError> {
+        Ok(Cancellable::new(MultiVolumeReader::open(&vol_set)?, cancel))
+    };
+    let mut listed = Listed::default();
+    match format {
+        ArchiveFormat::Tar => read_tar_entries(BufReader::new(open()?), &mut listed)?,
+        // A little of the file can unpack to very much, so what comes out is looked at too.
         ArchiveFormat::TarGz => {
-            read_tar_entries(GzReader::new(MultiVolumeReader::open(&vol_set)?))?
+            read_tar_entries(Cancellable::new(GzReader::new(open()?), cancel), &mut listed)?;
         }
         ArchiveFormat::TarZst => {
-            let dec =
-                zstd::stream::read::Decoder::new(BufReader::new(MultiVolumeReader::open(&vol_set)?))?;
-            read_tar_entries(dec)?
+            let decoder = zstd::stream::read::Decoder::new(BufReader::new(open()?))?;
+            read_tar_entries(Cancellable::new(decoder, cancel), &mut listed)?;
         }
         ArchiveFormat::Gz => {
             let archive_size = vol_set.total_size;
-            let inner_name = gzip_inner_name(&vol_set.logical_archive_path);
-            let e = make_entry(
-                &inner_name,
-                false,
-                archive_size,
-                Some(archive_size),
-                None,
-                false,
-                Some("GZip".to_owned()),
-                None,
-            )?;
-            vec![e]
+            if let Some(name) = listed.path(&gzip_inner_name(&vol_set.logical_archive_path)) {
+                let entry = make_entry(
+                    &name,
+                    false,
+                    archive_size,
+                    Some(archive_size),
+                    None,
+                    false,
+                    Some("GZip".to_owned()),
+                    None,
+                )?;
+                // The size at the end of the file has only 32 bits, and is that of the last member.
+                listed.push(entry, true, None);
+            }
         }
         _ => return Err(RustyRarError::UnsupportedFormat(path.display().to_string())),
-    };
-
-    build_listing_from_volumes(&vol_set, format, entries)
+    }
+    listed.finish(&vol_set, format)
 }
 
-fn read_tar_entries<R: Read>(reader: R) -> Result<Vec<ArchiveEntry>, RustyRarError> {
+fn read_tar_entries<R: Read>(reader: R, listed: &mut Listed) -> Result<(), RustyRarError> {
     let mut archive = Archive::new(reader);
-    let mut out = Vec::new();
 
     for entry_res in archive.entries()? {
         let mut entry = entry_res.map_err(reading_error)?;
@@ -208,29 +217,35 @@ fn read_tar_entries<R: Read>(reader: R) -> Result<Vec<ArchiveEntry>, RustyRarErr
         if raw_path.is_empty() || raw_path == "." || raw_path == "./" {
             continue;
         }
+        let Some(norm) = listed.path(&raw_path) else {
+            continue;
+        };
         let header = entry.header();
         let kind = header.entry_type();
-        let is_dir = kind.is_dir();
-        let size = real_size(&entry, sparse.as_ref());
-        let modified = header.mtime().ok().and_then(format_unix_timestamp);
-
-        let norm = normalize_archive_entry_path(&raw_path)?;
-        if norm.is_empty() {
-            continue;
-        }
-        out.push(make_entry(
+        let link_kind = match kind {
+            _ if kind.is_symlink() => Some(LinkKind::Symbolic),
+            _ if kind.is_hard_link() => Some(LinkKind::Hard),
+            _ => None,
+        };
+        let target = |kind| {
+            let target = entry.link_name_bytes();
+            (kind, target.map(|target| String::from_utf8_lossy(&target).into_owned()))
+        };
+        let listed_entry = make_entry(
             &norm,
-            is_dir,
-            size,
+            kind.is_dir(),
+            real_size(&entry, sparse.as_ref()),
             None,
-            modified,
+            header.mtime().ok().and_then(format_unix_timestamp),
             false,
             Some("TAR".to_owned()),
             None,
-        )?);
+        )?;
+        let size_unknown = sparse.as_ref().is_some_and(|sparse| sparse.size.is_none());
+        listed.push(listed_entry, size_unknown, link_kind.map(target));
     }
 
-    Ok(out)
+    Ok(())
 }
 
 pub fn create_tar_or_gz(
@@ -716,7 +731,7 @@ mod tests {
         tar.append_data(&mut header, "a", &[7; 2000][..]).unwrap();
         let tar = tar.into_inner().unwrap();
         for len in [0, 100, 512, 1000, 3000] {
-            let error = read_tar_entries(Disk(&tar[..len], EIO)).unwrap_err();
+            let error = read_tar_entries(Disk(&tar[..len], EIO), &mut Listed::default()).unwrap_err();
             assert!(matches!(error, RustyRarError::Io(_)), "{len}: {error:?}");
             let read = |reader| read_tar_entry_preview(reader, "a", 5000);
             let error = read(Disk(&tar[..len], EIO)).unwrap_err();

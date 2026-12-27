@@ -3999,6 +3999,9 @@ mod dir_view_tests {
             encrypted: false,
             parent: String::new(),
             crc32: None,
+            size_unknown: false,
+            link_kind: None,
+            link_target: None,
         }
     }
 
@@ -4151,6 +4154,9 @@ mod zip_bomb_tests {
             folder_count: 0,
             has_encrypted_entries: false,
             entries: Vec::new(),
+            sizes_incomplete: false,
+            unsafe_entries: Vec::new(),
+            unsafe_entry_count: 0,
         }
     }
 

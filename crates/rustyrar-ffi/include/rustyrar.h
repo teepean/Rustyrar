@@ -36,7 +36,8 @@
  * - After a cancelled creation of a ZST, the memory of the encoder is released only when its threads
  *   have finished their current part, so several quick cancels in a row can use more memory for a
  *   while.
- * - `list`, `sevenz_defaults` and `destination` look at the job only when they start.
+ * - `sevenz_defaults` and `destination` look at the job only when they start. All others can be paused
+ *   and cancelled at any time, also `list`.
  *
  *
  * CALLBACKS
@@ -115,11 +116,25 @@
  * list: what is in an archive.
  *   {path, password?}
  *   In the reply, `compressedSize`, `ratio`, `modified`, `method` and `crc32` of an entry can be null.
- *   `modified` has no time zone. `zipBombRatio` is there only if the archive unpacks to so much more
+ *   `modified` has no time zone.
+ *   `sizeUnknown` is true if the archive does not tell the size of an entry reliably, as in every GZ
+ *   and BZ2, and in some ZST and XZ. Then `size` means nothing, and `ratio` is null. `sizesIncomplete`
+ *   is true if there is any such entry. `totalUncompressed` has their `size` in it too, so to show "at
+ *   least" so much, add up the sizes that are known.
+ *   `linkKind` is there only for links: "symbolic" (also a junction of Windows) or "hard". `linkTarget`
+ *   is where the link leads, as the archive says, which can be anywhere: it is only a text to show. It
+ *   is left out if it is not known, for example without the password, if it is very long, or if too
+ *   much of a solid 7Z would have to be unpacked for it.
+ *   `unsafeEntries` has the paths, as they are in the archive, of entries that would lead outside of
+ *   the destination, such as "../b.txt" or "/b.txt". They are not in `entries` and not in the counts
+ *   and sums. As long as there is one, `extract`, `extract_entry` and `test` refuse the archive with
+ *   `unsafe_path`. There are at most 1000 paths, fewer if they are very long, and `unsafeEntryCount` is
+ *   the number of all. Other names can be refused too when they are extracted, such as "CON".
+ *   `zipBombRatio` is there only if the archive unpacks to so much more
  *   than its size that the user should be warned.
  *
  *   list request: {"path": "/tmp/a.zip", "password": "secret"}
- *   list reply: {"ok": {"archivePath": "/tmp/a.zip", "format": "zip", "formatLabel": "ZIP", "archiveSize": 150, "volumeCount": 1, "totalUncompressed": 5, "totalCompressed": 7, "entryCount": 1, "folderCount": 0, "hasEncryptedEntries": false, "entries": [{"path": "d/a.txt", "name": "a.txt", "parent": "d", "isDir": false, "size": 5, "compressedSize": 7, "ratio": -40.0, "modified": "2026-12-27 10:00:00", "encrypted": false, "method": "Deflated", "crc32": 907060870}], "zipBombRatio": 1000}}
+ *   list reply: {"ok": {"archivePath": "/tmp/a.zip", "format": "zip", "formatLabel": "ZIP", "archiveSize": 450, "volumeCount": 1, "totalUncompressed": 10, "sizesIncomplete": false, "totalCompressed": 12, "entryCount": 2, "folderCount": 0, "hasEncryptedEntries": false, "entries": [{"path": "d/a.txt", "name": "a.txt", "parent": "d", "isDir": false, "size": 5, "sizeUnknown": false, "compressedSize": 7, "ratio": -40.0, "modified": "2026-12-27 10:00:00", "encrypted": false, "method": "Deflated", "crc32": 907060870}, {"path": "d/link", "name": "link", "parent": "d", "isDir": false, "size": 5, "sizeUnknown": false, "compressedSize": 5, "ratio": 0.0, "modified": "2026-12-27 10:00:00", "encrypted": false, "method": "Stored", "crc32": 3253467066, "linkKind": "symbolic", "linkTarget": "a.txt"}], "unsafeEntries": ["../b.txt"], "unsafeEntryCount": 1, "zipBombRatio": 1000}}
  *
  * extract: an archive, or the entries that are selected.
  *   {archivePath, target, password?, selectedEntries, overwrite}

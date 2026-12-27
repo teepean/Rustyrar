@@ -3,11 +3,13 @@ use sevenz_rust2::{
     Archive, ArchiveEntry as Entry, ArchiveWriter, BlockDecoder, EncoderConfiguration,
     EncoderMethod, Error as LibError, NtTime, Password, PreparedBlock, SourceReader, prepare_block,
 };
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::{RustyRarError, THREAD_NAME};
 use crate::extract_out::{EntryMeta, Extractor};
@@ -15,13 +17,14 @@ use crate::formats::sevenz_plan::{
     Block, Order, blocks_at_once, check_advanced, physical_memory, plan_blocks, settings,
 };
 use crate::formats::{
-    InputFile, InputItem, Inputs, ItemKind, MAX_REFUSALS, PASSWORD_CHECK_LEN, ReadProblem,
-    add_symlink, build_listing_from_volumes, collect_input_items, refusal,
+    Cancellable, InputFile, InputItem, Inputs, ItemKind, Listed, MAX_REFUSALS, PASSWORD_CHECK_LEN,
+    ReadProblem,
+    add_symlink, collect_input_items, refusal,
     format_unix_timestamp, from_windows_time,
     is_symlink_mode, make_entry, matches_selection, read_link_target, read_problem, unix_seconds,
 };
 use crate::model::{
-    ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent,
+    ArchiveFormat, ArchiveListing, CompressionLevel, LinkKind, OperationSummary, PreviewContent,
     SevenZAdvanced, SkippedEntry, TestSummary,
 };
 use crate::preview::{
@@ -307,6 +310,71 @@ impl<R: Read + Seek> Reader<R> {
         if refusals > 0 { Err(self.refused()) } else { Ok(true) }
     }
 
+    /// Where the symbolic links lead, by the index of the entry. A target is stored like the content
+    /// of a file, after everything before it in the block. So those are left out that would take
+    /// too long, and those that cannot be read, also for lack of the right password.
+    fn link_targets(
+        &mut self,
+        cancel: &CancelToken,
+    ) -> Result<HashMap<usize, String>, RustyRarError> {
+        /// How much may be unpacked in all. That takes a fraction of a second.
+        const BUDGET: u64 = 32 << 20;
+        /// What it costs to start with a block.
+        const START: u64 = 8 << 10;
+        /// For slow disks, and for a strange archive where each block needs a new key, which is slow
+        /// to make.
+        const MAX_TIME: Duration = Duration::from_secs(2);
+
+        let started = Instant::now();
+        let mut targets = HashMap::new();
+        let mut budget = BUDGET;
+        for index in 0..self.archive.blocks.len() {
+            cancel.check()?;
+            if started.elapsed() > MAX_TIME {
+                break;
+            }
+            let entries = self.block_entries(index);
+            let Some(first_link) = entries.iter().position(is_link) else {
+                continue;
+            };
+            let is_encrypted = is_encrypted(&self.archive.blocks[index]);
+            if is_encrypted && self.password.is_empty() {
+                continue;
+            }
+            // Go as far as the budget allows.
+            let mut cost = START;
+            let mut last = None;
+            for (position, entry) in entries.iter().enumerate() {
+                cost = cost.saturating_add(entry.size);
+                if cost > budget {
+                    break;
+                }
+                if is_link(entry) {
+                    last = Some((position, cost));
+                }
+            }
+            let Some((last, cost)) = last else {
+                continue;
+            };
+            budget -= cost;
+            let first = self.archive.stream_map.block_first_file_index[index];
+            // What was read before a failure is still good, as each entry has its own checksum.
+            let _ = self.read_block(index, first_link, |position, entry, data| {
+                if is_link(entry) {
+                    let target = read_link_target(&mut *data).map_err(EachError::Reading)?;
+                    // Without a checksum, a wrong password would give any text.
+                    if let Some(target) = target.filter(|_| entry.has_crc || !is_encrypted) {
+                        targets.insert(first + position, target);
+                    }
+                }
+                skip(data, cancel)?;
+                Ok(position < last)
+            });
+        }
+        cancel.check()?;
+        Ok(targets)
+    }
+
     /// Fail if the name of any entry is unsafe.
     fn check_names(&self) -> Result<(), RustyRarError> {
         for entry in &self.archive.files {
@@ -385,21 +453,32 @@ fn method_names(block: &sevenz_rust2::Block) -> String {
     format!("7z/{}", names.join("+"))
 }
 
-pub fn list_7z(path: &Path, password: Option<&str>) -> Result<ArchiveListing, RustyRarError> {
+pub fn list_7z(
+    path: &Path,
+    password: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<ArchiveListing, RustyRarError> {
+    cancel.check()?;
     let vol_set = resolve_volume_set(path)?;
-    let Reader { archive, .. } = open(&vol_set, password)?;
+    let source = Cancellable::new(MultiVolumeReader::open(&vol_set)?, cancel);
+    let mut reader = Reader::new(source, password, physical_memory() / 4)?;
+    let mut targets = reader.link_targets(cancel)?;
+    let archive = reader.archive;
     let archive_encrypted = archive.blocks.iter().any(is_encrypted);
     let methods: Vec<String> = archive.blocks.iter().map(method_names).collect();
-    let mut entries = Vec::with_capacity(archive.files.len());
+    let mut listed = Listed::default();
 
-    for (f, block) in archive.files.iter().zip(&archive.stream_map.file_block_index) {
-        let Ok(norm) = normalize_archive_entry_path(f.name()) else {
+    for (i, (f, block)) in
+        archive.files.iter().zip(&archive.stream_map.file_block_index).enumerate()
+    {
+        cancel.check()?;
+        let Some(norm) = listed.path(f.name()) else {
             continue;
         };
-        if norm.is_empty() || is_delete_mark(f) {
+        if is_delete_mark(f) {
             continue;
         }
-        entries.push(make_entry(
+        let entry = make_entry(
             &norm,
             f.is_directory(),
             f.size,
@@ -408,10 +487,17 @@ pub fn list_7z(path: &Path, password: Option<&str>) -> Result<ArchiveListing, Ru
             archive_encrypted && !f.is_directory(),
             block.map(|block| methods[block].clone()),
             f.has_crc.then_some(f.crc as u32),
-        )?);
+        )?;
+        let link = is_link(f).then(|| (LinkKind::Symbolic, targets.remove(&i)));
+        listed.push(entry, false, link);
     }
 
-    build_listing_from_volumes(&vol_set, ArchiveFormat::SevenZ, entries)
+    listed.finish(&vol_set, ArchiveFormat::SevenZ)
+}
+
+/// Whether an entry is extracted as a symbolic link.
+fn is_link(entry: &Entry) -> bool {
+    !entry.is_directory() && !is_delete_mark(entry) && is_symlink_mode(entry_meta(entry).mode)
 }
 
 fn modified(entry: &Entry) -> Option<std::time::SystemTime> {

@@ -18,7 +18,7 @@ use rustyrar_core::{
     ArchiveListing, CancelToken, ChecksumKind, CompressionLevel, ConflictChoice, CreateOptions,
     ExtractOptions, ExtractTarget, ExtractedEntry, FileChecksums, OperationSummary, ProgressTracker,
     RustyRarError, THREAD_NAME, TestSummary, checksum_files, create_archive, extract_archive_with,
-    extract_entry_to, list_archive, resolve_extract_destination, sevenz_defaults, test_archive,
+    extract_entry_to, list_archive_with, resolve_extract_destination, sevenz_defaults, test_archive,
     zip_bomb_ratio,
 };
 use serde::de::DeserializeOwned;
@@ -385,7 +385,7 @@ impl Call<'_> {
         match self.op {
             "list" => {
                 let ArchiveRequest { path, password } = parse(request)?;
-                let listing = list_archive(&path, without_empty(&password))
+                let listing = list_archive_with(&path, without_empty(&password), cancel)
                     .map_err(|e| failure(&e))?;
                 let zip_bomb_ratio = zip_bomb_ratio(&listing);
                 let archive_path = utf8(listing.archive_path);
@@ -572,6 +572,9 @@ mod tests {
             folder_count: 0,
             has_encrypted_entries: false,
             entries: Vec::new(),
+            sizes_incomplete: false,
+            unsafe_entries: Vec::new(),
+            unsafe_entry_count: 0,
         };
         let zip_bomb_ratio = zip_bomb_ratio(&listing);
         let text = reply(ListReply { listing, zip_bomb_ratio }).ok().unwrap();

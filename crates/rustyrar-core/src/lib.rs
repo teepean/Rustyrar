@@ -17,12 +17,12 @@ pub use extract_out::{ConflictHandler, EntryMeta, Extractor, OutFile};
 pub use formats::sevenz_plan::sevenz_defaults;
 pub use model::{
     ArchiveEntry, ArchiveFormat, ArchiveListing, CompressionLevel, ConflictChoice,
-    CreateOptions, ExtractOptions, ExtractTarget, ExtractedEntry, OperationSummary, PreviewContent,
-    SevenZAdvanced, SkippedEntry, TestSummary,
+    CreateOptions, ExtractOptions, ExtractTarget, ExtractedEntry, LinkKind, OperationSummary,
+    PreviewContent, SevenZAdvanced, SkippedEntry, TestSummary,
 };
 pub use ops::{
     create_archive, extract_archive, extract_archive_with, extract_entry_to, list_archive,
-    preview_entry, resolve_extract_destination, test_archive, zip_bomb_ratio,
+    list_archive_with, preview_entry, resolve_extract_destination, test_archive, zip_bomb_ratio,
 };
 pub use progress::{CancelToken, ProgressEvent, ProgressPhase, ProgressTracker};
 pub use security::normalize_archive_entry_path;

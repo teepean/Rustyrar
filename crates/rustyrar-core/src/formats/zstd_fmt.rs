@@ -1,11 +1,11 @@
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::Path;
 use tar::Builder;
 use zstd::zstd_safe::{self, CCtx, CParameter, InBuffer, OutBuffer, SafeResult};
 
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::{
-    ArchiveData, InputFile, Inputs, build_listing_from_volumes, collect_input_items, from_io,
+    ArchiveData, Cancellable, InputFile, Inputs, Listed, collect_input_items, from_io,
     make_entry, reading_error, tar_fmt::write_tar_items,
 };
 use crate::model::{
@@ -16,21 +16,132 @@ use crate::progress::{CancelToken, ProgressTracker, TrackedReader, TrackedWriter
 use crate::volume::{ArchiveSink, MultiVolumeReader, resolve_volume_set};
 use crate::{RustyRarError, THREAD_NAME};
 
-pub fn list_zst(path: &Path) -> Result<ArchiveListing, RustyRarError> {
+pub fn list_zst(path: &Path, cancel: &CancelToken) -> Result<ArchiveListing, RustyRarError> {
+    cancel.check()?;
     let vol_set = resolve_volume_set(path)?;
     let archive_size = vol_set.total_size;
-    let inner_name = zst_inner_name(&vol_set.logical_archive_path);
-    let entry = make_entry(
-        &inner_name,
-        false,
-        archive_size,
-        Some(archive_size),
-        None,
-        false,
-        Some("Zstandard".to_owned()),
-        None,
-    )?;
-    build_listing_from_volumes(&vol_set, ArchiveFormat::Zst, vec![entry])
+    let reader = Cancellable::new(MultiVolumeReader::open(&vol_set)?, cancel);
+    // If this fails, the listing is still good without the size.
+    let size = content_size(reader, archive_size).ok().flatten();
+    cancel.check()?;
+    let mut listed = Listed::default();
+    if let Some(name) = listed.path(&zst_inner_name(&vol_set.logical_archive_path)) {
+        let entry = make_entry(
+            &name,
+            false,
+            size.unwrap_or(archive_size),
+            Some(archive_size),
+            None,
+            false,
+            Some("Zstandard".to_owned()),
+            None,
+        )?;
+        listed.push(entry, size.is_none(), None);
+    }
+    listed.finish(&vol_set, ArchiveFormat::Zst)
+}
+
+/// The largest content of a block.
+const MAX_BLOCK: u64 = 128 * 1024;
+
+/// The size of the content of a file with `len` bytes, from the headers of its frames. `None` if a
+/// frame does not tell it, or tells a size that its blocks cannot have.
+///
+/// The header has no checksum of its own, and more frames can follow. So this goes through the
+/// headers of all blocks, without the data between them.
+fn content_size(reader: impl Read + Seek, len: u64) -> io::Result<Option<u64>> {
+    const SKIPPABLE: [u8; 3] = [0x2a, 0x4d, 0x18];
+    // Each takes a read on the disk. This is enough for content of 2 GB.
+    const MAX_BLOCKS: u32 = 1 << 14;
+
+    // Little is needed at each place.
+    let mut reader = BufReader::with_capacity(512, reader);
+    let mut size = 0u64;
+    let mut position = 0u64;
+    let mut blocks = 0;
+    // At least one frame.
+    while position < len || position == 0 {
+        let magic: [u8; 4] = read_array(&mut reader)?;
+        position += 4;
+        if magic[0] & 0xf0 == 0x50 && magic[1..] == SKIPPABLE {
+            let count = u32::from_le_bytes(read_array(&mut reader)?);
+            reader.seek_relative(count.into())?;
+            position += 4 + u64::from(count);
+            blocks += 1;
+            if blocks > MAX_BLOCKS {
+                return Ok(None);
+            }
+            continue;
+        }
+        if magic != [0x28, 0xb5, 0x2f, 0xfd] {
+            return Ok(None);
+        }
+        let [descriptor] = read_array(&mut reader)?;
+        let is_single_segment = descriptor & 0x20 != 0;
+        let is_reserved = descriptor & 0x08 != 0;
+        let has_checksum = descriptor & 0x04 != 0;
+        let dictionary_id = [0, 1, 2, 4][usize::from(descriptor & 3)];
+        let size_len = match descriptor >> 6 {
+            0 => usize::from(is_single_segment),
+            flag => 1 << flag,
+        };
+        if is_reserved || size_len == 0 {
+            return Ok(None);
+        }
+        let skipped = dictionary_id + usize::from(!is_single_segment);
+        let mut fields = [0; 5 + 8];
+        reader.read_exact(&mut fields[..skipped + size_len])?;
+        let mut number = [0; 8];
+        number[..size_len].copy_from_slice(&fields[skipped..skipped + size_len]);
+        // With two bytes the count starts at 256.
+        let told = u64::from_le_bytes(number).checked_add(if size_len == 2 { 256 } else { 0 });
+        position += (1 + skipped + size_len) as u64;
+
+        // What the blocks can unpack to.
+        let (mut least, mut most) = (0u64, 0u64);
+        loop {
+            blocks += 1;
+            if blocks > MAX_BLOCKS {
+                return Ok(None);
+            }
+            let [a, b, c] = read_array(&mut reader)?;
+            let header = u32::from_le_bytes([a, b, c, 0]);
+            let count = u64::from(header >> 3);
+            let stored = match header >> 1 & 3 {
+                // As it is, or one byte that is repeated.
+                kind @ (0 | 1) if count <= MAX_BLOCK => {
+                    (least, most) = (least + count, most + count);
+                    if kind == 0 { count } else { 1 }
+                }
+                2 if count <= MAX_BLOCK => {
+                    most += MAX_BLOCK;
+                    count
+                }
+                _ => return Ok(None),
+            };
+            reader.seek_relative(stored as i64)?;
+            position += 3 + stored;
+            if header & 1 != 0 {
+                break;
+            }
+        }
+        if has_checksum {
+            reader.seek_relative(4)?;
+            position += 4;
+        }
+        match told.filter(|told| (least..=most).contains(told)) {
+            Some(told) => size += told,
+            None => return Ok(None),
+        }
+    }
+    // It is possible to go beyond the end without noticing it.
+    Ok((position == len).then_some(size))
+}
+
+fn read_array<const N: usize>(reader: &mut impl Read) -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    reader.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Compresses what is written to it.

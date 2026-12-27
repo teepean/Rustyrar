@@ -8,19 +8,22 @@ pub mod sevenz_fmt;
 pub mod sevenz_plan;
 pub mod tar_fmt;
 mod tar_sparse;
+#[cfg(target_os = "macos")]
+mod xz_index;
 pub mod zip_fmt;
 pub mod zstd_fmt;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use walkdir::WalkDir;
 
 use crate::extract_out::Extractor;
-use crate::model::{ArchiveEntry, ArchiveFormat, ArchiveListing, SkippedEntry};
+use crate::model::{ArchiveEntry, ArchiveFormat, ArchiveListing, LinkKind, SkippedEntry};
+use crate::progress::CancelToken;
 use crate::security::normalize_archive_entry_path;
 use crate::volume::{VolumeSet, old_archive};
 use crate::RustyRarError;
@@ -30,18 +33,22 @@ use crate::RustyRarError;
 pub mod libarchive_fmt {
     use super::*;
     use crate::model::{PreviewContent, TestSummary};
-    use crate::progress::{CancelToken, ProgressTracker};
+    use crate::progress::ProgressTracker;
 
     fn unsupported<T>(format: ArchiveFormat) -> Result<T, RustyRarError> {
         let label = format.label();
         Err(RustyRarError::UnsupportedFormat(format!("{label} is not supported on this system")))
     }
 
-    pub(crate) fn holds_tar(_path: &Path, _format: ArchiveFormat) -> bool {
+    pub(crate) fn holds_tar(_path: &Path, _format: ArchiveFormat, _cancel: &CancelToken) -> bool {
         false
     }
 
-    pub fn list(_path: &Path, format: ArchiveFormat) -> Result<ArchiveListing, RustyRarError> {
+    pub fn list(
+        _path: &Path,
+        format: ArchiveFormat,
+        _cancel: &CancelToken,
+    ) -> Result<ArchiveListing, RustyRarError> {
         unsupported(format)
     }
 
@@ -464,6 +471,9 @@ pub fn make_entry(
         encrypted,
         method,
         crc32,
+        size_unknown: false,
+        link_kind: None,
+        link_target: None,
     })
 }
 
@@ -494,8 +504,10 @@ pub fn build_listing_from_volumes(
     let mut total_compressed = 0u64;
     let mut folder_count = 0usize;
     let mut has_encrypted_entries = false;
+    let mut sizes_incomplete = false;
 
     for e in &entries {
+        sizes_incomplete |= e.size_unknown;
         if e.is_dir {
             folder_count += 1;
         } else {
@@ -530,7 +542,83 @@ pub fn build_listing_from_volumes(
         folder_count,
         has_encrypted_entries,
         entries,
+        sizes_incomplete,
+        unsafe_entries: Vec::new(),
+        unsafe_entry_count: 0,
     })
+}
+
+/// Longer than any system allows for the target of a link.
+const MAX_LINK_TARGET: usize = 64 * 1024;
+
+/// What kind of link an entry is, and where it leads, if that is known.
+pub(crate) type Link = (LinkKind, Option<String>);
+
+/// Collects the entries of a listing, and apart from them the unsafe paths.
+#[derive(Default)]
+pub(crate) struct Listed {
+    entries: Vec<ArchiveEntry>,
+    unsafe_entries: Vec<String>,
+    unsafe_entry_count: usize,
+    /// The length of all texts in `unsafe_entries`.
+    unsafe_len: usize,
+    /// The length of all link targets.
+    targets_len: usize,
+}
+
+impl Listed {
+    /// The clean path of an entry. `None` if it is not to be listed: the path is empty, or unsafe,
+    /// which is noted.
+    pub fn path(&mut self, raw: &str) -> Option<String> {
+        const MAX_PATHS: usize = 1000;
+        // Not much for paths, but one in a compressed TAR can have any length.
+        const MAX_LEN: usize = 1 << 20;
+        if let Ok(path) = normalize_archive_entry_path(raw) {
+            return Some(path).filter(|path| !path.is_empty());
+        }
+        // Once one is left out, all after it are too.
+        if self.unsafe_entry_count < MAX_PATHS
+            && self.unsafe_entries.len() == self.unsafe_entry_count
+            && self.unsafe_len + raw.len() <= MAX_LEN
+        {
+            self.unsafe_len += raw.len();
+            self.unsafe_entries.push(raw.to_owned());
+        }
+        self.unsafe_entry_count += 1;
+        None
+    }
+
+    pub fn push(&mut self, mut entry: ArchiveEntry, size_unknown: bool, link: Option<Link>) {
+        // Enough for 100,000 links with ordinary targets.
+        const MAX_TARGETS: usize = 16 << 20;
+        entry.size_unknown = size_unknown;
+        if size_unknown {
+            entry.ratio = None;
+        }
+        if let Some((kind, target)) = link {
+            entry.link_kind = Some(kind);
+            entry.link_target = target.filter(|target| {
+                let is_kept = !target.is_empty()
+                    && target.len() <= MAX_LINK_TARGET
+                    && self.targets_len + target.len() <= MAX_TARGETS;
+                self.targets_len += if is_kept { target.len() } else { 0 };
+                is_kept
+            });
+        }
+        self.entries.push(entry);
+    }
+
+    pub fn finish(
+        self,
+        vol_set: &VolumeSet,
+        format: ArchiveFormat,
+    ) -> Result<ArchiveListing, RustyRarError> {
+        Ok(ArchiveListing {
+            unsafe_entries: self.unsafe_entries,
+            unsafe_entry_count: self.unsafe_entry_count,
+            ..build_listing_from_volumes(vol_set, format, self.entries)?
+        })
+    }
 }
 
 /// Check if an entry path matches any selected entry or folder prefix.
@@ -622,6 +710,32 @@ impl<R: Read> Read for ArchiveData<R> {
     }
 }
 
+/// Fails once the operation is cancelled, and waits while it is paused. `from_io` takes the error
+/// back.
+pub(crate) struct Cancellable<'a, R> {
+    inner: R,
+    cancel: &'a CancelToken,
+}
+
+impl<'a, R> Cancellable<'a, R> {
+    pub fn new(inner: R, cancel: &'a CancelToken) -> Self {
+        Self { inner, cancel }
+    }
+}
+
+impl<R: Read> Read for Cancellable<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.cancel.check().map_err(io::Error::other)?;
+        self.inner.read(buf)
+    }
+}
+
+impl<R: Seek> Seek for Cancellable<'_, R> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(to)
+    }
+}
+
 /// Reads the data of an entry and fails if it ends before `left` bytes. Some libraries take an
 /// archive that is cut off for the end of the entry.
 pub(crate) struct WholeEntry<R> {
@@ -654,11 +768,9 @@ pub(crate) fn is_symlink_mode(mode: Option<u32>) -> bool {
 
 /// The content of a symbolic link entry: its target. `None` if it cannot be one.
 pub(crate) fn read_link_target(mut reader: impl Read) -> io::Result<Option<String>> {
-    // Longer than any system allows.
-    const MAX_LEN: u64 = 64 * 1024;
     let mut target = Vec::new();
-    reader.by_ref().take(MAX_LEN + 1).read_to_end(&mut target)?;
-    if target.len() as u64 > MAX_LEN {
+    reader.by_ref().take(MAX_LINK_TARGET as u64 + 1).read_to_end(&mut target)?;
+    if target.len() > MAX_LINK_TARGET {
         return Ok(None);
     }
     Ok(String::from_utf8(target).ok())

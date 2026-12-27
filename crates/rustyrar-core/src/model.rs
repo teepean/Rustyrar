@@ -147,6 +147,16 @@ pub enum ExtractTarget {
     Custom(PathBuf),
 }
 
+/// What an entry is, if it is a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkKind {
+    /// Leads to a path. A junction of Windows is one too.
+    Symbolic,
+    /// A second name for another entry.
+    Hard,
+}
+
 /// Single entry inside an archive.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -159,14 +169,25 @@ pub struct ArchiveEntry {
     pub parent: String,
     pub is_dir: bool,
     pub size: u64,
+    /// Whether `size` is not the real size, as the archive does not tell it. Then it means nothing:
+    /// it is 0, the size of the archive, or what the archive has in its place.
+    #[serde(default)]
+    pub size_unknown: bool,
     pub compressed_size: Option<u64>,
-    /// Savings ratio percentage (0.0..=100.0) when packed size is known.
+    /// Savings ratio percentage (0.0..=100.0) when both sizes are known.
     pub ratio: Option<f64>,
     /// ISO-8601 UTC timestamp if present in archive metadata.
     pub modified: Option<String>,
     pub encrypted: bool,
     pub method: Option<String>,
     pub crc32: Option<u32>,
+    /// `None` for everything that is not extracted as a link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_kind: Option<LinkKind>,
+    /// Where a link leads, exactly as the archive says. It can lead anywhere, so it is only a text to
+    /// show. `None` if it is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_target: Option<String>,
 }
 
 fn default_volume_count() -> usize {
@@ -183,12 +204,24 @@ pub struct ArchiveListing {
     pub archive_size: u64,
     #[serde(default = "default_volume_count")]
     pub volume_count: usize,
+    /// The sum of all sizes, also of those that are not the real ones.
     pub total_uncompressed: u64,
+    /// Whether the size of any entry is unknown.
+    #[serde(default)]
+    pub sizes_incomplete: bool,
     pub total_compressed: u64,
     pub entry_count: usize,
     pub folder_count: usize,
     pub has_encrypted_entries: bool,
     pub entries: Vec<ArchiveEntry>,
+    /// The paths of entries that are not in `entries`, because they lead outside of the destination.
+    /// Extracting the archive is refused because of them. They are as the archive has them, and only
+    /// the first 1,000, or fewer if they are very long.
+    #[serde(default)]
+    pub unsafe_entries: Vec<String>,
+    /// How many of those there are in all.
+    #[serde(default)]
+    pub unsafe_entry_count: usize,
 }
 
 /// Options for creating a new archive.

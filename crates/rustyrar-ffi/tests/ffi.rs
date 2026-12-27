@@ -703,6 +703,33 @@ fn cancel_from_another_thread() {
 }
 
 #[test]
+fn a_list_can_be_paused_and_cancelled() {
+    let fx = Fixture::new();
+    let input = fx.write("a", b"abc");
+    let archive = fx.pack("t.zip", "zip", &[input], None);
+    let request = json!({"path": archive}).to_string();
+    for cancels in [false, true] {
+        let job = Job::new();
+        job.set_paused(true);
+        let reply = thread::scope(|scope| {
+            let work = scope.spawn(|| call_text("list", &request, Some(&job), None));
+            thread::sleep(Duration::from_millis(200));
+            assert!(!work.is_finished());
+            if cancels { job.cancel() } else { job.set_paused(false) }
+            work.join().unwrap()
+        });
+        if cancels {
+            assert_code(&reply, "cancelled");
+        } else {
+            let listing = ok(reply);
+            assert_eq!(listing["sizesIncomplete"], false);
+            assert_eq!(listing["unsafeEntryCount"], 0);
+            assert_eq!(listing["entries"][0]["sizeUnknown"], false);
+        }
+    }
+}
+
+#[test]
 fn a_cancelled_extraction_leaves_nothing() {
     let fx = Fixture::new();
     let archive = fx.pack("t.zip", "zip", &[large(&fx)], None);

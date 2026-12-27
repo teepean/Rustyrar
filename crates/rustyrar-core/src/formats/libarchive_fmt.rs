@@ -31,10 +31,10 @@ use crate::RustyRarError;
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::sevenz_plan::physical_memory;
 use crate::formats::{
-    EXTRA_DATA, build_listing_from_volumes, cab_table, format_unix_timestamp, from_io, make_entry,
-    matches_selection, reading_error,
+    Cancellable, EXTRA_DATA, Listed, cab_table, format_unix_timestamp, from_io, make_entry,
+    matches_selection, reading_error, xz_index,
 };
-use crate::model::{ArchiveFormat, ArchiveListing, PreviewContent, TestSummary};
+use crate::model::{ArchiveFormat, ArchiveListing, LinkKind, PreviewContent, TestSummary};
 use crate::preview::{build_preview, max_preview_bytes_for_entry};
 use crate::progress::{CancelToken, ProgressTracker, TrackedWriter};
 use crate::security::normalize_archive_entry_path;
@@ -381,7 +381,7 @@ impl XzDictionaries {
 }
 
 /// Take a number from the front of `bytes`. It has 7 bits in each byte, and at most 63.
-fn xz_number(bytes: &mut &[u8]) -> Option<u64> {
+pub(crate) fn xz_number(bytes: &mut &[u8]) -> Option<u64> {
     let mut number = 0;
     for shift in (0..63).step_by(7) {
         let byte = bytes.split_off_first()?;
@@ -1380,9 +1380,8 @@ fn inner_name(path: &Path, format: ArchiveFormat) -> String {
 }
 
 /// Whether a BZ2 or XZ file contains a TAR.
-pub(crate) fn holds_tar(path: &Path, format: ArchiveFormat) -> bool {
-    let cancel = CancelToken::new();
-    let Ok(stream) = Stream::open(Job { path, format, cancel: &cancel, progress: None }) else {
+pub(crate) fn holds_tar(path: &Path, format: ArchiveFormat, cancel: &CancelToken) -> bool {
+    let Ok(stream) = Stream::open(Job { path, format, cancel, progress: None }) else {
         return false;
     };
     let mut start = Vec::new();
@@ -1390,50 +1389,88 @@ pub(crate) fn holds_tar(path: &Path, format: ArchiveFormat) -> bool {
     result.is_ok() && start.get(257..262) == Some(b"ustar")
 }
 
-pub fn list(path: &Path, format: ArchiveFormat) -> Result<ArchiveListing, RustyRarError> {
+pub fn list(
+    path: &Path,
+    format: ArchiveFormat,
+    cancel: &CancelToken,
+) -> Result<ArchiveListing, RustyRarError> {
+    cancel.check()?;
     let vol_set = single_volume(path, format)?;
+    let mut listed = Listed::default();
     if is_stream(format) {
-        let size = vol_set.total_size;
-        let name = inner_name(path, format);
-        let method = Some(format.label().to_owned());
-        let entry = make_entry(&name, false, size, Some(size), None, false, method, None)?;
-        return build_listing_from_volumes(&vol_set, format, vec![entry]);
-    }
-    let cancel = CancelToken::new();
-    let job = Job { path, format, cancel: &cancel, progress: None };
-    let has_udf = check_file(job, false)?;
-    let items = if is_tar(format) {
-        let mut reader = Reader::open(job, false)?;
-        std::iter::from_fn(|| reader.next().transpose()).collect::<Result<_, _>>()?
-    } else {
-        scan(job)?.items
-    };
-    let mut entries = Vec::new();
-    for item in items {
-        if normalize_archive_entry_path(&item.name)?.is_empty() {
-            continue;
+        let archive_size = vol_set.total_size;
+        // BZ2 does not store a size.
+        let size = match format {
+            ArchiveFormat::Xz => {
+                let file = Cancellable::new(File::open(path)?, cancel);
+                // If this fails, the listing is still good without the size.
+                xz_index::content_size(file, archive_size).ok().flatten()
+            }
+            _ => None,
+        };
+        cancel.check()?;
+        if let Some(name) = listed.path(&inner_name(path, format)) {
+            let method = Some(format.label().to_owned());
+            let shown = size.unwrap_or(archive_size);
+            let entry =
+                make_entry(&name, false, shown, Some(archive_size), None, false, method, None)?;
+            listed.push(entry, size.is_none(), None);
         }
-        let modified = item
-            .meta
-            .modified
-            .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
-            .and_then(|since| format_unix_timestamp(since.as_secs()));
-        entries.push(make_entry(
-            &item.name,
-            matches!(item.kind, Kind::Dir),
-            item.size.unwrap_or(0),
-            None,
-            modified,
-            false,
-            item.method.or_else(|| Some(if is_tar(format) { "TAR" } else { "ISO" }.to_owned())),
-            None,
-        )?);
+        return listed.finish(&vol_set, format);
     }
-    let mut listing = build_listing_from_volumes(&vol_set, format, entries)?;
+    let job = Job { path, format, cancel, progress: None };
+    let has_udf = check_file(job, false)?;
+    if is_tar(format) {
+        let mut reader = Reader::open(job, false)?;
+        while let Some(item) = reader.next()? {
+            list_item(&mut listed, item, "TAR")?;
+        }
+    } else {
+        for item in scan(job)?.items {
+            list_item(&mut listed, item, "ISO")?;
+        }
+    }
+    let mut listing = listed.finish(&vol_set, format)?;
     if has_udf {
         listing.format_label += " • without its UDF part";
     }
     Ok(listing)
+}
+
+/// `method` is for the formats that have none.
+fn list_item(listed: &mut Listed, item: Item, method: &str) -> Result<(), RustyRarError> {
+    let Some(path) = listed.path(&item.name) else {
+        return Ok(());
+    };
+    let modified = item
+        .meta
+        .modified
+        .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .and_then(|since| format_unix_timestamp(since.as_secs()));
+    // Only an ISO has the size of a hard link.
+    let size_unknown = item.size.is_none()
+        && match item.kind {
+            Kind::File => true,
+            Kind::Hardlink(_) => method == "ISO",
+            _ => false,
+        };
+    let entry = make_entry(
+        &path,
+        matches!(item.kind, Kind::Dir),
+        item.size.unwrap_or(0),
+        None,
+        modified,
+        false,
+        item.method.or_else(|| Some(method.to_owned())),
+        None,
+    )?;
+    let link = match item.kind {
+        Kind::Symlink(target) => Some((LinkKind::Symbolic, Some(target))),
+        Kind::Hardlink(target) => Some((LinkKind::Hard, Some(target))),
+        _ => None,
+    };
+    listed.push(entry, size_unknown, link);
+    Ok(())
 }
 
 pub fn extract(

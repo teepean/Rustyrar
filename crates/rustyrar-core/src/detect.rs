@@ -1,8 +1,9 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::formats::libarchive_fmt;
+use crate::formats::{Cancellable, libarchive_fmt};
 use crate::formats::tar_fmt::GzReader;
+use crate::progress::CancelToken;
 use crate::volume::{MultiVolumeReader, VolumeSet, resolve_volume_set, strip_volume_suffix};
 use crate::{ArchiveFormat, RustyRarError};
 
@@ -10,8 +11,20 @@ use crate::{ArchiveFormat, RustyRarError};
 /// falling back to extension when needed.
 /// Distinguishes `.tar.gz`/`.tgz` vs single `.gz`, and `.tar.zst`/`.tzst` vs single `.zst`.
 pub fn detect_format(path: &Path) -> Result<ArchiveFormat, RustyRarError> {
+    detect_format_with(path, &CancelToken::new())
+}
+
+/// Like `detect_format`, but can be cancelled: to tell a TAR in a compressed file, its start has to
+/// be unpacked.
+pub(crate) fn detect_format_with(
+    path: &Path,
+    cancel: &CancelToken,
+) -> Result<ArchiveFormat, RustyRarError> {
     let vol_set = resolve_volume_set(path)?;
-    match detect_by_magic_set(&vol_set)? {
+    let detected = detect_by_magic_set(&vol_set, cancel)?;
+    // Then it may not have been recognised.
+    cancel.check()?;
+    match detected {
         Some(fmt) => Ok(fmt),
         None => detect_by_extension(&vol_set.logical_archive_path),
     }
@@ -69,8 +82,11 @@ fn is_tar_xz_name(name: &str) -> bool {
     [".tar.xz", ".txz"].iter().any(|suffix| name.ends_with(suffix))
 }
 
-fn detect_by_magic_set(vol_set: &VolumeSet) -> Result<Option<ArchiveFormat>, RustyRarError> {
-    let mut reader = MultiVolumeReader::open(vol_set)?;
+fn detect_by_magic_set(
+    vol_set: &VolumeSet,
+    cancel: &CancelToken,
+) -> Result<Option<ArchiveFormat>, RustyRarError> {
+    let mut reader = Cancellable::new(MultiVolumeReader::open(vol_set)?, cancel);
     let mut head = [0u8; 512];
     let n = read_up_to(&mut reader, &mut head)?;
     let buf = &head[..n];
@@ -103,7 +119,7 @@ fn detect_by_magic_set(vol_set: &VolumeSet) -> Result<Option<ArchiveFormat>, Rus
 
     // GZIP: 1F 8B -> check extension or inner tar header
     if buf.starts_with(&[0x1F, 0x8B]) {
-        if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || gzip_holds_tar(vol_set) {
+        if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || gzip_holds_tar(vol_set, cancel) {
             return Ok(Some(ArchiveFormat::TarGz));
         }
         return Ok(Some(ArchiveFormat::Gz));
@@ -111,7 +127,7 @@ fn detect_by_magic_set(vol_set: &VolumeSet) -> Result<Option<ArchiveFormat>, Rus
 
     // ZSTD: 28 B5 2F FD -> check extension or inner tar header
     if buf.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
-        if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") || zstd_holds_tar(vol_set) {
+        if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") || zstd_holds_tar(vol_set, cancel) {
             return Ok(Some(ArchiveFormat::TarZst));
         }
         return Ok(Some(ArchiveFormat::Zst));
@@ -130,14 +146,14 @@ fn detect_by_magic_set(vol_set: &VolumeSet) -> Result<Option<ArchiveFormat>, Rus
             || rest[1..].starts_with(b"\x17\x72\x45\x38\x50\x90"))
     {
         let is_tar = is_tar_bz2_name(&lower)
-            || libarchive_fmt::holds_tar(&vol_set.first_volume, ArchiveFormat::Bz2);
+            || libarchive_fmt::holds_tar(&vol_set.first_volume, ArchiveFormat::Bz2, cancel);
         return Ok(Some(if is_tar { ArchiveFormat::TarBz2 } else { ArchiveFormat::Bz2 }));
     }
 
     // XZ: FD 37 7A 58 5A 00 -> check extension or inner tar header
     if buf.starts_with(&[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]) {
         let is_tar = is_tar_xz_name(&lower)
-            || libarchive_fmt::holds_tar(&vol_set.first_volume, ArchiveFormat::Xz);
+            || libarchive_fmt::holds_tar(&vol_set.first_volume, ArchiveFormat::Xz, cancel);
         return Ok(Some(if is_tar { ArchiveFormat::TarXz } else { ArchiveFormat::Xz }));
     }
 
@@ -192,20 +208,20 @@ fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, RustyRar
     Ok(filled)
 }
 
-fn gzip_holds_tar(vol_set: &VolumeSet) -> bool {
+fn gzip_holds_tar(vol_set: &VolumeSet, cancel: &CancelToken) -> bool {
     let Ok(r) = MultiVolumeReader::open(vol_set) else {
         return false;
     };
-    let mut decoder = GzReader::new(r);
+    let mut decoder = GzReader::new(Cancellable::new(r, cancel));
     let mut inner = [0u8; 265];
     read_exact_prefix(&mut decoder, &mut inner) && &inner[257..262] == b"ustar"
 }
 
-fn zstd_holds_tar(vol_set: &VolumeSet) -> bool {
+fn zstd_holds_tar(vol_set: &VolumeSet, cancel: &CancelToken) -> bool {
     let Ok(r) = MultiVolumeReader::open(vol_set) else {
         return false;
     };
-    let Ok(mut decoder) = zstd::stream::read::Decoder::new(r) else {
+    let Ok(mut decoder) = zstd::stream::read::Decoder::new(Cancellable::new(r, cancel)) else {
         return false;
     };
     let mut inner = [0u8; 265];

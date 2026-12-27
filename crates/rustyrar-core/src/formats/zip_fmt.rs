@@ -4,21 +4,22 @@ use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
-use zip::read::ZipFile;
+use zip::read::{ZipFile, ZipFileEntry};
 use zip::result::ZipError;
 use zip::write::{FileOptions, FullFileOptions, SimpleFileOptions};
 use zip::{AesMode, CompressionMethod, System, ZipArchive, ZipWriter};
 
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::{
-    InputFile, InputItem, Inputs, ItemKind, MAX_REFUSALS, PASSWORD_CHECK_LEN, ReadProblem,
-    add_symlink, build_listing_from_volumes, collect_input_items, entry_refused, refusal,
+    Cancellable, InputFile, InputItem, Inputs, ItemKind, Listed, MAX_REFUSALS, PASSWORD_CHECK_LEN,
+    ReadProblem,
+    add_symlink, collect_input_items, entry_refused, refusal,
     is_symlink_mode, make_entry,
     matches_selection, read_link_target, read_problem, reading_error, unix_seconds,
 };
 use crate::model::{
-    ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent, SkippedEntry,
-    TestSummary,
+    ArchiveFormat, ArchiveListing, CompressionLevel, LinkKind, OperationSummary, PreviewContent,
+    SkippedEntry, TestSummary,
 };
 use crate::preview::{
     MAX_PASSWORD_CHECK_BYTES, build_preview, max_preview_bytes_for_entry, password_unchecked,
@@ -28,119 +29,66 @@ use crate::security::normalize_archive_entry_path;
 use crate::volume::{ArchiveSink, MultiVolumeReader, resolve_volume_set};
 use crate::{RustyRarError, THREAD_NAME};
 
-pub fn list_zip(path: &Path, password: Option<&str>) -> Result<ArchiveListing, RustyRarError> {
+pub fn list_zip(
+    path: &Path,
+    password: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<ArchiveListing, RustyRarError> {
     let vol_set = resolve_volume_set(path)?;
-    let mut archive = open_archive(MultiVolumeReader::open(&vol_set)?)?;
-    let mut entries = Vec::with_capacity(archive.len());
+    let mut archive = open_archive(Cancellable::new(MultiVolumeReader::open(&vol_set)?, cancel))?;
+    let mut listed = Listed::default();
 
     for i in 0..archive.len() {
-        let mut need_decrypt = false;
-        let mut meta = match archive.by_index(i) {
-            Ok(entry) => Some((
-                entry.name().map_err(zip_error)?.into_owned(),
-                entry.is_dir(),
-                entry.size(),
-                Some(entry.compressed_size()),
-                format_zip_time(entry.last_modified()),
-                entry.encrypted(),
-                Some(format!("{:?}", entry.compression())),
-                Some(entry.crc32()),
-            )),
-            Err(ZipError::UnsupportedArchive(_)) => {
-                need_decrypt = true;
-                None
-            }
+        cancel.check()?;
+        let opened = match archive.by_index(i) {
+            Ok(entry) => Some(known_target(entry)),
+            Err(ZipError::UnsupportedArchive(_)) => None,
             Err(e) => return Err(zip_error(e)),
         };
-
-        if need_decrypt {
-            if let Some(pw) = password {
-                let entry = archive
-                    .by_index_decrypt(i, pw.as_bytes())
-                    .map_err(zip_error)?;
-                meta = Some((
-                    entry.name().map_err(zip_error)?.into_owned(),
-                    entry.is_dir(),
-                    entry.size(),
-                    Some(entry.compressed_size()),
-                    format_zip_time(entry.last_modified()),
-                    true,
-                    Some(format!("{:?}", entry.compression())),
-                    Some(entry.crc32()),
-                ));
-            } else {
-                // The central directory still holds the real size and method for an
-                // encrypted entry, even without the password. Read them from there so
-                // the list and the free-space check show the true size.
-                let (raw_name, is_dir, size, compressed_size, modified, method, crc32) =
-                    match archive.by_index_data(i) {
-                        Ok(e) => (
-                            e.name().map(|c| c.into_owned()).unwrap_or_default(),
-                            e.is_dir(),
-                            e.size(),
-                            Some(e.compressed_size()),
-                            format_zip_time(e.last_modified()),
-                            Some(format!("{:?}", e.compression())),
-                            Some(e.crc32()),
-                        ),
-                        Err(_) => {
-                            let name = match archive.name_for_index(i) {
-                                Some(Ok(n)) => n.into_owned(),
-                                _ => String::new(),
-                            };
-                            (
-                                name.clone(),
-                                name.ends_with('/'),
-                                0,
-                                None,
-                                None,
-                                Some("Encrypted".to_owned()),
-                                None,
-                            )
-                        }
-                    };
-                if let Ok(norm) = normalize_archive_entry_path(&raw_name) {
-                    if !norm.is_empty() {
-                        entries.push(make_entry(
-                            &norm,
-                            is_dir,
-                            size,
-                            compressed_size,
-                            modified,
-                            true,
-                            method,
-                            crc32,
-                        )?);
-                    }
-                }
-                continue;
+        let needs_decrypt = opened.is_none();
+        let target = match (opened, password) {
+            (Some(target), _) => target,
+            (None, Some(pw)) => {
+                known_target(archive.by_index_decrypt(i, pw.as_bytes()).map_err(zip_error)?)
             }
-        }
-
-        let Some((raw_name, is_dir, size, compressed_size, modified, encrypted, method, crc32)) =
-            meta
-        else {
-            continue;
+            // The central directory still holds the real size and method of an encrypted entry, so
+            // the list and the free-space check show the true size.
+            (None, None) => None,
         };
 
-        if let Ok(norm) = normalize_archive_entry_path(&raw_name) {
-            if norm.is_empty() {
-                continue;
-            }
-            entries.push(make_entry(
-                &norm,
-                is_dir,
-                size,
-                compressed_size,
-                modified,
-                encrypted,
-                method,
-                crc32,
-            )?);
-        }
+        let entry = archive.by_index_data(i).map_err(zip_error)?;
+        let raw_name = match entry.name() {
+            Err(_) if needs_decrypt && password.is_none() => continue,
+            name => name.map_err(zip_error)?,
+        };
+        let Some(norm) = listed.path(&raw_name) else {
+            continue;
+        };
+        let link = is_symlink_mode(unix_mode(&entry)).then_some((LinkKind::Symbolic, target));
+        let entry = make_entry(
+            &norm,
+            entry.is_dir(),
+            entry.size(),
+            Some(entry.compressed_size()),
+            format_zip_time(entry.last_modified()),
+            needs_decrypt || entry.encrypted(),
+            Some(format!("{:?}", entry.compression())),
+            Some(entry.crc32()),
+        )?;
+        listed.push(entry, false, link);
     }
 
-    build_listing_from_volumes(&vol_set, ArchiveFormat::Zip, entries)
+    listed.finish(&vol_set, ArchiveFormat::Zip)
+}
+
+/// Where a symbolic link leads. `None` for everything else, and if that cannot be read.
+fn known_target<R: Read>(entry: ZipFile<'_, R>) -> Option<String> {
+    // Far more than any target takes. What it unpacks to is limited too.
+    const MAX_PACKED: u64 = 1 << 20;
+    if !is_symlink_mode(unix_mode(&entry.entry())) || entry.compressed_size() > MAX_PACKED {
+        return None;
+    }
+    read_link_target(entry).ok().flatten()
 }
 
 /// Create a `.zip` (or split `.zip.001`..) archive with Rayon parallel file loading + optional AES-256 encryption.
@@ -560,15 +508,17 @@ fn extract_entry<R: Read>(
 
 fn entry_meta<R: Read>(entry: &ZipFile<'_, R>) -> EntryMeta {
     EntryMeta {
-        // For an archive from DOS or Windows the library makes up a mode.
-        mode: entry
-            .unix_mode()
-            .filter(|mode| *mode != 0 && entry.system() != System::Dos),
+        mode: unix_mode(&entry.entry()),
         modified: entry
             .extra_data()
             .and_then(|extra| extended_mtime(&extra))
             .or_else(|| local_time(entry.last_modified()?)),
     }
+}
+
+/// For an archive from DOS or Windows the library makes up a mode, which is left out.
+fn unix_mode(entry: &ZipFileEntry<'_>) -> Option<u32> {
+    entry.unix_mode().filter(|mode| *mode != 0 && entry.system() != System::Dos)
 }
 
 /// The modification date in the extended timestamp field, if there is one.
@@ -743,9 +693,9 @@ pub fn preview_zip(
     Ok(build_preview(&target_norm, &buf, total))
 }
 
-fn open_archive(
-    reader: MultiVolumeReader,
-) -> Result<ZipArchive<BufReader<MultiVolumeReader>>, RustyRarError> {
+fn open_archive<R: Read + Seek>(
+    reader: R,
+) -> Result<ZipArchive<BufReader<R>>, RustyRarError> {
     ZipArchive::new(BufReader::new(reader)).map_err(zip_error)
 }
 

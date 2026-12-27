@@ -19,11 +19,11 @@ use unrar_sys as sys;
 
 use crate::extract_out::{EntryMeta, Extractor, OutFile};
 use crate::formats::{
-    MAX_REFUSALS, PASSWORD_CHECK_LEN, build_listing_from_volumes, entry_refused, refusal,
-    from_windows_time, make_entry, matches_selection,
+    Cancellable, Listed, MAX_REFUSALS, PASSWORD_CHECK_LEN, entry_refused, refusal,
+    from_io, from_windows_time, make_entry, matches_selection,
     rar_end::{TOO_EARLY, ends_too_early},
 };
-use crate::model::{ArchiveFormat, ArchiveListing, PreviewContent, TestSummary};
+use crate::model::{ArchiveFormat, ArchiveListing, LinkKind, PreviewContent, TestSummary};
 use crate::preview::{MAX_PASSWORD_CHECK_BYTES, build_preview};
 use crate::progress::{CancelToken, ProgressPhase, ProgressTracker, TrackedReader};
 use crate::security::normalize_archive_entry_path;
@@ -44,19 +44,23 @@ struct Source {
 impl Source {
     /// Find the volumes. Pieces of an archive that was only cut up (`.rar.001`) are joined to a
     /// temporary file.
-    fn open(path: &Path, password: Option<&str>) -> Result<Self, RustyRarError> {
+    fn open(
+        path: &Path,
+        password: Option<&str>,
+        cancel: &CancelToken,
+    ) -> Result<Self, RustyRarError> {
         // The `unrar` crate would panic, and its message has the password in it.
         c_password(password)?;
         let volumes = resolve_volume_set(path)?;
         if volumes.kind == VolumeKind::NumberedSplit && volumes.volumes.len() > 1 {
-            let mut reader = MultiVolumeReader::open(&volumes)?;
+            let mut reader = Cancellable::new(MultiVolumeReader::open(&volumes)?, cancel);
             let file = tempfile::Builder::new()
                 .prefix("rustyrar-joined-")
                 .suffix(".rar")
                 .tempfile()?;
             let (file, joined) = file.into_parts();
             let mut out = BufWriter::with_capacity(1024 * 1024, file);
-            io::copy(&mut reader, &mut out).and_then(|_| out.flush())?;
+            io::copy(&mut reader, &mut out).and_then(|_| out.flush()).map_err(from_io)?;
             let path = joined.to_path_buf();
             return Ok(Self { volumes, files: vec![path.clone()], path, _joined: Some(joined) });
         }
@@ -97,14 +101,21 @@ fn c_password(password: Option<&str>) -> Result<Option<CString>, RustyRarError> 
     })
 }
 
-pub fn list_rar(path: &Path, password: Option<&str>) -> Result<ArchiveListing, RustyRarError> {
-    let source = Source::open(path, password)?;
-    let mut entries = Vec::new();
-    walk_rar_archive(&source, password, sys::RAR_OM_LIST, &CancelToken::new(), |handle, meta| {
-        if let Ok(norm) = normalize_archive_entry_path(&meta.raw_name)
-            && !norm.is_empty()
-        {
-            entries.push(make_entry(
+pub fn list_rar(
+    path: &Path,
+    password: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<ArchiveListing, RustyRarError> {
+    /// What the library gives if the archive does not tell the size of an entry.
+    const UNKNOWN_SIZE: u64 = 0x7fff_ffff_7fff_ffff;
+
+    cancel.check()?;
+    let source = Source::open(path, password, cancel)?;
+    let mut listed = Listed::default();
+    walk_rar_archive(&source, password, sys::RAR_OM_LIST, cancel, |handle, meta| {
+        cancel.check()?;
+        if let Some(norm) = listed.path(&meta.raw_name) {
+            let entry = make_entry(
                 &norm,
                 meta.is_dir,
                 meta.size,
@@ -113,11 +124,20 @@ pub fn list_rar(path: &Path, password: Option<&str>) -> Result<ArchiveListing, R
                 meta.encrypted,
                 Some("RAR".to_owned()),
                 Some(meta.crc),
-            )?);
+            )?;
+            let link = meta.redirect.as_ref().and_then(|redirect| {
+                let kind = match redirect.kind {
+                    UNIX_SYMLINK | WINDOWS_SYMLINK | WINDOWS_JUNCTION => LinkKind::Symbolic,
+                    HARD_LINK => LinkKind::Hard,
+                    _ => return None,
+                };
+                Some((kind, redirect.target.clone()))
+            });
+            listed.push(entry, meta.size == UNKNOWN_SIZE, link);
         }
         skip_entry(handle).map(|()| true)
     })?;
-    build_listing_from_volumes(&source.volumes, ArchiveFormat::Rar, entries)
+    listed.finish(&source.volumes, ArchiveFormat::Rar)
 }
 
 /// `RARHeaderDataEx` of the library, which packs its structs. `unrar_sys::HeaderDataEx` does not,
@@ -332,9 +352,15 @@ extern "C" fn volume_callback(
     if msg != sys::UCM_CHANGEVOLUME && msg != sys::UCM_CHANGEVOLUMEW {
         return 0;
     }
-    // SAFETY: `user` is the list of the `RarHandle` that is in use, and nothing else uses the list
-    // during a call of the library. The other values come from UnRAR.
-    unsafe { change_volume(&mut *(user as *mut Vec<PathBuf>), msg, p1, p2) }
+    // SAFETY: `user` is the `Opened` of the `RarHandle` that is in use, and nothing else uses it
+    // during a call of the library.
+    let opened = unsafe { &mut *(user as *mut Opened) };
+    // To skip an entry, the library goes through all volumes that have a part of it.
+    if opened.cancel.check().is_err() {
+        return -1;
+    }
+    // SAFETY: the values come from UnRAR.
+    unsafe { change_volume(&mut opened.volumes, msg, p1, p2) }
 }
 
 /// Stop promptly if the next volume is missing (`RAR_VOL_ASK`), otherwise note which one was opened.
@@ -449,35 +475,43 @@ fn skip_entry(handle: &RarHandle) -> Result<(), RustyRarError> {
     Ok(())
 }
 
+/// What the library works with between the entries.
+struct Opened {
+    /// The volumes that it has opened, in order.
+    volumes: Vec<PathBuf>,
+    cancel: CancelToken,
+}
+
 /// Closes the archive handle when it goes out of scope, also on an early return.
 struct RarHandle {
     raw: *const sys::Handle,
-    /// The volumes that the library has opened, in order. On the heap, as the library has a pointer
-    /// to the list, and in a cell, as it writes there during its calls.
-    volumes: Box<UnsafeCell<Vec<PathBuf>>>,
+    /// On the heap, as the library has a pointer to it, and in a cell, as it writes there during
+    /// its calls.
+    opened: Box<UnsafeCell<Opened>>,
 }
 
 impl RarHandle {
-    fn new(raw: *const sys::Handle, first: &Path) -> Self {
-        let handle = Self { raw, volumes: Box::new(UnsafeCell::new(vec![first.to_owned()])) };
+    fn new(raw: *const sys::Handle, first: &Path, cancel: &CancelToken) -> Self {
+        let opened = Opened { volumes: vec![first.to_owned()], cancel: cancel.clone() };
+        let handle = Self { raw, opened: Box::new(UnsafeCell::new(opened)) };
         handle.note_volumes();
         handle
     }
 
     /// Let the library add the volumes that it opens to the list.
     fn note_volumes(&self) {
-        let list = self.volumes.get() as sys::LPARAM;
-        // SAFETY: the list lives longer than the open archive.
+        let list = self.opened.get() as sys::LPARAM;
+        // SAFETY: it lives longer than the open archive.
         unsafe { sys::RARSetCallback(self.raw, Some(volume_callback), list) }
     }
 
     fn add_volumes(&self, opened: &mut Vec<PathBuf>) {
         // SAFETY: the library uses the list only during its calls, and this is no such call.
-        unsafe { (*self.volumes.get()).append(opened) }
+        unsafe { (*self.opened.get()).volumes.append(opened) }
     }
 
     fn take_volumes(&mut self) -> Vec<PathBuf> {
-        std::mem::take(self.volumes.get_mut())
+        std::mem::take(&mut self.opened.get_mut().volumes)
     }
 }
 
@@ -506,7 +540,7 @@ fn walk_rar_archive(
     on_entry: impl FnMut(&RarHandle, &RarEntryMeta) -> Result<bool, RustyRarError>,
 ) -> Result<Vec<PathBuf>, RustyRarError> {
     let mut place = Place::default();
-    let result = walk_entries(source, password, mode, &mut place, on_entry);
+    let result = walk_entries(source, password, mode, &mut place, cancel, on_entry);
     // The headers of the entries, and other blocks between them. Their sizes are not known.
     let headers = (4 << 20) + 1024 * place.entries;
     let (start, len) = match (&result, place.in_entry) {
@@ -564,6 +598,7 @@ fn walk_entries(
     password: Option<&str>,
     mode: c_uint,
     place: &mut Place,
+    cancel: &CancelToken,
     mut on_entry: impl FnMut(&RarHandle, &RarEntryMeta) -> Result<bool, RustyRarError>,
 ) -> Result<Vec<PathBuf>, RustyRarError> {
     let archive_path = source.path.as_path();
@@ -594,7 +629,7 @@ fn walk_entries(
 
     let raw = unsafe { sys::RAROpenArchiveEx(&raw mut open) };
     // A file that is no archive gives an error and a handle.
-    let handle = (!raw.is_null()).then(|| RarHandle::new(raw, archive_path));
+    let handle = (!raw.is_null()).then(|| RarHandle::new(raw, archive_path, cancel));
     if open.open_result != sys::ERAR_SUCCESS as u32 {
         return Err(map_code(open.open_result as c_int));
     }
@@ -721,7 +756,7 @@ pub fn extract_rar(
     selected: &[String],
     ex: &Extractor<'_>,
 ) -> Result<(), RustyRarError> {
-    let source = Source::open(archive_path, password)?;
+    let source = Source::open(archive_path, password, ex.cancel)?;
 
     // Header-only pass for the totals. It reads no file data, so it is cheap.
     let (mut files, mut bytes, mut all_bytes) = (0, 0u64, 0u64);
@@ -1069,10 +1104,10 @@ pub fn test_rar(
     cancel: &CancelToken,
 ) -> Result<TestSummary, RustyRarError> {
     cancel.check()?;
-    let source = Source::open(archive_path, password)?;
+    let source = Source::open(archive_path, password, cancel)?;
 
     // Header-only pass, so the bar has a total to work with.
-    if let Ok(listing) = list_rar(&source.path, password) {
+    if let Ok(listing) = list_rar(&source.path, password, cancel) {
         tracker.set_totals(listing.entry_count as u64, listing.total_uncompressed);
     }
 
@@ -1124,8 +1159,8 @@ pub fn preview_rar(
     password: Option<&str>,
 ) -> Result<PreviewContent, RustyRarError> {
     let target_norm = normalize_archive_entry_path(entry_path)?;
-    let source = Source::open(archive_path, password)?;
     let cancel = CancelToken::new();
+    let source = Source::open(archive_path, password, &cancel)?;
     // Like when extracting, the last entry of a name wins.
     let mut left = 0usize;
     let (mut is_too_large, mut needs_too_much) = (false, false);
@@ -1316,7 +1351,7 @@ mod tests {
         let path = tmp.path().join("t.rar");
         fs::write(&path, archive).unwrap();
 
-        let source = Source::open(&path, None).unwrap();
+        let source = Source::open(&path, None, &CancelToken::new()).unwrap();
         let entry =
             Locked { index: 0, size: 100, is_wanted: true, is_checked: true, is_written: true };
         let chosen = HashMap::from([(0, &entry)]);
@@ -1326,7 +1361,9 @@ mod tests {
         // The first time, only the callback for the data can notice it.
         let cancel = CancelToken::new();
         cancel.cancel();
-        let result = walk_entries(&source, None, sys::RAR_OM_EXTRACT, &mut Place::default(), |handle, _| {
+        let mut place = Place::default();
+        let mode = sys::RAR_OM_EXTRACT;
+        let result = walk_entries(&source, None, mode, &mut place, &cancel, |handle, _| {
             let tracker = ProgressTracker::noop("check");
             let mut sink = StreamSink::new(&tracker, &cancel, None);
             unpack_entry(handle, &mut sink).map(|_| true)
@@ -1345,7 +1382,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("t.rar");
         fs::write(&path, "This is not an archive, only text.").unwrap();
-        let source = Source::open(&path, None).unwrap();
+        let source = Source::open(&path, None, &CancelToken::new()).unwrap();
         let cancel = CancelToken::new();
         let result = walk_rar_archive(&source, None, sys::RAR_OM_LIST, &cancel, |_, _| Ok(true));
         assert!(matches!(result, Err(RustyRarError::Damaged(_))), "{result:?}");
@@ -1366,7 +1403,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("t.rar");
         fs::write(&path, "some data").unwrap();
-        let source = Source::open(&path, None).unwrap();
+        let source = Source::open(&path, None, &CancelToken::new()).unwrap();
         for start in [0, 9, 10, 1 << 63, u64::MAX] {
             for len in [None, Some(4), Some(u64::MAX)] {
                 source.check_disk(0, start, len, &CancelToken::new()).unwrap();

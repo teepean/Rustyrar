@@ -4,9 +4,10 @@
 
 use rustyrar_core::{
     ArchiveFormat, ArchiveListing, CancelToken, ConflictChoice, ConflictHandler, ExtractOptions,
-    ExtractTarget, OperationSummary, PreviewContent, ProgressEvent, ProgressTracker, RustyRarError,
-    TestSummary, archive_folder_stem, detect_by_extension, detect_format, extract_archive_with,
-    list_archive, preview_entry, test_archive,
+    ExtractTarget, LinkKind, OperationSummary, PreviewContent, ProgressEvent, ProgressTracker,
+    RustyRarError, TestSummary, archive_folder_stem, detect_by_extension, detect_format,
+    extract_archive_with, extract_entry_to, formats::libarchive_fmt, list_archive, list_archive_with,
+    preview_entry, test_archive,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -1498,4 +1499,231 @@ fn many_threads_can_read_at_once() {
             });
         }
     });
+}
+
+// ---- What a listing tells ----
+
+/// The kind and the target of the link `path`.
+fn link<'a>(listing: &'a ArchiveListing, path: &str) -> (Option<LinkKind>, Option<&'a str>) {
+    let entry = listing.entries.iter().find(|e| e.path == path).unwrap_or_else(|| panic!("no '{path}'"));
+    (entry.link_kind, entry.link_target.as_deref())
+}
+
+const SYMBOLIC: Option<LinkKind> = Some(LinkKind::Symbolic);
+const HARD: Option<LinkKind> = Some(LinkKind::Hard);
+
+#[test]
+fn the_size_in_a_bz2_is_unknown() {
+    let fx = Fixture::new();
+    let listing = list(&fx.archive(ArchiveFormat::Bz2));
+    let entry = &listing.entries[0];
+    assert!(entry.size_unknown && listing.sizes_incomplete);
+    assert_eq!((entry.size, entry.ratio), (listing.archive_size, None));
+}
+
+#[test]
+fn the_size_in_other_formats_is_known() {
+    for format in FORMATS.into_iter().filter(|format| *format != ArchiveFormat::Bz2) {
+        let fx = Fixture::new();
+        let listing = list(&fx.archive(format));
+        assert!(!listing.sizes_incomplete, "{format:?}");
+        assert!(listing.entries.iter().all(|e| !e.size_unknown), "{format:?}");
+        assert!(listing.entries.iter().any(|e| e.size == FILE1.len() as u64), "{format:?}");
+    }
+}
+
+#[test]
+fn an_xz_tells_its_size_in_its_index() {
+    let fx = Fixture::new();
+    let size_of = |data: &[u8]| {
+        let listing = list(&fx.write("a.xz", data));
+        let entry = &listing.entries[0];
+        assert_eq!(entry.size_unknown, listing.sizes_incomplete);
+        assert_eq!(entry.ratio.is_none(), entry.size_unknown || entry.size == 0);
+        if entry.size_unknown {
+            assert_eq!(entry.size, data.len() as u64);
+        }
+        (!entry.size_unknown).then_some(entry.size)
+    };
+    let content = [vec![0; 3_000_000], noise(200_000)].concat();
+    let one = fx.compress(ArchiveFormat::Xz, &content);
+    let size = content.len() as u64;
+    assert_eq!(size_of(&one), Some(size));
+    assert_eq!(size_of(&[&one[..], &one].concat()), Some(2 * size));
+    assert_eq!(size_of(&[&one[..], &[0; 8], &one, &[0; 4]].concat()), Some(2 * size));
+    assert_eq!(size_of(&fx.compress(ArchiveFormat::Xz, b"")), Some(0));
+
+    // This file is from another program, and has two streams.
+    let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/two-streams.xz");
+    let real = fx.test(&sample).unwrap().bytes_verified;
+    assert_eq!(size_of(&fs::read(sample).unwrap()), Some(real));
+
+    // What does not add up is not believed.
+    assert_eq!(size_of(&[&one[..], &[0; 3]].concat()), None);
+    assert_eq!(size_of(&[&one[..], b"some other data."].concat()), None);
+    for len in [12, 100, one.len() / 2, one.len() - 4, one.len() - 1] {
+        assert_eq!(size_of(&one[..len]), None, "{len}");
+    }
+    // The index is near the end, and has a checksum. So have the parts after it.
+    for at in one.len() - 28..one.len() {
+        let mut damaged = one.clone();
+        damaged[at] ^= 1;
+        assert_eq!(size_of(&damaged), None, "{at} of {}", one.len());
+    }
+}
+
+/// An index that is valid by itself, for a block with 8 bytes.
+#[test]
+fn an_absurd_size_in_an_xz_is_not_believed() {
+    let fx = Fixture::new();
+    let number = |mut n: u64| {
+        let mut out = Vec::new();
+        while n > 0x7f {
+            out.push(n as u8 | 0x80);
+            n >>= 7;
+        }
+        out.push(n as u8);
+        out
+    };
+    let with_crc = |data: &[u8]| [data, &crc32fast::hash(data).to_le_bytes()].concat();
+    let xz = |count: u64, packed: u64, size: u64| {
+        let mut index = [vec![0], number(count), number(packed), number(size)].concat();
+        index.resize(index.len().next_multiple_of(4), 0);
+        let index = with_crc(&index);
+        let mut end = ((index.len() / 4 - 1) as u32).to_le_bytes().to_vec();
+        end.extend([0, 0]);
+        let crc = crc32fast::hash(&end).to_le_bytes();
+        let start = [b"\xfd7zXZ\0".to_vec(), with_crc(&[0, 0])].concat();
+        [start, vec![1; 8], index, crc.to_vec(), end, b"YZ".to_vec()].concat()
+    };
+    let is_known = |data: &[u8]| {
+        let listing = list(&fx.write("a.xz", data));
+        !listing.entries[0].size_unknown
+    };
+    assert!(is_known(&xz(1, 8, 100)), "the test itself is wrong");
+    for (count, packed, size) in [
+        (1, 8, 1 << 40),
+        (1, 8, (1 << 63) - 1),
+        (1, 4, 100),
+        (1, 12, 100),
+        (1, (1 << 63) - 1, 100),
+        (0, 8, 100),
+        (2, 8, 100),
+        ((1 << 63) - 1, 8, 100),
+    ] {
+        assert!(!is_known(&xz(count, packed, size)), "{count} {packed} {size}");
+    }
+}
+
+#[test]
+fn links_in_the_formats_of_macos_tell_where_they_lead() {
+    use tar::EntryType::{Link, Symlink};
+    let fx = Fixture::new();
+    let long = "d/".repeat(2_000);
+    let mut long_link = tar_entry(b"././@LongLink", tar::EntryType::GNULongLink, b"", long.as_bytes());
+    long_link.extend(tar_entry(b"long", Symlink, b"cut", b""));
+    let data = tar_of(&[
+        tar_file("ok", b"x"),
+        tar_entry(b"soft", Symlink, b"ok", b""),
+        tar_entry(b"hard", Link, b"ok", b""),
+        tar_entry(b"out", Symlink, b"../../etc", b""),
+        long_link,
+        tar_file("last", b"x"),
+    ]);
+    for format in [ArchiveFormat::TarBz2, ArchiveFormat::TarXz] {
+        let listing = list(&fx.write(&format!("t.{}", format.extension()), &fx.compress(format, &data)));
+        assert_eq!(listing.entries.len(), 6);
+        assert_eq!(link(&listing, "ok"), (None, None));
+        assert_eq!(link(&listing, "soft"), (SYMBOLIC, Some("ok")));
+        assert_eq!(link(&listing, "hard"), (HARD, Some("ok")));
+        assert_eq!(link(&listing, "out"), (SYMBOLIC, Some("../../etc")));
+        assert_eq!(link(&listing, "long"), (SYMBOLIC, Some(long.as_str())));
+        assert!(!listing.sizes_incomplete);
+    }
+
+    let to = LhaEntry { name: b"soft|ok", method: b"-lhd-", data: b"", mode: Some(0o120_777) };
+    let listing = list(&fx.write("t.lzh", &lha(&[lha_file(b"ok", b"x"), to])));
+    assert_eq!(link(&listing, "ok"), (None, None));
+    assert_eq!(link(&listing, "soft"), (SYMBOLIC, Some("ok")));
+
+    let first = fx.write("src/a.txt", FILE1.as_bytes());
+    fs::hard_link(first, fx.path("src/b.txt")).unwrap();
+    symlink("../a.txt", fx.path("src/soft")).unwrap();
+    let archive = fx.path("t.iso");
+    let mut tar = Command::new("/usr/bin/tar");
+    run(tar.args(["--format", "iso9660", "-cf"]).arg(&archive).arg("-C").arg(fx.path("src")).arg("."));
+    let listing = list(&archive);
+    assert_eq!(link(&listing, "soft"), (SYMBOLIC, Some("../a.txt")));
+    // Which of the two is the link depends on the program that made the disc.
+    let links = [link(&listing, "a.txt"), link(&listing, "b.txt")];
+    let expected = [[(None, None), (HARD, Some("a.txt"))], [(HARD, Some("b.txt")), (None, None)]];
+    assert!(expected.contains(&links), "{links:?}");
+    assert!(!listing.sizes_incomplete);
+}
+
+#[test]
+fn unsafe_paths_in_the_formats_of_macos_are_listed_apart() {
+    let is_unsafe = |e: RustyRarError| matches!(e, RustyRarError::UnsafePath { .. });
+    let fx = Fixture::new();
+    let names = ["ok", "../x", "/abs", "C:\\w", "a/../../y", "last"];
+    let tar = tar_of(&names.map(|name| tar_file(name, b"x")));
+    let files = names.map(|name| lha_file(name.as_bytes(), b"x"));
+    let cab_files = names.map(|name| (name.as_bytes(), 0x20, &b"x"[..]));
+    for archive in [
+        fx.write("t.tar.bz2", &fx.compress(ArchiveFormat::TarBz2, &tar)),
+        fx.write("t.tar.xz", &fx.compress(ArchiveFormat::TarXz, &tar)),
+        fx.write("t.lzh", &lha(&files)),
+        fx.write("t.cab", &cab(&cab_files, 0)),
+    ] {
+        let case = archive.display();
+        let listing = list(&archive);
+        assert_eq!(names_of(&listing), ["ok", "last"], "{case}");
+        // The library turns the separators of Windows around, in some formats.
+        let found: Vec<String> = listing.unsafe_entries.iter().map(|p| p.replace('\\', "/")).collect();
+        assert_eq!(found, ["../x", "/abs", "C:/w", "a/../../y"], "{case}");
+        assert_eq!(listing.unsafe_entry_count, 4, "{case}");
+
+        assert!(is_unsafe(fx.extract(&archive).unwrap_err()), "{case}");
+        assert!(is_unsafe(fx.extract_with(&archive, &["ok"], None).unwrap_err()), "{case}");
+        assert!(is_unsafe(fx.test(&archive).unwrap_err()), "{case}");
+        let dest = fx.path("dest");
+        let one = extract_entry_to(&archive, "ok", None, &dest, &fx.tracker, &fx.cancel);
+        assert!(is_unsafe(one.unwrap_err()), "{case}");
+        assert!(!dest.exists() || tree(&dest).is_empty(), "{case}");
+    }
+}
+
+/// In the order of the archive.
+fn names_of(listing: &ArchiveListing) -> Vec<&str> {
+    listing.entries.iter().map(|e| e.path.as_str()).collect()
+}
+
+#[test]
+fn a_listing_in_the_formats_of_macos_can_be_cancelled() {
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    for format in FORMATS {
+        let fx = Fixture::new();
+        let archive = fx.archive(format);
+        // It looks at the token by itself.
+        let result = libarchive_fmt::list(&archive, format, &cancelled);
+        assert!(format == ArchiveFormat::Bz2 || result.is_err(), "{format:?}");
+        let result = list_archive_with(&archive, None, &cancelled);
+        assert!(matches!(result, Err(RustyRarError::Cancelled)), "{format:?}: {result:?}");
+    }
+    for ext in ["xz", "bz2"] {
+        let fx = Fixture::new();
+        let archive = big_tar(&fx, ext);
+        std::thread::scope(|scope| {
+            let work = scope.spawn(|| (list_archive_with(&archive, None, &fx.cancel), Instant::now()));
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(!work.is_finished(), "{ext}: finished before the cancel");
+            let cancelled = Instant::now();
+            fx.cancel.cancel();
+            let (result, ended) = work.join().unwrap();
+            assert!(matches!(result, Err(RustyRarError::Cancelled)), "{ext}: {result:?}");
+            let took = ended.duration_since(cancelled);
+            assert!(took < Duration::from_millis(500), "{ext}: {took:?}");
+        });
+    }
 }

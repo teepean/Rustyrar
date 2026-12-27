@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::detect::{archive_folder_stem, detect_format};
+use crate::detect::{archive_folder_stem, detect_format, detect_format_with};
 #[cfg(target_os = "macos")]
 use crate::extract_out::QUARANTINE;
 use crate::extract_out::{ConflictHandler, Extractor};
@@ -19,23 +19,44 @@ pub fn list_archive(
     archive_path: &Path,
     password: Option<&str>,
 ) -> Result<ArchiveListing, RustyRarError> {
-    let format = detect_format(archive_path)?;
+    list_archive_with(archive_path, password, &CancelToken::new())
+}
+
+/// Like `list_archive`, but can be cancelled, and waits while it is paused. A compressed TAR has to be
+/// unpacked to list it, and other archives can be large or on a slow disk.
+pub fn list_archive_with(
+    archive_path: &Path,
+    password: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<ArchiveListing, RustyRarError> {
+    let listing = cancelled_or(list(archive_path, password, cancel), cancel)?;
+    // What cannot be read of a link target or a size is left out, also because of a cancel.
+    if cancel.is_cancelled() { Err(RustyRarError::Cancelled) } else { Ok(listing) }
+}
+
+fn list(
+    archive_path: &Path,
+    password: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<ArchiveListing, RustyRarError> {
+    cancel.check()?;
+    let format = detect_format_with(archive_path, cancel)?;
     let volumes = resolve_volume_set(archive_path)?;
     let result = match format {
-        ArchiveFormat::Zip => zip_fmt::list_zip(archive_path, password),
-        ArchiveFormat::SevenZ => sevenz_fmt::list_7z(archive_path, password),
-        ArchiveFormat::Rar => rar_fmt::list_rar(archive_path, password),
+        ArchiveFormat::Zip => zip_fmt::list_zip(archive_path, password, cancel),
+        ArchiveFormat::SevenZ => sevenz_fmt::list_7z(archive_path, password, cancel),
+        ArchiveFormat::Rar => rar_fmt::list_rar(archive_path, password, cancel),
         ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::TarZst | ArchiveFormat::Gz => {
-            tar_fmt::list_tar(archive_path, format)
+            tar_fmt::list_tar(archive_path, format, cancel)
         }
-        ArchiveFormat::Zst => zstd_fmt::list_zst(archive_path),
+        ArchiveFormat::Zst => zstd_fmt::list_zst(archive_path, cancel),
         ArchiveFormat::Bz2
         | ArchiveFormat::Xz
         | ArchiveFormat::TarBz2
         | ArchiveFormat::TarXz
         | ArchiveFormat::Iso
         | ArchiveFormat::Cab
-        | ArchiveFormat::Lha => libarchive_fmt::list(archive_path, format),
+        | ArchiveFormat::Lha => libarchive_fmt::list(archive_path, format, cancel),
     };
     hint_at_lost_volume(result, &volumes)
 }
@@ -156,9 +177,15 @@ pub fn extract_entry_to(
         ArchiveFormat::Gz | ArchiveFormat::Zst | ArchiveFormat::Bz2 | ArchiveFormat::Xz
     );
     // These formats ignore what is selected.
-    if name.is_empty()
-        || is_one_file && list_archive(archive, None)?.entries.iter().all(|e| e.path != name)
-    {
+    let is_listed = || -> Result<bool, RustyRarError> {
+        let listing = list_archive_with(archive, None, cancel)?;
+        // The name of the file comes from that of the archive, and can be unsafe too.
+        for path in &listing.unsafe_entries {
+            normalize_archive_entry_path(path)?;
+        }
+        Ok(listing.entries.iter().any(|e| e.path == name))
+    };
+    if name.is_empty() || is_one_file && !is_listed()? {
         return Err(RustyRarError::EntryNotFound(entry.to_owned()));
     }
     let volumes = resolve_volume_set(archive)?;
@@ -393,6 +420,9 @@ mod zip_bomb_tests {
             folder_count: 0,
             has_encrypted_entries: false,
             entries: Vec::new(),
+            sizes_incomplete: false,
+            unsafe_entries: Vec::new(),
+            unsafe_entry_count: 0,
         }
     }
 
