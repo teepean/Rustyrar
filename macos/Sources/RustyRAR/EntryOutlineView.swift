@@ -51,6 +51,7 @@ final class EntryOutlineView: NSOutlineView {
     private var entering: EntryNode?
     /// The answer for the drag that starts now.
     private var mayDrag: Bool?
+    private var drag = Drag()
 
     init(browser: ArchiveBrowser, queue: JobQueue, defaults: UserDefaults) {
         self.browser = browser
@@ -226,6 +227,7 @@ final class EntryOutlineView: NSOutlineView {
                                    "\(browser.dragLimit)")
         }
         mayDrag = answer
+        drag = Drag()
         DispatchQueue.main.async { [weak self] in self?.mayDrag = nil }
         return answer
     }
@@ -244,7 +246,7 @@ final class EntryOutlineView: NSOutlineView {
                 parent = view.parent(forItem: folder)
             }
         }
-        return PromisedEntry(node, browser.promise(of: node), queue)
+        return PromisedEntry(node, browser.promise(of: node, in: drag), queue)
     }
 }
 

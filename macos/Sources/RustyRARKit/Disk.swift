@@ -66,6 +66,35 @@ func freeSpace(plain: Int?, important: Int64?) -> UInt64? {
     [plain.map(Int64.init), important].compactMap { $0 }.max().map { UInt64(max($0, 0)) }
 }
 
+/// Tells when an extraction of unknown size has used up most of the free space.
+final class SpaceGuard: @unchecked Sendable {
+    /// So much stays free, or half of what was free at the start if that is less.
+    static let reserve: UInt64 = 1_000_000_000
+    private let folder: URL
+    private let freeSpace: @Sendable (URL) -> UInt64?
+    private let limit: UInt64
+    private let lock = NSLock()
+    private var isStopped = false
+
+    init(_ folder: URL, _ freeSpace: @escaping @Sendable (URL) -> UInt64?) {
+        self.folder = folder
+        self.freeSpace = freeSpace
+        limit = min(freeSpace(folder).map { $0 / 2 } ?? 0, Self.reserve)
+    }
+
+    var hasStopped: Bool { lock.withLock { isStopped } }
+
+    /// Looks at the disk. For each event of the engine, which come about 13 times a second.
+    func isLow() -> Bool {
+        lock.withLock {
+            guard !isStopped, limit > 0 else { return isStopped }
+            // A new URL, as one keeps its values for a while.
+            if let free = freeSpace(URL(exactPath: folder.exactPath)), free < limit { isStopped = true }
+            return isStopped
+        }
+    }
+}
+
 /// The first free name for a new archive: `wanted`, or that with a number. Names in `taken` count as
 /// not free. The engine looks again when it puts the archive in place, and never replaces anything.
 ///

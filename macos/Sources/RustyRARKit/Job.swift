@@ -36,16 +36,39 @@ public struct DeliverRequest: Equatable, Sendable {
     /// The known sizes, for the warnings.
     public var size: TotalSize
     public var zipBombRatio: UInt64?
+    /// What was dragged together with it.
+    public var drag: Drag?
 
     public init(archivePath: URL, entry: String, destination: URL, kind: EntryKind, size: TotalSize = TotalSize(),
-                zipBombRatio: UInt64? = nil) {
+                zipBombRatio: UInt64? = nil, drag: Drag? = nil) {
         self.archivePath = archivePath
         self.entry = entry
         self.destination = destination
         self.kind = kind
         self.size = size
         self.zipBombRatio = zipBombRatio
+        self.drag = drag
     }
+}
+
+/// Items that are dragged together. Each one is a job of its own, but the user is asked once for all.
+@MainActor public final class Drag: Sendable {
+    /// Of all items.
+    var size = TotalSize()
+    /// Nil until the first of them is extracted.
+    var answer: Answer?
+
+    enum Answer: Equatable {
+        case no
+        /// With what the user was warned about, if there was a reason to.
+        case yes(ExtractWarning?)
+    }
+
+    nonisolated public init() {}
+}
+
+extension Drag: Equatable {
+    nonisolated public static func == (a: Drag, b: Drag) -> Bool { a === b }
 }
 
 public enum JobResult: Equatable, Sendable {

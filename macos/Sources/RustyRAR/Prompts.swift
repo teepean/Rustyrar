@@ -350,23 +350,24 @@ struct DetailList: View {
         return await progress.withSheet(forJob: true) { await chooseFolder(message, over: $0) }
     }
 
-    func confirmLarge(_ warning: ExtractWarning) async -> Bool {
-        func size(_ bytes: UInt64) -> String { ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file) }
-        let title: String, text: String
-        var isHarmful = false
-        switch warning {
-        case .zipBomb(let ratio):
-            isHarmful = true
-            title = L("This archive may be harmful.")
-            text = fill(L("Its contents are %@ times larger than the archive. It could be made to fill your disk."), "\(ratio)")
-        case .large(let bytes):
-            title = L("This archive is very large.")
-            text = fill(L("Extracting it takes %@ on the disk."), size(bytes))
-        case .lowSpace(let needed, let free):
-            title = L("There may not be enough space on the disk.")
-            text = fill(L("Extracting needs %@, and %@ is free."), size(needed), size(free))
-        }
-        return await askInSheet(Question(title: title, text: text, buttons: [L("Extract Anyway")], cancel: L("Cancel"),
-                                         hasDefault: !isHarmful)) != nil
+    func confirmLarge(_ warning: ExtractWarning) async -> Bool { await askInSheet(largeQuestion(warning)) != nil }
+}
+
+/// For jobs, and for a copy that is to be opened.
+@MainActor func largeQuestion(_ warning: ExtractWarning) -> Question {
+    let title: String, text: String
+    var isHarmful = false
+    switch warning {
+    case .zipBomb(let ratio):
+        isHarmful = true
+        title = L("This archive may be harmful.")
+        text = fill(L("Its contents are %@ times larger than the archive. It could be made to fill your disk."), "\(ratio)")
+    case .large(let bytes):
+        title = L("This archive is very large.")
+        text = fill(L("Extracting it takes %@ on the disk."), sizeText(bytes))
+    case .lowSpace(let needed, let free):
+        title = L("There may not be enough space on the disk.")
+        text = fill(L("Extracting needs %@, and %@ is free."), sizeText(needed), sizeText(free))
     }
+    return Question(title: title, text: text, buttons: [L("Extract Anyway")], cancel: L("Cancel"), hasDefault: !isHarmful)
 }

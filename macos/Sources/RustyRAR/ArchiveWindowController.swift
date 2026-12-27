@@ -83,7 +83,8 @@ import SwiftUI
         let asker = Asker()
         let browser = ArchiveBrowser(
             archive: archive, engine: engine, temporary: temporary, order: .init(key: settings.sortKey, ascending: settings.ascending),
-            askPassword: { await asker.controller?.askPassword($0) }, openFile: { NSWorkspace.shared.open($0) })
+            askPassword: { await asker.controller?.askPassword($0) }, confirmLarge: { await asker.controller?.confirmLarge($0) ?? false },
+            openFile: { NSWorkspace.shared.open($0) })
         self.browser = browser
         list = EntryList(browser: browser, queue: queue, defaults: defaults)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: settings.windowSize ?? NSSize(width: 760, height: 480)),
@@ -224,6 +225,13 @@ import SwiftUI
             text: question.wrong ? L("That password did not work, or the archive is damaged.")
                 : question.entry == nil ? "" : L("It can have another password than the other items."),
             asksForPassword: true, buttons: [L("OK")], cancel: L("Cancel")), over: window)?.password
+    }
+
+    private func confirmLarge(_ warning: ExtractWarning) async -> Bool {
+        guard let window else { return false }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        closePreviewForQuestion()
+        return await ask(largeQuestion(warning), over: window) != nil
     }
 
     private func closePreviewForQuestion() { if isPreviewOpen { window?.makeKeyAndOrderFront(nil) } }

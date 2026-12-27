@@ -282,7 +282,7 @@ import Foundation
                          _ progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> OperationSummary {
         var password: String?
         let folder = request.destination.deletingLastPathComponent()
-        try await confirm(SpaceNeed(request.size, zipBombRatio: request.zipBombRatio), in: folder, running)
+        try await confirm(request, in: folder, running)
         let staging = try await onDisk { try Staging(in: folder) }
         do {
             try stopIfCancelled(running)
@@ -386,6 +386,27 @@ import Foundation
         try stopIfCancelled(running)
         guard let warning = need.warning(free: free) else { return }
         guard try await ask(running, { await $0.confirmLarge(warning) }) else { throw CancellationError() }
+    }
+
+    /// The first item of a drag asks for all of them.
+    private func confirm(_ request: DeliverRequest, in folder: URL, _ running: Running) async throws {
+        guard let drag = request.drag else {
+            return try await confirm(SpaceNeed(request.size, zipBombRatio: request.zipBombRatio), in: folder, running)
+        }
+        let free = try await onDisk { [freeSpace] in freeSpace(folder) }
+        try stopIfCancelled(running)
+        if drag.answer == nil {
+            let warning = SpaceNeed(drag.size, zipBombRatio: request.zipBombRatio).warning(free: free)
+            // Without an answer, because the job was cancelled, the next one asks.
+            let isAllowed = warning == nil ? true : try await ask(running) { await $0.confirmLarge(warning!) }
+            drag.answer = isAllowed ? .yes(warning) : .no
+        } else if case .yes(let warning) = drag.answer, let free, request.size.known > free {
+            // Something else has filled the disk since. The user may have agreed to exactly that.
+            if case .lowSpace = warning { return }
+            guard try await ask(running, { await $0.confirmLarge(.lowSpace(needed: request.size.known, free: free)) })
+            else { throw CancellationError() }
+        }
+        if drag.answer == .no { throw CancellationError() }
     }
 
     // ---- Questions ----

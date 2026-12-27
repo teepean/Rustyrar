@@ -33,6 +33,8 @@ import Foundation
         case extracting(EntryNode)
         case ready(EntryNode, URL)
         case failed(EntryNode)
+        /// Not extracted, because an extraction would ask first. The file has the reason for the user.
+        case explained(EntryNode, URL)
     }
 
     /// A copy that is being made.
@@ -83,6 +85,7 @@ import Foundation
     private let engine: ArchiveEngine
     private let temporary: TemporaryFolders
     private let askPassword: @MainActor (PasswordQuestion) async -> String?
+    private let confirmLarge: @MainActor (ExtractWarning) async -> Bool
     private let openFile: @MainActor (URL) -> Bool
     private let freeSpace: @Sendable (URL) -> UInt64?
     private let searchDelay: Duration
@@ -112,16 +115,19 @@ import Foundation
 
     /// - Parameters:
     ///   - askPassword: nil if the user gives none. The question goes away when its task is cancelled.
+    ///   - confirmLarge: asks before a copy is opened that a job would ask about too. False means no.
     ///   - openFile: false if no app can open it.
     public convenience init(archive: URL, engine: ArchiveEngine, temporary: TemporaryFolders, order: RowOrder,
                             askPassword: @escaping @MainActor (PasswordQuestion) async -> String?,
+                            confirmLarge: @escaping @MainActor (ExtractWarning) async -> Bool,
                             openFile: @escaping @MainActor (URL) -> Bool) {
         self.init(archive: archive, engine: engine, temporary: temporary, order: order, askPassword: askPassword,
-                  openFile: openFile, freeSpace: { RustyRARKit.freeSpace(at: $0) }, searchDelay: .milliseconds(200))
+                  confirmLarge: confirmLarge, openFile: openFile, freeSpace: { RustyRARKit.freeSpace(at: $0) }, searchDelay: .milliseconds(200))
     }
 
     init(archive: URL, engine: ArchiveEngine, temporary: TemporaryFolders, order: RowOrder = RowOrder(),
          askPassword: @escaping @MainActor (PasswordQuestion) async -> String?,
+         confirmLarge: @escaping @MainActor (ExtractWarning) async -> Bool,
          openFile: @escaping @MainActor (URL) -> Bool,
          freeSpace: @escaping @Sendable (URL) -> UInt64?, searchDelay: Duration) {
         self.archive = archive
@@ -129,6 +135,7 @@ import Foundation
         self.temporary = temporary
         self.order = order
         self.askPassword = askPassword
+        self.confirmLarge = confirmLarge
         self.openFile = openFile
         self.freeSpace = freeSpace
         self.searchDelay = searchDelay
@@ -357,11 +364,12 @@ import Foundation
         }
     }
 
-    /// For an entry that is dragged somewhere.
-    public func promise(of node: EntryNode) -> EntryPromise {
-        EntryPromise(self, refusal(of: node),
+    /// For an entry that is dragged somewhere, alone or together with others.
+    public func promise(of node: EntryNode, in drag: Drag = Drag()) -> EntryPromise {
+        drag.size.add(rows.tree.size(of: node))
+        return EntryPromise(self, refusal(of: node),
                      DeliverRequest(archivePath: archive, entry: rows.tree.path(of: node), destination: archive, kind: node.kind,
-                                    size: rows.tree.size(of: node), zipBombRatio: zipBombRatio))
+                                    size: rows.tree.size(of: node), zipBombRatio: zipBombRatio, drag: drag))
     }
 
     fileprivate var canDeliver: Bool { trouble == nil && !isRefused }
@@ -380,7 +388,7 @@ import Foundation
     /// Extracts the entry for Quick Look, and cancels the one before. Only files have a preview.
     public func preview(_ node: EntryNode?) {
         switch preview {
-        case .extracting(let old), .ready(let old, _), .failed(let old): if old == node { return }
+        case .extracting(let old), .ready(let old, _), .failed(let old), .explained(let old, _): if old == node { return }
         case .none: if node == nil { return }
         }
         endPreview()
@@ -396,6 +404,7 @@ import Foundation
             let result = await self?.copy(node, .preview, activity)
             guard let self, let result, !Task.isCancelled else {
                 if case .success(let file)? = result { self?.discard(file.folder) }
+                if case .failure(let reason as NotShown)? = result { self?.discard(reason.note.folder) }
                 return
             }
             end(activity)
@@ -404,6 +413,9 @@ import Foundation
             case .success(let file):
                 previewFolder = file.folder
                 preview = .ready(node, file.url)
+            case .failure(let reason as NotShown):
+                previewFolder = reason.note.folder
+                preview = .explained(node, reason.note.url)
             case .failure(let error):
                 preview = .failed(node)
                 tell(error, node)
@@ -490,20 +502,61 @@ import Foundation
         let url: URL
     }
 
+    /// Quick Look gets a note instead of the entry.
+    private struct NotShown: Error { let note: Copy }
+
+    /// Nothing is asked for Quick Look, as moving through the rows would cause question after question.
+    private func explain(_ warning: ExtractWarning) async throws -> NotShown {
+        let folder = try await onDisk { [temporary] in try temporary.make(for: .preview) }
+        let note = folder.appending(exactName: "note.txt")
+        // With the mark at the start, no reader takes it for another encoding.
+        let text = "\u{FEFF}" + warning.quickLookText
+        do {
+            try await onDisk {
+                guard FileManager.default.createFile(atPath: note.exactPath, contents: Data(text.utf8)) else {
+                    throw EngineError(code: "io", message: "")
+                }
+            }
+        } catch {
+            discard(folder)
+            throw error
+        }
+        return NotShown(note: Copy(folder: folder, url: note))
+    }
+
+    /// The same rule as for jobs. Before anything is extracted.
+    private func confirm(_ node: EntryNode, _ purpose: TemporaryFolders.Purpose) async throws {
+        let need = SpaceNeed(TotalSize(known: node.size ?? 0, isComplete: node.size != nil), zipBombRatio: zipBombRatio)
+        let free = try await onDisk { [freeSpace, temporary] in freeSpace(temporary.own(purpose)) }
+        try Task.checkCancellation()
+        guard let warning = need.warning(free: free) else { return }
+        if purpose == .preview { throw try await explain(warning) }
+        await turns.take()
+        defer { turns.give() }
+        try Task.checkCancellation()
+        guard !isClosed, await confirmLarge(warning) else { throw CancellationError() }
+        try Task.checkCancellation()
+    }
+
     private func copy(_ node: EntryNode, _ purpose: TemporaryFolders.Purpose, _ activity: Activity.ID) async -> Result<Copy, Error> {
         do {
             guard await findTrouble() == nil else { throw CancellationError() }
             try Task.checkCancellation()
+            try await confirm(node, purpose)
             let folder = try await onDisk { [temporary] in try temporary.make(for: purpose) }
             do {
-                let free = try await onDisk { [freeSpace] in freeSpace(folder) }
-                if let size = node.size, let free, size > free {
-                    throw EngineError(code: "io", message: fill(L("It needs %@, and %@ is free."), sizeText(size), sizeText(free)))
-                }
+                // Nobody could be warned about a size that is not known.
+                let guardian = node.size == nil ? try await onDisk { [freeSpace] in SpaceGuard(folder, freeSpace) } : nil
                 let entry = rows.tree.path(of: node)
                 let copy = try await withPassword(for: node) { [engine, archive] password in
-                    try await engine.extractEntry(archive, entry: entry, password: password, to: folder, job: EngineJob()) { event in
-                        DispatchQueue.main.async { MainActor.assumeIsolated { [weak self] in self?.show(event, activity) } }
+                    let job = EngineJob()
+                    do {
+                        return try await engine.extractEntry(archive, entry: entry, password: password, to: folder, job: job) { event in
+                            if guardian?.isLow() == true { job.cancel() }
+                            DispatchQueue.main.async { MainActor.assumeIsolated { [weak self] in self?.show(event, activity) } }
+                        }
+                    } catch where guardian?.hasStopped == true && !Task.isCancelled {
+                        throw EngineError(code: "io", message: L("The disk is almost full."))
                     }
                 }
                 // Such as the mark of a download, without which macOS would not ask before it runs a program.

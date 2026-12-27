@@ -125,6 +125,20 @@ func dateText(_ text: String) -> String {
     engineDate.date(from: text).map(shownDate.string) ?? displayName(text)
 }
 
+extension ExtractWarning {
+    /// Shown by Quick Look instead of the file.
+    var quickLookText: String {
+        let reason: String
+        switch self {
+        case .zipBomb: reason = L("This file is not shown here, because the archive unpacks to so much more than its own size that it may be harmful.")
+        case .large(let bytes): reason = fill(L("This file is not shown here, because it is very large (%@)."), sizeText(bytes))
+        case .lowSpace(let needed, let free):
+            reason = fill(L("This file is not shown here. It needs %@ on the disk, and %@ is free."), sizeText(needed), sizeText(free))
+        }
+        return reason + "\n\n" + L("To open it anyway, double-click it in the archive window.")
+    }
+}
+
 /// "128 items, 240 MB"
 public func statusText(items: Int, size: TotalSize) -> String {
     let count = items == 1 ? L("1 item") : fill(L("%@ items"), items.formatted())

@@ -29,7 +29,7 @@ import XCTest
 
     private func open(_ archive: URL, _ engine: ArchiveEngine = RustEngine()) async throws {
         browser = ArchiveBrowser(archive: archive, engine: engine, temporary: TemporaryFolders(in: folder.folder("tmp \(UUID().uuidString)")), order: .init(),
-                                 askPassword: { _ in nil }, openFile: { [unowned self] in opened.append($0); return true })
+                                 askPassword: { _ in nil }, confirmLarge: { _ in false }, openFile: { [unowned self] in opened.append($0); return true })
         browser.load()
         while browser.state == .reading { try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertEqual(browser.state, .open)
@@ -106,6 +106,78 @@ import XCTest
         let error = await browser.promise(of: try row("a")).keep(at: target.appending(exactName: "a"), in: queue)
         XCTAssertNotNil(error)
         XCTAssertEqual(folder.names(in: target), [])
+    }
+
+    func testADragIsJudgedAsAWhole() async throws {
+        let archive = try folder.file("a.zip"), engine = FakeEngine()
+        let bomb = Shared<UInt64?>(500), size = Shared<UInt64>(60 << 20)
+        engine.onList = { path, _ in listing(path, bomb: bomb.value, entries: ["a", "b", "c"].map { entry($0, size.value) }) }
+        engine.onExtract = { request, _ in
+            guard case .custom(let place) = request.target else { throw cancelled }
+            FileManager.default.createFile(atPath: place.exactPath + "/" + request.selectedEntries[0], contents: nil)
+            return summary(place)
+        }
+        let queue = JobQueue(engine: engine, email: { _ in }, freeSpace: { _ in .max })
+        queue.prompter = prompter
+        func dragAll() async throws -> [Bool] {
+            let drag = Drag()
+            let promises = browser.visible.map { ($0.name, browser.promise(of: $0, in: drag)) }
+            var isDone: [Bool] = []
+            for (name, promise) in promises { isDone.append(await promise.keep(at: target.appending(exactName: name), in: queue) == nil) }
+            for name in folder.names(in: target) { unlink(target.exactPath + "/" + name) }
+            return isDone
+        }
+        // Each one alone is below the limit.
+        try await open(archive, engine)
+        var isDone = try await dragAll()
+        XCTAssertEqual(isDone, [false, false, false])
+        XCTAssertEqual(prompter.warnings, [.zipBomb(ratio: 500)])
+        prompter.onLarge = { true }
+        isDone = try await dragAll()
+        XCTAssertEqual(isDone, [true, true, true])
+        XCTAssertEqual(prompter.warnings.count, 2)
+
+        bomb.change { $0 = nil }
+        size.change { $0 = 4_000_000_000 }
+        prompter.warnings = []
+        try await open(archive, engine)
+        isDone = try await dragAll()
+        XCTAssertEqual(isDone, [true, true, true])
+        XCTAssertEqual(prompter.warnings, [.large(bytes: 12_000_000_000)])
+        size.change { $0 = 1000 }
+        try await open(archive, engine)
+        isDone = try await dragAll()
+        XCTAssertEqual(isDone, [true, true, true])
+        XCTAssertEqual(prompter.warnings.count, 1)
+    }
+
+    /// Cancelling the job is no answer for the others.
+    func testADragAsksAgainWithoutAnAnswer() async throws {
+        let archive = try folder.file("a.zip"), engine = FakeEngine(), drag = Drag()
+        drag.size = TotalSize(known: 20_000_000_000)
+        engine.onExtract = { request, _ in
+            guard case .custom(let place) = request.target else { throw cancelled }
+            FileManager.default.createFile(atPath: place.exactPath + "/" + request.selectedEntries[0], contents: nil)
+            return summary(place)
+        }
+        let queue = JobQueue(engine: engine, email: { _ in }, freeSpace: { _ in .max })
+        queue.prompter = prompter
+        let asked = Signal()
+        prompter.onLarge = {
+            asked.set()
+            try? await Task.sleep(for: .seconds(60))
+            return true
+        }
+        let jobs = ["a", "b"].map { name in
+            queue.add(.deliver(DeliverRequest(archivePath: archive, entry: name, destination: target.appending(exactName: name), kind: .file, drag: drag)))
+        }
+        await asked.wait()
+        prompter.onLarge = { true }
+        queue.cancel(jobs[0])
+        let ends = (await queue.end(of: jobs[0]), await queue.end(of: jobs[1]))
+        XCTAssertEqual(ends.0, .cancelled)
+        guard case .done = ends.1 else { return XCTFail("\(ends.1)") }
+        XCTAssertEqual(prompter.warnings.count, 2)
     }
 
     func testAPasswordIsAskedOnceForAllDraggedItems() async throws {

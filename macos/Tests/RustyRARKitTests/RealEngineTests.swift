@@ -69,7 +69,8 @@ private final class WatchedEngine: ArchiveEngine, @unchecked Sendable {
 
     private func make(_ archive: URL, _ engine: ArchiveEngine = RustEngine()) -> ArchiveBrowser {
         ArchiveBrowser(archive: archive, engine: engine, temporary: TemporaryFolders(in: folder.folder("tmp \(UUID().uuidString)")), order: .init(),
-                       askPassword: { _ in nil }, openFile: { [unowned self] in opened.append($0); return true })
+                       askPassword: { _ in nil }, confirmLarge: { [unowned self] in await prompter.confirmLarge($0) },
+                       openFile: { [unowned self] in opened.append($0); return true })
     }
 
     private func open(_ archive: URL) async throws {
@@ -198,8 +199,10 @@ private final class WatchedEngine: ArchiveEngine, @unchecked Sendable {
             unlink(target.exactPath + "/a.txt")
             // The same for a drag.
             prompter.warnings = []
-            _ = try await drag("a.txt")
+            let error = try await drag("a.txt")
             XCTAssertEqual(prompter.warnings, isKnown ? [.lowSpace(needed: 5, free: 1)] : [], name)
+            XCTAssertEqual(error == nil, !isKnown, name)
+            XCTAssertEqual(read(target.appending(exactName: "a.txt")), isKnown ? nil : "hello", name)
             unlink(target.exactPath + "/a.txt")
         }
     }
@@ -207,10 +210,18 @@ private final class WatchedEngine: ArchiveEngine, @unchecked Sendable {
     /// It states 100 GB, and has too many blocks to confirm that. The size is not known then, but the user is warned.
     func testABombThatIsNotConfirmed() async throws {
         let size: UInt64 = 100_000_000_000, blocks = 66_000, length = 600
-        var data = Data([0x28, 0xB5, 0x2F, 0xFD, 0xE0])
+        // With a window of 2 MB, so that the engine would really unpack it.
+        var data = Data([0x28, 0xB5, 0x2F, 0xFD, 0xC0, 0x58])
         withUnsafeBytes(of: size.littleEndian) { data.append(contentsOf: $0) }
         let block = Data([UInt8(length << 3 & 0xFF), UInt8(length >> 5), 0]) + Data(count: length)
         for _ in 1...blocks { data.append(block) }
+        // It is unpacked, up to the end that is missing.
+        let probe = try folder.file("probe.zst", data), written = Shared<UInt64>(0)
+        _ = await engineCode {
+            try await RustEngine().extract(ExtractRequest(archivePath: probe, target: .custom(self.target)), job: EngineJob(),
+                                           progress: { event in written.change { $0 = max($0, event.bytesDone) } }, conflict: { _ in .skip })
+        }
+        XCTAssertGreaterThan(written.value, 1_000_000)
         try await open(folder.file("bomb.zst", data))
         XCTAssertEqual(try row("bomb").text(for: .size), "")
         let ratio = size / UInt64(data.count)
@@ -219,8 +230,63 @@ private final class WatchedEngine: ArchiveEngine, @unchecked Sendable {
         queue.add(.extract(ExtractRequest(archivePath: browser.archive, target: .custom(target), selectedEntries: ["bomb"])))
         await queue.waitUntilFinished()
         _ = try await drag("bomb")
-        XCTAssertEqual(prompter.warnings, Array(repeating: .zipBomb(ratio: ratio), count: 3))
+        browser.open(try row("bomb"))
+        try await settle()
+        XCTAssertEqual(prompter.warnings, Array(repeating: .zipBomb(ratio: ratio), count: 4))
         XCTAssertEqual(folder.names(in: target), [])
+        XCTAssertEqual(opened, [])
+        browser.preview(try row("bomb"))
+        try await settle()
+        guard case .explained = browser.preview else { return XCTFail("\(browser.preview)") }
+        XCTAssertEqual(prompter.warnings.count, 4)
+    }
+
+    /// About 6 KB that unpack to 200 MB.
+    func testABombIsNotOpenedWithoutAQuestion() async throws {
+        let blocks = 1600, size = UInt64(blocks * 131072)
+        var data = Data([0x28, 0xB5, 0x2F, 0xFD, 0xC0, 0x58])
+        withUnsafeBytes(of: size.littleEndian) { data.append(contentsOf: $0) }
+        for block in 1...blocks {
+            // One byte that is repeated 128 KB.
+            let header = UInt32(131072 << 3 | 1 << 1 | (block == blocks ? 1 : 0))
+            data.append(contentsOf: [UInt8(header & 0xFF), UInt8(header >> 8 & 0xFF), UInt8(header >> 16 & 0xFF), 0])
+        }
+        try await open(folder.file("z.zst", data))
+        browser.preview(try row("z"))
+        try await settle()
+        guard case .explained = browser.preview else { return XCTFail("\(browser.preview)") }
+        browser.open(try row("z"))
+        try await settle()
+        XCTAssertEqual(prompter.warnings, [.zipBomb(ratio: size / UInt64(data.count))])
+        XCTAssertEqual(opened, [])
+        prompter.onLarge = { true }
+        browser.open(try row("z"))
+        try await settle()
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: XCTUnwrap(opened.first).exactPath)[.size] as? UInt64, size)
+    }
+
+    /// A GZ does not tell its size, so nobody could be warned before.
+    func testACopyOfUnknownSizeStopsWhenTheDiskGetsFull() async throws {
+        let big = try folder.file("big")
+        XCTAssertEqual(truncate(big.exactPath, 400 << 20), 0)
+        try run("/usr/bin/gzip", ["-1", "big"])
+        let free = Shared<UInt64?>(10_000_000_000), looks = Shared(0)
+        let copies = folder.folder("copies"), temporary = TemporaryFolders(in: copies)
+        browser = ArchiveBrowser(archive: folder.url.appending(exactName: "big.gz"), engine: RustEngine(), temporary: temporary,
+                                 askPassword: { _ in nil }, confirmLarge: { _ in false }, openFile: { [unowned self] in opened.append($0); return true },
+                                 freeSpace: { _ in
+                                     // Once before and once at the start, and then another program fills the disk.
+                                     looks.change { $0 += 1; return $0 } > 2 ? 100_000_000 : free.value
+                                 }, searchDelay: .zero)
+        browser.load()
+        while browser.state == .reading { try await Task.sleep(for: .milliseconds(5)) }
+        browser.open(try row("big"))
+        try await settle()
+        XCTAssertEqual(opened, [])
+        XCTAssertGreaterThan(looks.value, 2)
+        XCTAssertTrue(browser.message?.contains("The disk is almost full.") ?? false, browser.message ?? "none")
+        for _ in 1...1000 where !folder.names(in: temporary.own(.opened)).isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(folder.names(in: temporary.own(.opened)), [])
     }
 
     // ---- Unsafe paths ----
@@ -239,11 +305,13 @@ private final class WatchedEngine: ArchiveEngine, @unchecked Sendable {
             XCTAssertEqual(opened, [])
             let error = try await drag("ok.txt")
             XCTAssertNotNil(error)
+            XCTAssertTrue(queue.jobs.allSatisfy { if case .deliver = $0.work { false } else { true } })
             // From Finder there is no window, and the engine refuses it.
             prompter.onLarge = { true }
             queue.add(.extract(ExtractRequest(archivePath: archive, target: .custom(target))))
             await queue.waitUntilFinished()
-            guard case .failed? = queue.jobs.last?.state else { return XCTFail("\(String(describing: queue.jobs.last?.state))") }
+            guard case .failed(let reason)? = queue.jobs.last?.state else { return XCTFail("\(String(describing: queue.jobs.last?.state))") }
+            XCTAssertTrue(reason.hasPrefix(EngineError(code: "unsafe_path", message: "").userText), reason)
             XCTAssertEqual(folder.names(in: target), [])
             XCTAssertFalse(FileManager.default.fileExists(atPath: folder.url.exactPath + "/out.txt"))
         }
@@ -281,7 +349,7 @@ private final class WatchedEngine: ArchiveEngine, @unchecked Sendable {
         let start = ContinuousClock.now
         browser.close()
         // This is when the call into the engine returns, and not only when nobody waits for it any more.
-        while engine.ended.value.isEmpty { try await Task.sleep(for: .milliseconds(1)) }
+        while engine.ended.value.isEmpty, ContinuousClock.now - start < .seconds(30) { try await Task.sleep(for: .milliseconds(1)) }
         let time = ContinuousClock.now - start
         print("LAP listing a large TAR.XZ: \(whole), ended \(time) after closing")
         XCTAssertEqual(engine.ended.value, ["cancelled"])

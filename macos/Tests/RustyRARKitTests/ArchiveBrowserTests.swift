@@ -12,6 +12,8 @@ import XCTest
     private var asked: [ArchiveBrowser.PasswordQuestion] = []
     private var answers: [String?] = []
     private var opened: [URL] = []
+    private var warnings: [ExtractWarning] = []
+    private var allowsLarge = false
     private let entries = Shared([entry("d/a.txt", 5), entry("d/e/b.txt", 6), entry("c.txt", 7)])
 
     override func setUp() async throws {
@@ -22,6 +24,8 @@ import XCTest
         asked = []
         answers = []
         opened = []
+        warnings = []
+        allowsLarge = false
         engine.onList = { [entries] path, _ in listing(path, entries: entries.value) }
         engine.onEntry = { name, _, dir, _ in
             let file = dir.appending(exactName: URL(exactPath: "/" + name).lastPathComponent)
@@ -43,6 +47,7 @@ import XCTest
                            asked.append($0)
                            return answers.isEmpty ? nil : answers.removeFirst()
                        },
+                       confirmLarge: { [unowned self] in warnings.append($0); return allowsLarge },
                        openFile: { [unowned self] in opened.append($0); return true },
                        freeSpace: { _ in free }, searchDelay: .milliseconds(20))
     }
@@ -403,13 +408,103 @@ import XCTest
         XCTAssertEqual(browser.message, "\"c.txt\" could not be extracted.\nThe archive is damaged.\nbad")
         XCTAssertEqual(browser.preview, .failed(try node("c.txt")))
 
-        let full = make(engine, free: 1)
-        full.load()
-        await wait(full.$state) { $0 == .open }
-        full.open(full.visible[1])
-        await wait(full.$message) { $0 != nil }
-        XCTAssertTrue(full.message?.contains(sizeText(7)) ?? false)
-        full.close()
+    }
+
+    // ---- The same questions as for jobs ----
+
+    private func idle() async throws {
+        repeat { try await Task.sleep(for: .milliseconds(5)) } while !browser.activities.isEmpty
+        try await Task.sleep(for: .milliseconds(5))
+    }
+
+    func testOpeningAsksFirst() async throws {
+        let calls = Shared(0), real = engine.onEntry
+        engine.onEntry = { name, password, dir, call in
+            calls.change { $0 += 1 }
+            return try real(name, password, dir, call)
+        }
+        browser.close()
+        browser = make(engine, free: 1)
+        await load()
+        let c = try node("c.txt")
+        browser.open(c)
+        try await idle()
+        XCTAssertEqual(warnings, [.lowSpace(needed: 7, free: 1)])
+        XCTAssertEqual(calls.value, 0)
+        XCTAssertEqual(opened, [])
+        // The user said no, and need not be told.
+        XCTAssertNil(browser.message)
+        allowsLarge = true
+        browser.open(c)
+        try await idle()
+        XCTAssertEqual(opened.count, 1)
+
+        for (size, bomb, warning) in [(20_000_000_000, nil, ExtractWarning.large(bytes: 20_000_000_000)), (200 << 20, 500, .zipBomb(ratio: 500)),
+                                      // Harmless on its own.
+                                      (1000, 500, nil)] as [(UInt64, UInt64?, ExtractWarning?)] {
+            warnings = []
+            engine.onList = { path, _ in listing(path, bomb: bomb, entries: [entry("c.txt", size)]) }
+            browser.close()
+            browser = make(engine)
+            await load()
+            browser.open(try node("c.txt"))
+            try await idle()
+            XCTAssertEqual(warnings, [warning].compactMap { $0 })
+        }
+        XCTAssertEqual(opened.count, 4)
+    }
+
+    /// Moving through the rows must not cause questions.
+    func testQuickLookNeverAsks() async throws {
+        let calls = Shared(0)
+        engine.onEntry = { _, _, _, _ in calls.change { $0 += 1 }; throw cancelled }
+        engine.onList = { path, _ in listing(path, bomb: 500, entries: [entry("a", 200 << 20), entry("b", 200 << 20)]) }
+        await load()
+        for name in ["a", "b", "a"] {
+            let node = try node(name)
+            browser.preview(node)
+            try await idle()
+            guard case .explained(node, let note) = browser.preview else { return XCTFail("\(browser.preview)") }
+            XCTAssertTrue(read(note)?.contains("harmful") ?? false)
+        }
+        XCTAssertEqual(calls.value, 0)
+        XCTAssertEqual(warnings, [])
+        XCTAssertNil(browser.message)
+        // Also when nobody waits for the note any more.
+        browser.preview(try node("b"))
+        browser.endPreview()
+        while !folder.names(in: temporary.own(.preview)).isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+    }
+
+    func testClosingWhileTheQuestionIsOpen() async throws {
+        let asked = Signal()
+        engine.onList = { path, _ in listing(path, entries: [entry("a", 20_000_000_000)]) }
+        browser.close()
+        browser = ArchiveBrowser(archive: archive, engine: engine, temporary: temporary, askPassword: { _ in nil }, confirmLarge: { _ in
+            asked.set()
+            // Like a sheet that goes away with its task, but too late with a yes.
+            try? await Task.sleep(for: .seconds(60))
+            return true
+        }, openFile: { [unowned self] in opened.append($0); return true }, freeSpace: { _ in .max }, searchDelay: .zero)
+        await load()
+        browser.open(try node("a"))
+        await asked.wait()
+        browser.close()
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(opened, [])
+        XCTAssertEqual(folder.names(in: temporary.own(.opened)), [])
+    }
+
+    func testSpaceGuard() async throws {
+        let free = Shared<UInt64?>(1000)
+        let watch = SpaceGuard(folder.url) { _ in free.value }
+        free.change { $0 = 600 }
+        XCTAssertFalse(watch.isLow())
+        free.change { $0 = 400 }
+        XCTAssertTrue(watch.isLow())
+        XCTAssertTrue(watch.hasStopped)
+        let unknown = SpaceGuard(folder.url) { _ in nil }
+        XCTAssertFalse(unknown.isLow())
     }
 
     func testTheArchiveIsGoneWhenACopyIsWanted() async throws {
@@ -479,12 +574,15 @@ import XCTest
             try FileManager.default.createDirectory(atPath: target.exactPath + "/d/e", withIntermediateDirectories: true)
             return summary(target)
         }
-        let promise = browser.promise(of: try node("d/e")), place = folder.folder("t").appending(exactName: "e")
+        let place = folder.folder("t").appending(exactName: "e")
+        var promise = browser.promise(of: try node("d/e"))
         // More than there is room for, and the user says no.
         var error = await promise.keep(at: place, in: queue)
         XCTAssertEqual((error as? CocoaError)?.code, .userCancelled)
         XCTAssertEqual(prompter.warnings, [.lowSpace(needed: 6, free: 5)])
         prompter.onLarge = { true }
+        // The answer is for that drag. The next one asks again.
+        promise = browser.promise(of: try node("d/e"))
         error = await promise.keep(at: place, in: queue)
         XCTAssertNil(error)
         XCTAssertEqual(folder.names(in: folder.url.appending(exactName: "t")), ["e"])
@@ -532,7 +630,7 @@ private func event(percent: Double) -> ProgressEvent {
         XCTAssertEqual(setxattr(archive.exactPath, "com.apple.quarantine", mark, mark.utf8.count, 0, 0), 0)
 
         let temporary = TemporaryFolders(in: folder.folder("temporary")), opened = Shared<URL?>(nil), done = Signal()
-        let browser = ArchiveBrowser(archive: archive, engine: RustEngine(), temporary: temporary, order: .init(), askPassword: { _ in nil },
+        let browser = ArchiveBrowser(archive: archive, engine: RustEngine(), temporary: temporary, order: .init(), askPassword: { _ in nil }, confirmLarge: { _ in false },
                                      openFile: { file in opened.change { $0 = file }; done.set(); return true })
         browser.load()
         while browser.state == .reading { try await Task.sleep(for: .milliseconds(5)) }
@@ -554,7 +652,7 @@ private func event(percent: Double) -> ProgressEvent {
         let archive = try await RustEngine().create(request, job: EngineJob(), progress: { _ in }).outputPath
         var answers = ["wrong", "right"], asked: [Bool] = []
         let browser = ArchiveBrowser(archive: archive, engine: RustEngine(), temporary: TemporaryFolders(in: folder.folder("t")), order: .init(),
-                                     askPassword: { asked.append($0.wrong); return answers.removeFirst() }, openFile: { _ in true })
+                                     askPassword: { asked.append($0.wrong); return answers.removeFirst() }, confirmLarge: { _ in false }, openFile: { _ in true })
         browser.load()
         while browser.state == .reading { try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertEqual(asked, [false, true])

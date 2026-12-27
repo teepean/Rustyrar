@@ -67,7 +67,7 @@ extension ArchiveWindowController: @preconcurrency QLPreviewPanelDataSource, @pr
 
     func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
         switch browser.preview {
-        case .extracting, .ready: return 1
+        case .extracting, .ready, .explained: return 1
         case .none, .failed: return 0
         }
     }
@@ -75,7 +75,7 @@ extension ArchiveWindowController: @preconcurrency QLPreviewPanelDataSource, @pr
     func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
         switch browser.preview {
         case .extracting(let node): return Item(node.displayName, nil)
-        case .ready(let node, let file): return Item(node.displayName, file)
+        case .ready(let node, let file), .explained(let node, let file): return Item(node.displayName, file)
         case .none, .failed: return nil
         }
     }
