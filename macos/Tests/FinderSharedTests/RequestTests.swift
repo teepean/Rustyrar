@@ -1,0 +1,89 @@
+import FinderShared
+import XCTest
+
+private func b64(_ bytes: [UInt8]) -> String {
+    Data(bytes).base64EncodedString()
+        .replacingOccurrences(of: "+", with: "-")
+        .replacingOccurrences(of: "/", with: "_")
+        .replacingOccurrences(of: "=", with: "")
+}
+
+private func parse(_ string: String) -> FinderRequest? {
+    URL(string: string).flatMap(FinderRequest.init(url:))
+}
+
+private func assertRoundTrip(_ request: FinderRequest, file: StaticString = #filePath, line: UInt = #line) {
+    let parsed = FinderRequest(url: request.url)
+    XCTAssertEqual(parsed, request, file: file, line: line)
+    // `==` on strings ignores Unicode normalisation; the bytes must not change.
+    XCTAssertEqual(parsed?.paths.map { Array($0.utf8) }, request.paths.map { Array($0.utf8) }, file: file, line: line)
+}
+
+final class RequestTests: XCTestCase {
+    func testRequestRoundTrip() {
+        let paths = [
+            "/a/C++ & 100% #1.zip", "/a/päivä 🎉.7z", "/a/a\nb.zip", "/a/x?y=z;w.zip",
+            "/a/nfc-\u{E4}", "/a/nfd-a\u{308}", "/\u{301}", "/a/trailing space ",
+        ]
+        assertRoundTrip(FinderRequest(command: .extractHere, paths: paths, token: "t+/=& %#"))
+        for command in FinderCommand.allCases {
+            assertRoundTrip(FinderRequest(command: command, paths: ["/a"]))
+        }
+        for kind in ChecksumKind.allCases {
+            assertRoundTrip(FinderRequest(command: .checksum, checksum: kind, paths: ["/a"], token: "abc"))
+        }
+    }
+
+    func testFiveThousandLongPaths() {
+        let paths = (0..<5000).map { "/Users/someone/Documents/" + String(repeating: "p", count: 200) + " \($0).txt" }
+        let request = FinderRequest(command: .add7z, paths: paths, token: String(repeating: "k", count: 43))
+        assertRoundTrip(request)
+        print("5000 paths of \(paths[0].utf8.count) bytes: URL of \(request.url.absoluteString.utf8.count) bytes")
+    }
+
+    func testUrlForm() {
+        let request = FinderRequest(command: .checksum, checksum: .md5, paths: ["/a", "/b?"], token: "tok")
+        XCTAssertEqual(request.url.absoluteString, "rustyrar://run?cmd=checksum&kind=md5&token=tok&p=L2E&p=L2I_")
+    }
+
+    func testBadRequestsAreRefused() {
+        let p = "p=" + b64(Array("/a".utf8))
+        XCTAssertNotNil(parse("rustyrar://run?cmd=open&\(p)"))
+        let bad = [
+            "https://run?cmd=open&\(p)",
+            "file:///run?cmd=open&\(p)",
+            "rustyrar://other?cmd=open&\(p)",
+            "rustyrar:run?cmd=open&\(p)",
+            "rustyrar://run/more?cmd=open&\(p)",
+            "rustyrar://run?cmd=open&\(p)#part",
+            "rustyrar://user@run?cmd=open&\(p)",
+            "rustyrar://run:80?cmd=open&\(p)",
+            "rustyrar://run",
+            "rustyrar://run?\(p)",
+            "rustyrar://run?cmd=format&\(p)",
+            "rustyrar://run?cmd=open&cmd=open&\(p)",
+            "rustyrar://run?cmd=open&token=a&token=a&\(p)",
+            "rustyrar://run?cmd=open&token&\(p)",
+            "rustyrar://run?cmd=checksum&kind=md5&kind=md5&\(p)",
+            "rustyrar://run?cmd=checksum&kind=crc64&\(p)",
+            "rustyrar://run?cmd=open&kind=md5&\(p)",
+            "rustyrar://run?cmd=open&extra=1&\(p)",
+            "rustyrar://run?cmd=open",
+            "rustyrar://run?cmd=open&p=",
+            "rustyrar://run?cmd=open&p",
+            "rustyrar://run?cmd=open&p=L2E*",
+            "rustyrar://run?cmd=open&p=L2E%3D",
+            "rustyrar://run?cmd=open&p=L2I/",
+            "rustyrar://run?cmd=open&p=L2FhY",
+            "rustyrar://run?cmd=open&p=" + b64([0x2F, 0xFF]),
+            "rustyrar://run?cmd=open&p=" + b64([0x2F, 0xC0, 0xAF]),
+            "rustyrar://run?cmd=open&p=" + b64([0x2F, 0x61, 0x00, 0x62]),
+            "rustyrar://run?cmd=open&p=" + b64(Array("relative/a".utf8)),
+            "rustyrar://run?cmd=open&p=" + b64(Array("~/a".utf8)),
+            "rustyrar://run?cmd=open&\(p)&p=" + b64(Array("b".utf8)),
+        ]
+        for string in bad {
+            XCTAssertNil(parse(string), string)
+        }
+    }
+}
