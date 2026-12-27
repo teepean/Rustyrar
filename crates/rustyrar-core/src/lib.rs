@@ -12,10 +12,11 @@ use thiserror::Error;
 
 pub use detect::{archive_folder_stem, detect_by_extension, detect_format};
 pub use extract_out::{ConflictHandler, EntryMeta, Extractor, OutFile};
+pub use formats::sevenz_plan::sevenz_defaults;
 pub use model::{
     ArchiveEntry, ArchiveFormat, ArchiveListing, CompressionLevel, ConflictChoice,
-    CreateOptions, ExtractOptions, ExtractTarget, OperationSummary, PreviewContent, SkippedEntry,
-    TestSummary,
+    CreateOptions, ExtractOptions, ExtractTarget, OperationSummary, PreviewContent, SevenZAdvanced,
+    SkippedEntry, TestSummary,
 };
 pub use ops::{
     create_archive, extract_archive, extract_archive_with, list_archive, preview_entry,
@@ -25,8 +26,8 @@ pub use progress::{CancelToken, ProgressEvent, ProgressTracker};
 pub use security::normalize_archive_entry_path;
 pub use volume::{
     MIN_VOLUME_SIZE, MultiVolumeReader, MultiVolumeWriter, VolumeKind, VolumeSet,
-    format_volume_size, parse_volume_size, resolve_volume_set, strip_split_output_suffix,
-    strip_volume_suffix,
+    format_volume_size, parse_size, parse_volume_size, resolve_volume_set,
+    strip_split_output_suffix, strip_volume_suffix,
 };
 
 #[derive(Debug, Error)]

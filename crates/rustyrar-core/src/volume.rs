@@ -42,26 +42,30 @@ impl VolumeSet {
 
 /// Parse a human-readable volume size string such as `"100M"`, `"700MB"`, `"4G"`, `"1.5GB"`, `"512K"`, or `"65536"`.
 pub fn parse_volume_size(raw: &str) -> Result<u64, RustyRarError> {
+    let bytes = parse_size(raw)?;
+    if bytes < MIN_VOLUME_SIZE {
+        return Err(RustyRarError::InvalidInput(format!(
+            "volume size must be at least {MIN_VOLUME_SIZE} bytes (4 KB), got {bytes} B"
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Parse a size like `parse_volume_size`, but allow any, also 0.
+pub fn parse_size(raw: &str) -> Result<u64, RustyRarError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(RustyRarError::InvalidInput(
-            "volume size cannot be empty".to_owned(),
-        ));
+        return Err(RustyRarError::InvalidInput("the size cannot be empty".to_owned()));
     }
 
     let split_idx = trimmed
         .find(|c: char| !c.is_ascii_digit() && c != '.')
         .unwrap_or(trimmed.len());
     let (num_part, unit_part) = trimmed.split_at(split_idx);
-    let num: f64 = num_part.trim().parse().map_err(|_| {
-        RustyRarError::InvalidInput(format!("invalid volume size number: '{trimmed}'"))
-    })?;
-
-    if !num.is_finite() || num <= 0.0 {
-        return Err(RustyRarError::InvalidInput(format!(
-            "volume size must be positive: '{trimmed}'"
-        )));
-    }
+    let num: f64 = num_part
+        .trim()
+        .parse()
+        .map_err(|_| RustyRarError::InvalidInput(format!("invalid size number: '{trimmed}'")))?;
 
     let multiplier: f64 = match unit_part.trim().to_ascii_lowercase().as_str() {
         "" | "b" | "byte" | "bytes" => 1.0,
@@ -71,7 +75,7 @@ pub fn parse_volume_size(raw: &str) -> Result<u64, RustyRarError> {
         "t" | "tb" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
         other => {
             return Err(RustyRarError::InvalidInput(format!(
-                "unknown volume size unit '{other}' in '{trimmed}' (use B, KB, MB, or GB)"
+                "unknown size unit '{other}' in '{trimmed}' (use B, KB, MB, or GB)"
             )));
         }
     };
@@ -79,16 +83,10 @@ pub fn parse_volume_size(raw: &str) -> Result<u64, RustyRarError> {
     let bytes_f = num * multiplier;
     if bytes_f > u64::MAX as f64 {
         return Err(RustyRarError::InvalidInput(format!(
-            "volume size is too large: '{trimmed}'"
+            "the size is too large: '{trimmed}'"
         )));
     }
-    let bytes = bytes_f.round() as u64;
-    if bytes < MIN_VOLUME_SIZE {
-        return Err(RustyRarError::InvalidInput(format!(
-            "volume size must be at least {MIN_VOLUME_SIZE} bytes (4 KB), got {bytes} B"
-        )));
-    }
-    Ok(bytes)
+    Ok(bytes_f.round() as u64)
 }
 
 /// Format a byte count as a compact human-readable label (e.g. `"100 MB"`).
@@ -940,6 +938,8 @@ mod tests {
         assert!(parse_volume_size("0").is_err());
         assert!(parse_volume_size("100B").is_err());
         assert!(parse_volume_size("abc").is_err());
+        assert_eq!(parse_size("0").unwrap(), 0);
+        assert_eq!(parse_size("100B").unwrap(), 100);
     }
 
     #[test]

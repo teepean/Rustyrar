@@ -1,153 +1,240 @@
-use sevenz_rust::lzma::LZMA2Options;
-use sevenz_rust::{
-    AesEncoderOptions, Password, SevenZArchiveEntry, SevenZMethodConfiguration, SevenZReader,
-    SevenZWriter,
+use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
+use sevenz_rust2::{
+    Archive, ArchiveEntry as Entry, ArchiveWriter, BlockDecoder, EncoderConfiguration,
+    EncoderMethod, Error as LibError, NtTime, Password, PreparedBlock, SourceReader, prepare_block,
 };
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
-use std::path::Path;
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
+use crate::RustyRarError;
 use crate::extract_out::{EntryMeta, Extractor};
+use crate::formats::sevenz_plan::{
+    Block, blocks_at_once, check_advanced, physical_memory, plan_blocks, settings,
+};
 use crate::formats::{
-    InputFile, Inputs, ItemKind, WholeEntry, add_symlink, build_listing_from_volumes,
-    collect_input_items, from_windows_time, is_symlink_mode, make_entry, matches_selection,
-    read_link_target,
+    InputFile, InputItem, Inputs, ItemKind, add_symlink, build_listing_from_volumes,
+    collect_input_items, format_unix_timestamp, from_windows_time, is_symlink_mode, make_entry,
+    matches_selection, read_link_target, unix_seconds,
 };
 use crate::model::{
-    ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent, TestSummary,
+    ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent,
+    SevenZAdvanced, SkippedEntry, TestSummary,
 };
 use crate::preview::{build_preview, max_preview_bytes_for_entry};
 use crate::progress::{CancelToken, ProgressTracker, TrackedReader, TrackedWriter};
 use crate::security::normalize_archive_entry_path;
-use crate::volume::{ArchiveSink, MultiVolumeReader, resolve_volume_set};
-use crate::RustyRarError;
+use crate::volume::{ArchiveSink, MultiVolumeReader, VolumeSet, resolve_volume_set};
+
+/// 7-Zip on Unix sets this attribute and puts the mode in the high half.
+const UNIX_MODE: u32 = 0x8000;
+
+// ---- Reading ----
+
+/// An open archive.
+struct Reader<R> {
+    archive: Archive,
+    source: R,
+    password: Password,
+}
+
+fn open(
+    vol_set: &VolumeSet,
+    password: Option<&str>,
+) -> Result<Reader<MultiVolumeReader>, RustyRarError> {
+    let source = MultiVolumeReader::open(vol_set)?;
+    // The header and each decoder may use this much, so that an archive cannot take all of the
+    // memory by naming a huge dictionary.
+    Reader::new(source, password, physical_memory() / 4)
+}
+
+impl<R: Read + Seek> Reader<R> {
+    fn new(
+        mut source: R,
+        password: Option<&str>,
+        memory_limit: u64,
+    ) -> Result<Self, RustyRarError> {
+        let limit_kb = usize::try_from(memory_limit / 1024).unwrap_or(usize::MAX);
+        let password = password.map(Password::from).unwrap_or_else(Password::empty);
+        let archive = Archive::read_with_memory_limit(&mut source, &password, limit_kb)
+            .map_err(|e| map_7z_error(e, !password.is_empty()))?;
+        Ok(Self { archive, source, password })
+    }
+
+    /// Give the entries that `wanted` accepts to `each`, which returns whether to go on. What it
+    /// leaves of the data is skipped. Blocks without a wanted entry are not read.
+    fn for_each(
+        &mut self,
+        cancel: &CancelToken,
+        wanted: impl Fn(&Entry) -> bool,
+        mut each: impl FnMut(&Entry, &mut dyn Read) -> Result<bool, EachError>,
+    ) -> Result<(), RustyRarError> {
+        let Self { archive, source, password } = self;
+        let has_password = !password.is_empty();
+        for index in 0..archive.blocks.len() {
+            cancel.check()?;
+            let block = BlockDecoder::new(1, index, archive, password, source);
+            let count = block.entry_count();
+            let Some(last) = block.entries().iter().rposition(&wanted) else {
+                continue;
+            };
+            // The library takes only its own error type, and with a password it reports every I/O
+            // error as a wrong password. So errors that do not come from reading the archive are
+            // kept here.
+            let mut failed = None;
+            let mut stopped = false;
+            let mut position = 0;
+            let result = block.for_each_entries(&mut |entry, data| {
+                let mut one = || -> Result<bool, EachError> {
+                    cancel.check()?;
+                    if wanted(entry) && !each(entry, data)? {
+                        stopped = true;
+                        return Ok(false);
+                    }
+                    // The rest of the block is not needed. If this is its end, the library
+                    // checks that.
+                    if position >= last && position + 1 < count {
+                        return Ok(false);
+                    }
+                    // The next entry starts where this one ends.
+                    skip(data, cancel)?;
+                    Ok(true)
+                };
+                let go_on = one();
+                position += 1;
+                go_on.map_err(|e| match e {
+                    EachError::Reading(e) => e.into(),
+                    EachError::Other(e) => {
+                        failed = Some(e);
+                        io::Error::other("stopped").into()
+                    }
+                })
+            });
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            result.map_err(|e| map_7z_error(e, has_password))?;
+            if stopped {
+                return Ok(());
+            }
+        }
+        // Folders and empty files.
+        for (entry, block) in archive.files.iter().zip(&archive.stream_map.file_block_index) {
+            if block.is_none() && wanted(entry) {
+                cancel.check()?;
+                match each(entry, &mut io::empty()) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(()),
+                    Err(EachError::Reading(e)) => return Err(e.into()),
+                    Err(EachError::Other(e)) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fail if the name of any entry is unsafe.
+    fn check_names(&self) -> Result<(), RustyRarError> {
+        for entry in &self.archive.files {
+            normalize_archive_entry_path(entry.name())?;
+        }
+        Ok(())
+    }
+}
+
+/// Why the work on an entry failed.
+enum EachError {
+    /// Its data could not be read from the archive.
+    Reading(io::Error),
+    Other(RustyRarError),
+}
+
+impl From<RustyRarError> for EachError {
+    fn from(error: RustyRarError) -> Self {
+        Self::Other(error)
+    }
+}
+
+/// Read to the end. In a solid block that can take a while.
+fn skip(data: &mut dyn Read, cancel: &CancelToken) -> Result<(), EachError> {
+    copy(data, |_| cancel.check())
+}
+
+/// Give all the data to `write` in pieces.
+fn copy(
+    data: &mut dyn Read,
+    mut write: impl FnMut(&[u8]) -> Result<(), RustyRarError>,
+) -> Result<(), EachError> {
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match data.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => write(&buf[..n])?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(EachError::Reading(e)),
+        }
+    }
+}
+
+/// The names of the methods of a block, without the encryption.
+fn method_names(block: &sevenz_rust2::Block) -> String {
+    let names: Vec<_> = block
+        .coders
+        .iter()
+        .map(|coder| coder.encoder_method_id())
+        .filter(|id| *id != EncoderMethod::ID_AES256_SHA256)
+        .map(|id| EncoderMethod::by_id(id).map_or("unknown", |method| method.name()))
+        .collect();
+    format!("7z/{}", names.join("+"))
+}
 
 pub fn list_7z(path: &Path, password: Option<&str>) -> Result<ArchiveListing, RustyRarError> {
     let vol_set = resolve_volume_set(path)?;
-    let pw = password.map(Password::from).unwrap_or_else(Password::empty);
-    let mv = MultiVolumeReader::open(&vol_set)?;
-    let reader = SevenZReader::new(mv, vol_set.total_size, pw)
-        .map_err(|e| map_7z_error(e, password.is_some()))?;
-    let archive_encrypted = reader.archive().folders.iter().any(|fold| {
-        fold.coders
-            .iter()
-            .any(|c| c.decompression_method_id() == [0x06, 0xf1, 0x07, 0x01])
+    let Reader { archive, .. } = open(&vol_set, password)?;
+    let archive_encrypted = archive.blocks.iter().any(|block| {
+        block.coders.iter().any(|c| c.encoder_method_id() == EncoderMethod::ID_AES256_SHA256)
     });
-    let mut entries = Vec::with_capacity(reader.archive().files.len());
+    let methods: Vec<String> = archive.blocks.iter().map(method_names).collect();
+    let mut entries = Vec::with_capacity(archive.files.len());
 
-    for f in &reader.archive().files {
-        if f.name().is_empty() {
+    for (f, block) in archive.files.iter().zip(&archive.stream_map.file_block_index) {
+        let Ok(norm) = normalize_archive_entry_path(f.name()) else {
+            continue;
+        };
+        if norm.is_empty() {
             continue;
         }
-        if let Ok(norm) = normalize_archive_entry_path(f.name()) {
-            if norm.is_empty() {
-                continue;
-            }
-            let modified = if f.has_last_modified_date {
-                Some(format!("{:?}", f.last_modified_date))
-            } else {
-                None
-            };
-            entries.push(make_entry(
-                &norm,
-                f.is_directory(),
-                f.size,
-                None,
-                modified,
-                archive_encrypted && !f.is_directory(),
-                Some("7z/LZMA2".to_owned()),
-                if f.has_crc { Some(f.crc as u32) } else { None },
-            )?);
-        }
+        entries.push(make_entry(
+            &norm,
+            f.is_directory(),
+            f.size,
+            None,
+            modified(f).and_then(|time| format_unix_timestamp(unix_seconds(time))),
+            archive_encrypted && !f.is_directory(),
+            block.map(|block| methods[block].clone()),
+            f.has_crc.then_some(f.crc as u32),
+        )?);
     }
 
     build_listing_from_volumes(&vol_set, ArchiveFormat::SevenZ, entries)
 }
 
-pub fn create_7z(
-    inputs: &[std::path::PathBuf],
-    output_path: &Path,
-    level: CompressionLevel,
-    password: Option<&str>,
-    volume_size: Option<u64>,
-    tracker: &ProgressTracker,
-    cancel: &CancelToken,
-) -> Result<OperationSummary, RustyRarError> {
-    cancel.check()?;
+fn modified(entry: &Entry) -> Option<std::time::SystemTime> {
+    entry
+        .has_last_modified_date
+        .then(|| from_windows_time(entry.last_modified_date().into()))
+        .flatten()
+}
 
-    let Inputs { items, mut total_bytes, mut skipped } =
-        collect_input_items(inputs, output_path)?;
-    // The writer stores what a link to a file points to, and cannot store any other link.
-    for item in &items {
-        if matches!(item.kind, ItemKind::Symlink(_)) {
-            match fs::metadata(&item.disk_path) {
-                Ok(target) if target.is_file() => {
-                    total_bytes = total_bytes.saturating_add(target.len());
-                }
-                _ => {
-                    return Err(RustyRarError::InvalidInput(format!(
-                        "7Z cannot store the link '{}', which does not lead to a file",
-                        item.disk_path.display()
-                    )));
-                }
-            }
-        }
+fn entry_meta(entry: &Entry) -> EntryMeta {
+    let attributes = entry.windows_attributes();
+    EntryMeta {
+        mode: (entry.has_windows_attributes && attributes & UNIX_MODE != 0)
+            .then_some(attributes >> 16),
+        modified: modified(entry),
     }
-    let file_count = items.iter().filter(|i| !i.is_dir()).count() as u64;
-    tracker.set_totals(file_count, total_bytes);
-
-    let sink = ArchiveSink::create(output_path, volume_size)?;
-    let mut writer = SevenZWriter::new(sink).map_err(|e| map_7z_error(e, false))?;
-    // sevenz-rust can read the COPY method but not write it, so `Store` uses the lowest LZMA2
-    // preset instead of failing.
-    let base_method: SevenZMethodConfiguration =
-        LZMA2Options::with_preset(level.sevenz_level()).into();
-
-    if let Some(pw) = password {
-        writer.set_content_methods(vec![
-            AesEncoderOptions::new(Password::from(pw)).into(),
-            base_method,
-        ]);
-    } else {
-        writer.set_content_methods(vec![base_method]);
-    }
-
-    for item in items {
-        cancel.check()?;
-        tracker.set_current_file(&item.archive_path);
-        let entry = SevenZArchiveEntry::from_path(&item.disk_path, item.archive_path.clone());
-        if item.is_dir() {
-            writer
-                .push_archive_entry::<File>(entry, None)
-                .map_err(|e| map_7z_error(e, false))?;
-        } else {
-            let mut input = InputFile::open(&item.disk_path)?;
-            let data = TrackedReader::new(&mut input, tracker, cancel);
-            let pushed = writer.push_archive_entry(entry, Some(data)).map(drop);
-            // The library keeps only the text of an error.
-            if let Some(error) = input.take_error() {
-                return Err(error.into());
-            }
-            pushed.map_err(|e| map_7z_error(e, false))?;
-            input.report_changes(&item.archive_path, &mut skipped)?;
-            tracker.inc_files(1);
-        }
-    }
-
-    let sink = writer.finish()?;
-    let (final_path, volume_count) = sink.commit()?;
-    tracker.finish();
-    let snap = tracker.snapshot();
-    Ok(OperationSummary {
-        output_path: final_path,
-        format: ArchiveFormat::SevenZ,
-        files_processed: snap.files_done,
-        bytes_processed: snap.bytes_done,
-        elapsed_ms: snap.elapsed_ms,
-        average_speed_mb_s: snap.speed_mb_s,
-        volume_count,
-        skipped,
-    })
 }
 
 pub fn extract_7z(
@@ -157,76 +244,39 @@ pub fn extract_7z(
     ex: &Extractor<'_>,
 ) -> Result<(), RustyRarError> {
     let vol_set = resolve_volume_set(archive_path)?;
-    let pw = password.map(Password::from).unwrap_or_else(Password::empty);
-    let mv = MultiVolumeReader::open(&vol_set)?;
-    let mut reader = SevenZReader::new(mv, vol_set.total_size, pw)
-        .map_err(|e| map_7z_error(e, password.is_some()))?;
-
-    let total_files = reader
-        .archive()
-        .files
-        .iter()
-        .filter(|f| !f.is_directory())
-        .count() as u64;
-    let total_bytes: u64 = reader.archive().files.iter().map(|f| f.size).sum();
-    ex.tracker.set_totals(total_files, total_bytes);
-
-    // The library takes only its own error type, and with a password it reports every I/O error as
-    // a wrong password. So errors that do not come from reading the archive are kept here.
-    let mut failed = None;
-    let mut buf = vec![0u8; 64 * 1024];
-    let result = reader.for_each_entries(|entry, r| {
-        let mut keep = |e: RustyRarError| {
-            failed = Some(e);
-            sevenz_rust::Error::other("extraction stopped")
-        };
-        ex.cancel.check().map_err(&mut keep)?;
-        let raw_name = entry.name();
-        let norm = normalize_archive_entry_path(raw_name).map_err(&mut keep)?;
-        let mut data = WholeEntry::new(r, entry.size);
-        if norm.is_empty() || !matches_selection(&norm, selected) {
-            io::copy(&mut data, &mut io::sink())?;
-            return Ok(true);
-        }
-
-        let meta = entry_meta(entry);
-        if entry.is_directory() {
-            ex.dir(raw_name, meta).map_err(&mut keep)?;
-        } else if is_symlink_mode(meta.mode) {
-            let target = read_link_target(&mut data)?;
-            add_symlink(ex, raw_name, target).map_err(&mut keep)?;
-        } else if let Some(mut out) = ex.file(raw_name, meta).map_err(&mut keep)? {
-            loop {
-                let n = data.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                out.write_all(&buf[..n]).map_err(|e| keep(e.into()))?;
-            }
-            out.commit().map_err(&mut keep)?;
-        }
-        // The next entry starts where this one ends, so read what was skipped.
-        io::copy(&mut data, &mut io::sink())?;
-        Ok(true)
-    });
-    match failed {
-        Some(e) => Err(e),
-        None => result.map_err(|e| map_7z_error(e, password.is_some())),
-    }
+    let reader = open(&vol_set, password)?;
+    extract_entries(reader, selected, ex)
 }
 
-fn entry_meta(entry: &SevenZArchiveEntry) -> EntryMeta {
-    // 7-Zip on Unix sets this bit and puts the mode in the high half.
-    const UNIX_MODE: u32 = 0x8000;
-    let attributes = entry.windows_attributes();
-    EntryMeta {
-        mode: (entry.has_windows_attributes && attributes & UNIX_MODE != 0)
-            .then_some(attributes >> 16),
-        modified: entry
-            .has_last_modified_date
-            .then(|| from_windows_time(entry.last_modified_date().to_raw()))
-            .flatten(),
-    }
+fn extract_entries<R: Read + Seek>(
+    mut reader: Reader<R>,
+    selected: &[String],
+    ex: &Extractor<'_>,
+) -> Result<(), RustyRarError> {
+    reader.check_names()?;
+    let wanted = |entry: &Entry| {
+        normalize_archive_entry_path(entry.name())
+            .is_ok_and(|norm| !norm.is_empty() && matches_selection(&norm, selected))
+    };
+    let files = || reader.archive.files.iter().filter(|f| !f.is_directory() && wanted(f));
+    let total_bytes = files().fold(0u64, |sum, f| sum.saturating_add(f.size));
+    ex.tracker.set_totals(files().count() as u64, total_bytes);
+
+    reader.for_each(ex.cancel, wanted, |entry, mut data| {
+        let raw_name = entry.name();
+        let meta = entry_meta(entry);
+        if entry.is_directory() {
+            ex.dir(raw_name, meta)?;
+        } else if is_symlink_mode(meta.mode) {
+            let target = read_link_target(&mut data).map_err(EachError::Reading)?;
+            add_symlink(ex, raw_name, target)?;
+        } else if let Some(mut out) = ex.file(raw_name, meta)? {
+            // The checksum is checked by the read that finds the end.
+            copy(data, |piece| Ok(out.write_all(piece)?))?;
+            out.commit()?;
+        }
+        Ok(true)
+    })
 }
 
 pub fn test_7z(
@@ -237,36 +287,24 @@ pub fn test_7z(
 ) -> Result<TestSummary, RustyRarError> {
     cancel.check()?;
     let vol_set = resolve_volume_set(archive_path)?;
-    let pw = password.map(Password::from).unwrap_or_else(Password::empty);
-    let mv = MultiVolumeReader::open(&vol_set)?;
-    let mut reader = SevenZReader::new(mv, vol_set.total_size, pw)
-        .map_err(|e| map_7z_error(e, password.is_some()))?;
+    let mut reader = open(&vol_set, password)?;
+    reader.check_names()?;
     let mut tested = 0u64;
     let mut bytes = 0u64;
 
-    reader
-        .for_each_entries(|entry, r| {
-            if cancel.is_cancelled() {
-                return Err(sevenz_rust::Error::other("operation cancelled"));
-            }
-            let _ = normalize_archive_entry_path(entry.name())
-                .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
-            tracker.set_current_file(entry.name());
-            if !entry.is_directory() {
-                let mut sink = TrackedWriter::new(io::sink(), tracker, cancel);
-                bytes = bytes.saturating_add(io::copy(r, &mut sink)?);
-                tested += 1;
-                tracker.inc_files(1);
-            }
-            Ok(true)
-        })
-        .map_err(|e| {
-            if cancel.is_cancelled() {
-                RustyRarError::Cancelled
-            } else {
-                map_7z_error(e, password.is_some())
-            }
-        })?;
+    reader.for_each(cancel, |_| true, |entry, data| {
+        tracker.set_current_file(entry.name());
+        if !entry.is_directory() {
+            let mut sink = TrackedWriter::new(io::sink(), tracker, cancel);
+            copy(data, |piece| {
+                bytes = bytes.saturating_add(piece.len() as u64);
+                Ok(sink.write_all(piece)?)
+            })?;
+            tested += 1;
+            tracker.inc_files(1);
+        }
+        Ok(true)
+    })?;
 
     tracker.finish();
     Ok(TestSummary {
@@ -287,47 +325,432 @@ pub fn preview_7z(
     let target_norm = normalize_archive_entry_path(entry_path)?;
     let max_bytes = max_preview_bytes_for_entry(&target_norm);
     let vol_set = resolve_volume_set(archive_path)?;
-    let pw = password.map(Password::from).unwrap_or_else(Password::empty);
-    let mv = MultiVolumeReader::open(&vol_set)?;
-    let mut reader = SevenZReader::new(mv, vol_set.total_size, pw)
-        .map_err(|e| map_7z_error(e, password.is_some()))?;
+    let mut reader = open(&vol_set, password)?;
     let mut found: Option<PreviewContent> = None;
 
-    reader
-        .for_each_entries(|entry, r| {
-            if let Ok(norm) = normalize_archive_entry_path(entry.name()) {
-                if norm == target_norm && !entry.is_directory() {
-                    let mut buf = Vec::new();
-                    r.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
-                    found = Some(build_preview(&norm, &buf, entry.size));
-                    return Ok(false);
-                }
-            }
-            if !entry.is_directory() {
-                io::copy(r, &mut io::sink())?;
-            }
-            Ok(true)
-        })
-        .map_err(|e| map_7z_error(e, password.is_some()))?;
+    let wanted = |entry: &Entry| {
+        !entry.is_directory()
+            && normalize_archive_entry_path(entry.name()).is_ok_and(|norm| norm == target_norm)
+    };
+    reader.for_each(&CancelToken::new(), wanted, |entry, data| {
+        let mut buf = Vec::new();
+        data.take((max_bytes + 1) as u64).read_to_end(&mut buf).map_err(EachError::Reading)?;
+        found = Some(build_preview(&target_norm, &buf, entry.size));
+        Ok(false)
+    })?;
 
     found.ok_or_else(|| RustyRarError::EntryNotFound(entry_path.to_owned()))
 }
 
-fn map_7z_error(err: sevenz_rust::Error, has_password: bool) -> RustyRarError {
-    let msg = err.to_string();
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("password") || lower.contains("maybe bad password") {
-        if has_password {
+fn map_7z_error(err: LibError, has_password: bool) -> RustyRarError {
+    match err {
+        LibError::PasswordRequired | LibError::MaybeBadPassword(_) if has_password => {
             RustyRarError::InvalidPassword
-        } else {
+        }
+        LibError::PasswordRequired | LibError::MaybeBadPassword(_) => {
             RustyRarError::PasswordRequired
         }
-    } else if lower.contains("unsafe") || lower.contains("traversal") {
-        RustyRarError::UnsafePath {
-            entry: String::new(),
-            reason: msg,
+        LibError::MaxMemLimited { max_kb, actaul_kb } => RustyRarError::SevenZ(format!(
+            "the archive needs {} MiB of memory to open, more than the {} MiB it may use on this \
+             computer",
+            actaul_kb.div_ceil(1024),
+            max_kb / 1024
+        )),
+        LibError::UnsupportedCompressionMethod(method) => {
+            RustyRarError::SevenZ(format!("the compression method {method} is not supported"))
         }
-    } else {
-        RustyRarError::SevenZ(msg)
+        err => RustyRarError::SevenZ(err.to_string()),
+    }
+}
+
+// ---- Creating ----
+
+pub fn create_7z(
+    inputs: &[PathBuf],
+    output_path: &Path,
+    level: CompressionLevel,
+    advanced: Option<&SevenZAdvanced>,
+    password: Option<&str>,
+    threads: usize,
+    volume_size: Option<u64>,
+    tracker: &ProgressTracker,
+    cancel: &CancelToken,
+) -> Result<OperationSummary, RustyRarError> {
+    cancel.check()?;
+    if let Some(advanced) = advanced {
+        check_advanced(level, advanced)?;
+    }
+
+    let Inputs { items, total_bytes, skipped } = collect_input_items(inputs, output_path)?;
+    let file_count = items.iter().filter(|i| !i.is_dir()).count() as u64;
+    tracker.set_totals(file_count, total_bytes);
+
+    let settings = settings(level, advanced, total_bytes);
+    let encryption = password.map(|pw| AesEncoderOptions::new(Password::from(pw)));
+    let methods = |x86_filter: bool| {
+        let mut methods: Vec<EncoderConfiguration> = Vec::new();
+        if let Some(options) = &encryption {
+            methods.push(options.clone().into());
+        }
+        if level == CompressionLevel::Store {
+            methods.push(EncoderMethod::COPY.into());
+            return methods;
+        }
+        let mut lzma = Lzma2Options::from_level(level.sevenz_level());
+        lzma.set_dictionary_size(settings.dictionary_size);
+        lzma.set_nice_len(settings.word_size);
+        methods.push(lzma.into());
+        if x86_filter {
+            methods.push(EncoderMethod::BCJ_X86_FILTER.into());
+        }
+        methods
+    };
+
+    let sink = CancelSink { inner: ArchiveSink::create(output_path, volume_size)?, cancel };
+    let mut writer = ArchiveWriter::new(sink).map_err(|e| map_7z_error(e, false))?;
+    // Also for the header, if there is no block.
+    writer.set_content_methods(methods(false));
+    writer.set_encrypt_header(settings.encrypt_names);
+
+    let mut packed = Vec::new();
+    for item in items {
+        cancel.check()?;
+        let is_empty = match item.kind {
+            ItemKind::Dir => true,
+            ItemKind::Symlink(_) => false,
+            // It may have been written to since it was found.
+            ItemKind::File => item.size == 0 && InputFile::open(&item.disk_path)?.size() == 0,
+        };
+        if !is_empty {
+            packed.push(item);
+            continue;
+        }
+        tracker.set_current_file(&item.archive_path);
+        writer
+            .push_archive_entry::<File>(archive_entry(&item), None)
+            .map_err(|e| map_7z_error(e, false))?;
+        if !item.is_dir() {
+            tracker.inc_files(1);
+        }
+    }
+
+    let job = Job {
+        tracker,
+        cancel,
+        skipped: Mutex::new(skipped),
+        stopped: AtomicBool::new(false),
+        error: Mutex::new(None),
+    };
+    let blocks = plan_blocks(packed, settings.solid_block_size);
+    let threads = thread_count(threads, level);
+    let mut rest = blocks.as_slice();
+    while !rest.is_empty() {
+        cancel.check()?;
+        let sizes = rest.iter().map(Block::size);
+        let count = blocks_at_once(sizes, threads, settings.dictionary_size, physical_memory());
+        let (now, later) = rest.split_at(count);
+        rest = later;
+        let result = match now {
+            [block] => {
+                writer.set_content_methods(methods(block.x86_filter));
+                let (entries, sources) = job.open(block);
+                writer.push_archive_entries(entries, sources).map(drop)
+            }
+            _ => job.compress(now, &methods).and_then(|done| {
+                done.into_iter().try_for_each(|block| writer.push_prepared_block(block).map(drop))
+            }),
+        };
+        job.take_error()?;
+        result.map_err(|e| map_7z_error(e, false))?;
+    }
+
+    let sink = writer.finish()?;
+    let (final_path, volume_count) = sink.inner.commit()?;
+    tracker.finish();
+    let snap = tracker.snapshot();
+    Ok(OperationSummary {
+        output_path: final_path,
+        format: ArchiveFormat::SevenZ,
+        files_processed: snap.files_done,
+        bytes_processed: snap.bytes_done,
+        elapsed_ms: snap.elapsed_ms,
+        average_speed_mb_s: snap.speed_mb_s,
+        volume_count,
+        skipped: job.skipped.into_inner().unwrap_or_else(|e| e.into_inner()),
+    })
+}
+
+/// How many blocks to compress at the same time, if there is enough memory.
+fn thread_count(requested: usize, level: CompressionLevel) -> usize {
+    let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+    match (level, requested) {
+        // Only reads and writes.
+        (CompressionLevel::Store, _) => 1,
+        (CompressionLevel::Ultra, 0) => 1,
+        (_, 0) => available,
+        (_, n) => n.min(available),
+    }
+}
+
+/// The entry with its details, but without its data.
+fn archive_entry(item: &InputItem) -> Entry {
+    let name = item.archive_path.clone();
+    let mut entry = match item.kind {
+        // This would follow the link.
+        ItemKind::Symlink(_) => Entry::new_file(&name),
+        // It adds the dates of creation and of the last access.
+        _ => Entry::from_path(&item.disk_path, name),
+    };
+    entry.is_directory = item.is_dir();
+    entry.has_stream = !item.is_dir();
+    let modified = item.modified.and_then(|time| NtTime::try_from(time).ok());
+    entry.has_last_modified_date = modified.is_some();
+    entry.last_modified_date = modified.unwrap_or_default();
+    if let Some(mode) = item.mode {
+        // The attributes for a folder and for any other file.
+        let kind = if item.is_dir() { 0x10 } else { 0x20 };
+        entry.has_windows_attributes = true;
+        entry.windows_attributes = kind | UNIX_MODE | mode << 16;
+    }
+    entry
+}
+
+/// What the threads that compress blocks share.
+struct Job<'a> {
+    tracker: &'a ProgressTracker,
+    cancel: &'a CancelToken,
+    skipped: Mutex<Vec<SkippedEntry>>,
+    /// Set by the first error, to stop the other threads.
+    stopped: AtomicBool,
+    /// The first error. The library would keep only its text.
+    error: Mutex<Option<RustyRarError>>,
+}
+
+impl Job<'_> {
+    /// The entries of the block and where to read them.
+    fn open<'j>(&'j self, block: &'j Block) -> (Vec<Entry>, Vec<SourceReader<BlockFile<'j>>>) {
+        let entries = block.items.iter().map(archive_entry).collect();
+        let sources = block
+            .items
+            .iter()
+            .map(|item| BlockFile { job: self, item, state: FileState::New }.into())
+            .collect();
+        (entries, sources)
+    }
+
+    /// Compress each block on a thread of its own.
+    fn compress(
+        &self,
+        blocks: &[Block],
+        methods: &(dyn Fn(bool) -> Vec<EncoderConfiguration> + Sync),
+    ) -> Result<Vec<PreparedBlock>, LibError> {
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = blocks
+                .iter()
+                .map(|block| {
+                    scope.spawn(|| {
+                        let (entries, sources) = self.open(block);
+                        let methods = Arc::new(methods(block.x86_filter));
+                        let done = prepare_block(methods, entries, sources);
+                        if done.is_err() {
+                            self.stopped.store(true, Ordering::Relaxed);
+                        }
+                        done
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+                .collect()
+        })
+    }
+
+    fn fail(&self, error: RustyRarError) -> io::Error {
+        self.stopped.store(true, Ordering::Relaxed);
+        self.error.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(error);
+        io::Error::other("stopped")
+    }
+
+    fn take_error(&self) -> Result<(), RustyRarError> {
+        match self.error.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The content of one file or link in a block. The file is open only while it is read, as a block
+/// can have more files than a process may open.
+struct BlockFile<'j> {
+    job: &'j Job<'j>,
+    item: &'j InputItem,
+    state: FileState,
+}
+
+enum FileState {
+    New,
+    File(BufReader<InputFile>),
+    Link(io::Cursor<Vec<u8>>),
+    Done,
+}
+
+impl BlockFile<'_> {
+    fn start(&self) -> Result<FileState, RustyRarError> {
+        self.job.tracker.set_current_file(&self.item.archive_path);
+        let ItemKind::Symlink(target) = &self.item.kind else {
+            let input = InputFile::open(&self.item.disk_path)?;
+            return Ok(FileState::File(BufReader::with_capacity(64 * 1024, input)));
+        };
+        let target = target.to_str().ok_or_else(|| {
+            RustyRarError::InvalidInput(format!(
+                "the target of the link '{}' is not valid UTF-8",
+                self.item.disk_path.display()
+            ))
+        })?;
+        Ok(FileState::Link(io::Cursor::new(target.as_bytes().to_vec())))
+    }
+
+    fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, RustyRarError> {
+        let Job { tracker, cancel, .. } = *self.job;
+        if matches!(self.state, FileState::New) {
+            cancel.check()?;
+            self.state = self.start()?;
+        }
+        let n = match &mut self.state {
+            FileState::File(input) => loop {
+                match TrackedReader::new(&mut *input, tracker, cancel).read(buf) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    result => break result?,
+                }
+            },
+            FileState::Link(target) => target.read(buf)?,
+            FileState::New | FileState::Done => return Ok(0),
+        };
+        if n == 0 {
+            if let FileState::File(input) = &self.state {
+                let mut skipped = self.job.skipped.lock().unwrap_or_else(|e| e.into_inner());
+                input.get_ref().report_changes(&self.item.archive_path, &mut skipped)?;
+            }
+            self.state = FileState::Done;
+            tracker.inc_files(1);
+        }
+        Ok(n)
+    }
+}
+
+impl Read for BlockFile<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.job.stopped.load(Ordering::Relaxed) {
+            return Err(io::Error::other("stopped"));
+        }
+        self.read_some(buf).map_err(|e| self.job.fail(e))
+    }
+}
+
+/// Finished blocks are large and written at once, so this makes sure that a cancel is noticed.
+struct CancelSink<'a> {
+    inner: ArchiveSink,
+    cancel: &'a CancelToken,
+}
+
+impl Write for CancelSink<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.cancel.check().map_err(io::Error::other)?;
+        self.inner.write(&buf[..buf.len().min(1024 * 1024)])
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl Seek for CancelSink<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// The archive of one file with 5 bytes, which names a dictionary of 4 GiB and a size of `size`
+    /// bytes. The header is not compressed.
+    fn hostile_archive(size: u64) -> Vec<u8> {
+        let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        let entry = Entry::new_file("a");
+        writer.push_archive_entry(entry, Some(&b"hello"[..])).unwrap();
+        let mut bytes = writer.finish().unwrap().into_inner();
+        let number = |bytes: &[u8], at: usize| {
+            u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize
+        };
+        let header = bytes.split_off(32 + number(&bytes, 12));
+        // The method LZMA2 with one byte of properties, and then the list of sizes.
+        let at = header.windows(3).position(|w| w == [0x21, 0x21, 1]).unwrap();
+        let sizes = at + header[at..].iter().position(|b| *b == 0x0c).unwrap();
+        assert_eq!(header[sizes + 1], 5);
+        let mut changed = header[..=sizes].to_vec();
+        changed[at + 3] = 40;
+        changed.push(0xff);
+        changed.extend(size.to_le_bytes());
+        changed.extend(&header[sizes + 2..]);
+
+        bytes[20..28].copy_from_slice(&(changed.len() as u64).to_le_bytes());
+        bytes[28..32].copy_from_slice(&crc32fast::hash(&changed).to_le_bytes());
+        let crc = crc32fast::hash(&bytes[12..32]);
+        bytes[8..12].copy_from_slice(&crc.to_le_bytes());
+        bytes.extend(changed);
+        bytes
+    }
+
+    fn extract(archive: Vec<u8>, memory_limit: u64) -> (Result<(), RustyRarError>, bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        let (tracker, cancel) = (ProgressTracker::noop("extract"), CancelToken::new());
+        let ex = Extractor::new(&dest, true, None, &tracker, &cancel).unwrap();
+        let reader = Reader::new(Cursor::new(archive), None, memory_limit).unwrap();
+        let result = extract_entries(reader, &[], &ex);
+        drop(ex);
+        (result, dest.exists())
+    }
+
+    #[test]
+    fn a_huge_dictionary_is_a_clear_error() {
+        let (result, left) = extract(hostile_archive(1 << 40), 1 << 30);
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("needs 4097 MiB of memory"), "{message}");
+        assert!(!left);
+    }
+
+    #[test]
+    fn a_false_size_is_an_error() {
+        // The dictionary is never larger than the data is said to be.
+        for size in [6, 1 << 20] {
+            let (result, left) = extract(hostile_archive(size), 1 << 30);
+            assert!(result.is_err(), "{size}");
+            assert!(!left, "{size}");
+        }
+        extract(hostile_archive(5), 1 << 30).0.unwrap();
+    }
+
+    #[test]
+    fn skipping_stops_on_cancel() {
+        /// Has no end, and cancels after some reads.
+        struct Endless(CancelToken, u32);
+        impl Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.1 += 1;
+                if self.1 == 3 {
+                    self.0.cancel();
+                }
+                assert!(self.1 < 10, "went on");
+                Ok(buf.len())
+            }
+        }
+        let cancel = CancelToken::new();
+        let result = skip(&mut Endless(cancel.clone(), 0), &cancel);
+        assert!(matches!(result, Err(EachError::Other(RustyRarError::Cancelled))));
     }
 }

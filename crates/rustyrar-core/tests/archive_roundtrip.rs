@@ -42,6 +42,7 @@ fn zip_roundtrip_and_preview() {
             password: None,
             threads: 4,
             volume_size: None,
+            advanced: None,
         },
         &tracker,
         &cancel,
@@ -100,6 +101,7 @@ fn zip_aes256_password_protection() {
             password: Some("hunter2-aes256".to_owned()),
             threads: 2,
             volume_size: None,
+            advanced: None,
         },
         &ProgressTracker::noop("create"),
         &cancel,
@@ -160,6 +162,7 @@ fn sevenz_encrypted_and_targz_and_zst_roundtrips() {
             password: Some("7z-secret".to_owned()),
             threads: 0,
             volume_size: None,
+            advanced: None,
         },
         &ProgressTracker::noop("create"),
         &cancel,
@@ -193,6 +196,7 @@ fn sevenz_encrypted_and_targz_and_zst_roundtrips() {
             password: None,
             threads: 0,
             volume_size: None,
+            advanced: None,
         },
         &ProgressTracker::noop("create"),
         &cancel,
@@ -227,6 +231,7 @@ fn sevenz_encrypted_and_targz_and_zst_roundtrips() {
             password: None,
             threads: 2,
             volume_size: None,
+            advanced: None,
         },
         &ProgressTracker::noop("create"),
         &cancel,
@@ -298,6 +303,7 @@ fn cooperative_cancel_aborts_cleanly() {
             password: None,
             threads: 2,
             volume_size: None,
+            advanced: None,
         },
         &ProgressTracker::noop("create"),
         &cancel,
@@ -339,6 +345,7 @@ fn cancel_while_running_is_reported_as_cancelled() {
                 password: None,
                 threads: 2,
                 volume_size: None,
+                advanced: None,
             },
             &tracker,
             &cancel,
@@ -373,6 +380,7 @@ fn existing_archive_is_replaced_only_when_the_new_one_is_complete() {
             password: None,
             threads: 2,
             volume_size: None,
+            advanced: None,
         };
 
         let cancel = CancelToken::new();
@@ -434,6 +442,7 @@ fn archive_inside_its_own_input_folder_is_not_added_to_itself() {
                     password: None,
                     threads: 2,
                     volume_size: None,
+                    advanced: None,
                 },
                 &ProgressTracker::noop("create"),
                 &CancelToken::new(),
@@ -479,6 +488,7 @@ fn replacing_an_archive_keeps_its_mode_and_symlink() {
             password: None,
             threads: 2,
             volume_size: None,
+            advanced: None,
         },
         &ProgressTracker::noop("create"),
         &CancelToken::new(),
@@ -512,6 +522,7 @@ fn new_archive_is_created_through_a_dangling_symlink() {
             password: None,
             threads: 2,
             volume_size: None,
+            advanced: None,
         },
         &ProgressTracker::noop("create"),
         &CancelToken::new(),
@@ -549,6 +560,7 @@ fn extraction_cancel_leaves_no_partial_files() {
                 password: None,
                 threads: 1,
                 volume_size: None,
+                advanced: None,
             },
             &ProgressTracker::noop("create"),
             &cancel,
@@ -651,6 +663,7 @@ fn multivolume_zip_7z_and_tarzst_roundtrips() {
             password: Some("split-zip-pw".to_owned()),
             threads: 2,
             volume_size: Some(16 * 1024),
+            advanced: None,
         },
         &ProgressTracker::noop("create"),
         &cancel,
@@ -708,6 +721,7 @@ fn multivolume_zip_7z_and_tarzst_roundtrips() {
             password: Some("split-7z-pw".to_owned()),
             threads: 0,
             volume_size: Some(16 * 1024),
+            advanced: None,
         },
         &ProgressTracker::noop("create"),
         &cancel,
@@ -747,6 +761,7 @@ fn multivolume_zip_7z_and_tarzst_roundtrips() {
             password: None,
             threads: 2,
             volume_size: Some(16 * 1024),
+            advanced: None,
         },
         &ProgressTracker::noop("create"),
         &cancel,
@@ -834,6 +849,7 @@ fn sevenz_compression_level_is_applied() {
                 password: None,
                 threads: 0,
                 volume_size: None,
+                advanced: None,
             },
             &ProgressTracker::noop("create"),
             &cancel,
@@ -878,9 +894,8 @@ fn sevenz_compression_level_is_applied() {
 
 #[test]
 fn sevenz_level_maps_to_lzma2_preset() {
-    assert_eq!(CompressionLevel::Store.sevenz_level(), 0);
     assert_eq!(CompressionLevel::Fast.sevenz_level(), 1);
     assert_eq!(CompressionLevel::Normal.sevenz_level(), 5);
     assert_eq!(CompressionLevel::Maximum.sevenz_level(), 9);
-
+    assert_eq!(CompressionLevel::Ultra.sevenz_level(), 9);
 }

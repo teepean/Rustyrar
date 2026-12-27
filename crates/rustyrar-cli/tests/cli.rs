@@ -1,0 +1,60 @@
+//! The command-line tool: its 7Z settings, and what it says about skipped entries.
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+fn run(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rustyrar")).args(args).current_dir(dir).output().unwrap()
+}
+
+/// The error output of a command that has to succeed.
+fn stderr(dir: &Path, args: &[&str]) -> String {
+    let out = run(dir, args);
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    String::from_utf8(out.stderr).unwrap()
+}
+
+#[test]
+fn skipped_entries_are_printed() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("src")).unwrap();
+    fs::write(dir.join("src/a"), "a").unwrap();
+    symlink("../../secret", dir.join("src/outside")).unwrap();
+    let made = Command::new("mkfifo").arg(dir.join("src/pipe")).status().unwrap();
+    assert!(made.success());
+
+    let printed = stderr(dir, &["create", "t.7z", "src"]);
+    assert!(printed.contains("\nnote: src/pipe: not a regular file\n"), "{printed}");
+    let printed = stderr(dir, &["extract", "t.7z", "-o", "out"]);
+    assert!(printed.contains("\nnote: src/outside: "), "{printed}");
+}
+
+#[test]
+fn settings_for_7z_are_used() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("name.txt"), "text ".repeat(1000)).unwrap();
+    let settings = ["--dictionary", "1M", "--word", "64", "--solid-block", "0"];
+    let create = ["create", "t.7z", "name.txt", "--level", "ultra", "-p", "pw"];
+    stderr(dir, &[&create[..], &settings, &["--no-encrypt-names"]].concat());
+    let listed = String::from_utf8(run(dir, &["list", "t.7z"]).stdout).unwrap();
+    assert!(listed.contains("name.txt"), "{listed}");
+    stderr(dir, &create);
+    assert!(!run(dir, &["list", "t.7z"]).status.success());
+
+    for (args, name) in [
+        (["create", "u.7z", "name.txt", "--dictionary", "1"], "dictionary size"),
+        (["create", "u.7z", "name.txt", "--dictionary", "8G"], "dictionary size"),
+        (["create", "u.7z", "name.txt", "--word", "500"], "word size"),
+        (["create", "u.zip", "name.txt", "--word", "64"], "only for 7z"),
+    ] {
+        let out = run(dir, &args);
+        let printed = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success() && printed.contains(name), "{args:?}: {printed}");
+    }
+}

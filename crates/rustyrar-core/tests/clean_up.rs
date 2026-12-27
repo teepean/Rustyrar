@@ -99,6 +99,7 @@ impl Fixture {
                 password: None,
                 threads: 1,
                 volume_size: None,
+                advanced: None,
             },
             &ProgressTracker::noop("create"),
             &CancelToken::new(),

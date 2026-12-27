@@ -1,8 +1,9 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use rustyrar_core::{
     ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, ExtractOptions, ExtractTarget,
-    ProgressTracker, create_archive, detect_by_extension, extract_archive, list_archive,
-    parse_volume_size, preview_entry, test_archive, zip_bomb_ratio,
+    ProgressTracker, RustyRarError, SevenZAdvanced, SkippedEntry, create_archive, detect_by_extension,
+    extract_archive, list_archive, parse_size, parse_volume_size, preview_entry, sevenz_defaults,
+    test_archive, zip_bomb_ratio,
 };
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -55,6 +56,8 @@ enum CliLevel {
     Fast,
     Normal,
     Maximum,
+    /// The smallest 7z archive, slower and with more memory
+    Ultra,
 }
 
 impl From<CliLevel> for CompressionLevel {
@@ -64,7 +67,58 @@ impl From<CliLevel> for CompressionLevel {
             CliLevel::Fast => CompressionLevel::Fast,
             CliLevel::Normal => CompressionLevel::Normal,
             CliLevel::Maximum => CompressionLevel::Maximum,
+            CliLevel::Ultra => CompressionLevel::Ultra,
         }
+    }
+}
+
+/// Settings for 7z. What is not given comes from the level.
+#[derive(clap::Args)]
+struct AdvancedArgs {
+    /// 7z only: dictionary size, from 64K to 768M
+    #[arg(long, value_name = "SIZE")]
+    dictionary: Option<String>,
+    /// 7z only: word size, from 8 to 273
+    #[arg(long, value_name = "LENGTH")]
+    word: Option<u32>,
+    /// 7z only: how much is compressed together (e.g. 256M); 0 compresses every file on its own
+    #[arg(long, value_name = "SIZE")]
+    solid_block: Option<String>,
+    /// 7z only: leave the file names readable when a password is set
+    #[arg(long)]
+    no_encrypt_names: bool,
+}
+
+impl AdvancedArgs {
+    /// `None` if no setting is given.
+    fn settings(
+        &self,
+        format: ArchiveFormat,
+        level: CompressionLevel,
+    ) -> Result<Option<SevenZAdvanced>, RustyRarError> {
+        let Self { dictionary, word, solid_block, no_encrypt_names } = self;
+        if dictionary.is_none() && word.is_none() && solid_block.is_none() && !no_encrypt_names {
+            return Ok(None);
+        }
+        if format != ArchiveFormat::SevenZ {
+            return Err(RustyRarError::InvalidInput(
+                "--dictionary, --word, --solid-block and --no-encrypt-names are only for 7z"
+                    .to_owned(),
+            ));
+        }
+        // The dictionary is limited to the size of the files later.
+        let mut settings = sevenz_defaults(level, u64::MAX);
+        if let Some(raw) = dictionary {
+            settings.dictionary_size = u32::try_from(parse_size(raw)?).unwrap_or(u32::MAX);
+        }
+        if let Some(word) = word {
+            settings.word_size = *word;
+        }
+        if let Some(raw) = solid_block {
+            settings.solid_block_size = parse_size(raw)?;
+        }
+        settings.encrypt_names = !no_encrypt_names;
+        Ok(Some(settings))
     }
 }
 
@@ -94,6 +148,8 @@ enum Commands {
         /// Split archive into fixed-size volumes (e.g. 10M, 100MB, 700M, 4G) producing .001, .002, ...
         #[arg(short = 'v', long = "split", value_name = "SIZE")]
         split: Option<String>,
+        #[command(flatten)]
+        advanced: AdvancedArgs,
     },
     /// Extract an archive (.zip, .rar, .7z, .tar, .tar.gz, .gz, .zst, or multi-volume .001 / .part1.rar)
     Extract {
@@ -197,6 +253,7 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
             password,
             threads,
             split,
+            advanced,
         } => {
             let resolved_fmt = match format {
                 Some(f) => f.into(),
@@ -206,6 +263,7 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
                 Some(raw) => Some(parse_volume_size(raw)?),
                 None => None,
             };
+            let advanced = advanced.settings(resolved_fmt, level.into())?;
             let tracker = make_cli_tracker("create");
             let opts = CreateOptions {
                 inputs,
@@ -215,9 +273,11 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
                 password,
                 threads,
                 volume_size,
+                advanced,
             };
             let summary = create_archive(&opts, &tracker, cancel)?;
             eprintln!();
+            print_skipped(&summary.skipped);
             let vol_note = if summary.volume_count > 1 {
                 format!(" [{} volumes]", summary.volume_count)
             } else {
@@ -275,6 +335,7 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
             };
             let summary = extract_archive(&opts, threads, &tracker, cancel)?;
             eprintln!();
+            print_skipped(&summary.skipped);
             println!(
                 "Extracted to {} ({}) — {} files ({}) in {} ms ({:.2} MB/s)",
                 summary.output_path.display(),
@@ -327,6 +388,13 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
         }
     };
     Ok(())
+}
+
+/// Entries that were skipped or altered are no failure, but the user has to know.
+fn print_skipped(skipped: &[SkippedEntry]) {
+    for entry in skipped {
+        eprintln!("note: {}: {}", entry.path, entry.reason);
+    }
 }
 
 fn make_cli_tracker(op: &str) -> ProgressTracker {

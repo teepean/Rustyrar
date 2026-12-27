@@ -1,5 +1,6 @@
 pub mod rar_fmt;
 pub mod sevenz_fmt;
+pub mod sevenz_plan;
 pub mod tar_fmt;
 pub mod zip_fmt;
 pub mod zstd_fmt;
@@ -98,8 +99,6 @@ pub(crate) struct InputFile {
     path: PathBuf,
     size: u64,
     modified: Option<SystemTime>,
-    /// The first error, for the libraries that pass errors on as text.
-    error: Option<(io::ErrorKind, String)>,
 }
 
 impl InputFile {
@@ -124,7 +123,6 @@ impl InputFile {
             path: path.to_path_buf(),
             size: meta.len(),
             modified: meta.modified().ok(),
-            error: None,
         })
     }
 
@@ -135,10 +133,6 @@ impl InputFile {
 
     pub fn metadata(&self) -> io::Result<fs::Metadata> {
         self.data.get_ref().metadata().map_err(|e| input_error(&self.path, e))
-    }
-
-    pub fn take_error(&mut self) -> Option<io::Error> {
-        self.error.take().map(|(kind, message)| io::Error::new(kind, message))
     }
 
     /// Call after reading. Reports the entry `name` if the file was written to meanwhile.
@@ -164,13 +158,7 @@ impl Read for InputFile {
             )),
             result => result,
         };
-        result.map_err(|error| {
-            let error = input_error(&self.path, error);
-            if error.kind() != io::ErrorKind::Interrupted {
-                self.error.get_or_insert((error.kind(), error.to_string()));
-            }
-            error
-        })
+        result.map_err(|error| input_error(&self.path, error))
     }
 }
 
@@ -352,6 +340,17 @@ pub fn collect_input_items(
             let meta = entry.metadata().map_err(|e| RustyRarError::Io(e.into()))?;
             found.add(entry.path(), relative, &meta)?;
         }
+    }
+
+    if found.items.is_empty() {
+        let mut message = "there is nothing to store".to_owned();
+        if let Some(first) = found.skipped.first() {
+            message += &format!(": '{}' was left out, {}", first.path, first.reason);
+            if found.skipped.len() > 1 {
+                message += &format!(", and {} more", found.skipped.len() - 1);
+            }
+        }
+        return Err(RustyRarError::InvalidInput(message));
     }
 
     Ok(Inputs {
@@ -572,7 +571,6 @@ mod tests {
         fs::write(&path, [1; 10]).unwrap();
         let error = read(&mut input).0.unwrap_err();
         assert!(error.to_string().contains("became shorter"), "{error}");
-        assert_eq!(input.take_error().unwrap().to_string(), error.to_string());
     }
 
     #[test]

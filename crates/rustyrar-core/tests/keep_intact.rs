@@ -91,6 +91,7 @@ impl Fixture {
                 password: password.map(str::to_owned),
                 threads: 1,
                 volume_size: None,
+                advanced: None,
             },
             &ProgressTracker::noop("create"),
             &CancelToken::new(),
@@ -196,12 +197,14 @@ fn create_opts(
         password: password.map(str::to_owned),
         threads: 2,
         volume_size: None,
+        advanced: None,
     }
 }
 
 /// The formats that store permissions, dates and links.
-const DETAIL_FORMATS: [ArchiveFormat; 4] = [
+const DETAIL_FORMATS: [ArchiveFormat; 5] = [
     ArchiveFormat::Zip,
+    ArchiveFormat::SevenZ,
     ArchiveFormat::Tar,
     ArchiveFormat::TarGz,
     ArchiveFormat::TarZst,
@@ -315,6 +318,7 @@ fn created_archives_keep_details() {
     for (format, password) in [
         (ArchiveFormat::Zip, None),
         (ArchiveFormat::Zip, Some("pw")),
+        (ArchiveFormat::SevenZ, Some("pw")),
         (ArchiveFormat::Tar, None),
         (ArchiveFormat::TarGz, None),
         (ArchiveFormat::TarZst, None),
@@ -381,7 +385,7 @@ fn folder_link_is_stored_as_a_link() {
     for (format, password) in DETAIL_FORMATS
         .map(|format| (format, None))
         .into_iter()
-        .chain([(ArchiveFormat::Zip, Some("pw"))])
+        .chain([(ArchiveFormat::Zip, Some("pw")), (ArchiveFormat::SevenZ, Some("pw"))])
     {
         let fx = Fixture::new();
         let src = fx.path("src");
@@ -423,7 +427,7 @@ fn folder_link_is_stored_as_a_link() {
                 let mut target = String::new();
                 io::Read::read_to_string(&mut entry, &mut target).unwrap();
                 assert_eq!(target, "../../secret");
-            } else {
+            } else if password.is_none() {
                 let dest = fx.path("system");
                 system_extract(&archive, format, &dest);
                 let target = fs::read_link(dest.join("src/outside")).unwrap();
@@ -456,7 +460,7 @@ fn ds_store_is_left_out() {
     }
     fs::create_dir(fx.path("picked")).unwrap();
     let picked = fx.write("picked/.DS_Store", b"x");
-    for format in DETAIL_FORMATS.into_iter().chain([ArchiveFormat::SevenZ]) {
+    for format in DETAIL_FORMATS {
         let name = format!("t.{}", format.extension());
         let inputs = [src.clone(), picked.clone()];
         let archive = fx.pack_own(&name, format, &inputs, None).unwrap();
@@ -475,7 +479,7 @@ fn unreadable_input_names_the_file_and_keeps_the_old_archive() {
     let large = 17 * 1024 * 1024;
     for (format, len) in DETAIL_FORMATS
         .into_iter()
-        .chain([ArchiveFormat::SevenZ, ArchiveFormat::Gz, ArchiveFormat::Zst])
+        .chain([ArchiveFormat::Gz, ArchiveFormat::Zst])
         .map(|format| (format, 3))
         .chain([(ArchiveFormat::Zip, large)])
     {
@@ -555,7 +559,9 @@ fn create_while(
     fs::create_dir(fx.path("dest")).unwrap();
     let output = fx.write(&format!("dest/a.bin.{}", format.extension()), b"old");
     let (tracker, at) = act_mid_entry(move || act(&a, &b));
-    let opts = create_opts(&output, format, &inputs, None);
+    let mut opts = create_opts(&output, format, &inputs, None);
+    // With more, 7Z would read both files at the same time.
+    opts.threads = 1;
     let result = create_archive(&opts, &tracker, &CancelToken::new());
     assert!(at.load(Ordering::SeqCst) > 0, "{format:?}: nothing was done to the files");
     Created { fx, output, result }
@@ -664,6 +670,24 @@ fn a_pipe_as_the_only_input_is_an_error() {
         let message = create_in_time(opts).expect_err(&format!("{format:?}")).to_string();
         assert!(message.contains("pipe' is not a regular file"), "{format:?}: {message}");
         assert!(!output.exists(), "{format:?}");
+    }
+}
+
+#[test]
+fn an_archive_of_nothing_is_an_error() {
+    for format in CREATE_FORMATS {
+        let fx = Fixture::new();
+        make_pipe(&fx.path("one"));
+        make_pipe(&fx.path("two"));
+        let output = fx.write("t", b"old");
+        let opts = create_opts(&output, format, &[fx.path("one"), fx.path("two")], None);
+        let res = create_in_time(opts);
+        assert!(matches!(res, Err(RustyRarError::InvalidInput(_))), "{format:?}: {res:?}");
+        if !matches!(format, ArchiveFormat::Gz | ArchiveFormat::Zst) {
+            let message = res.unwrap_err().to_string();
+            assert!(message.contains("nothing to store: 'one'"), "{format:?}: {message}");
+        }
+        assert_eq!(fs::read(&output).unwrap(), b"old", "{format:?}");
     }
 }
 
@@ -814,7 +838,8 @@ fn dates_that_do_not_fit_are_clamped() {
         let archive = fx.pack_own(&name, format, &inputs, None).unwrap();
         fx.extract(&archive).unwrap();
         let date = |name: &str| fs::metadata(fx.out().join(name)).unwrap().mtime();
-        assert_eq!(date("early"), 0, "{format:?}");
+        let first = if format == ArchiveFormat::SevenZ { -10 * year as i64 } else { 0 };
+        assert_eq!(date("early"), first, "{format:?}");
         let last = if format == ArchiveFormat::Zip { i64::from(u32::MAX) } else { 230 * year as i64 };
         assert_eq!(date("late"), last, "{format:?}");
         assert_eq!(date("odd"), DATE + 1, "{format:?}");
@@ -852,20 +877,6 @@ fn a_changed_byte_in_a_split_zst_is_found() {
         let tracker = ProgressTracker::noop("test");
         let res = test_archive(&first, None, &tracker, &CancelToken::new());
         assert!(res.is_err(), "{format:?}: the test found nothing");
-    }
-}
-
-#[test]
-fn sevenz_refuses_a_link_it_cannot_store() {
-    for target in ["real", "nowhere"] {
-        let fx = Fixture::new();
-        let src = fx.path("src");
-        fs::create_dir_all(src.join("real")).unwrap();
-        symlink(target, src.join("d")).unwrap();
-        let res = fx.pack_own("t.7z", ArchiveFormat::SevenZ, &[src], None);
-        let message = res.expect_err(target).to_string();
-        assert!(message.contains("src/d"), "{message}");
-        assert!(!fx.path("t.7z").exists());
     }
 }
 
@@ -945,6 +956,7 @@ fn a_damaged_entry_is_never_put_in_place() {
 fn a_cut_off_entry_is_never_put_in_place() {
     let data = noise(100_000);
     for format in [
+        ArchiveFormat::SevenZ,
         ArchiveFormat::Tar,
         ArchiveFormat::TarGz,
         ArchiveFormat::TarZst,
