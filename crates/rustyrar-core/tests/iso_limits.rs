@@ -368,7 +368,24 @@ fn an_iso_with_a_very_long_name_for_many_files_is_refused() {
         let kids = folder(at, &kids);
         let extra = [mode(DIR), more(ROOT + 1, 0, BLOCK)].concat();
         let root = folder(ROOT, &[record(at, kids.len(), 2, b"D", &extra)]);
-        assert_refused("names", &image(&root, &[names, kids].concat()), refusal);
+        let data = image(&root, &[names, kids].concat());
+        if files < 1000 {
+            assert_refused("names", &data, refusal);
+            continue;
+        }
+        // Only what keeps all names in memory has a limit for all of them: a preview keeps none.
+        let tmp = TempDir::new().unwrap();
+        let archive = write(&tmp, &data);
+        let dest = tmp.path().join("dest");
+        let errors = [list_archive(&archive, None).err(), test(&archive).err(), extract(&archive, &dest).err()];
+        for error in errors {
+            let error = error.expect("it works");
+            assert!(matches!(error, RustyRarError::UnsupportedFormat(_)), "{error:?}");
+            assert!(error.to_string().contains(refusal), "{error}");
+        }
+        assert!(!dest.exists());
+        let preview = preview_entry(&archive, "missing", None);
+        assert!(matches!(preview, Err(RustyRarError::EntryNotFound(_))));
     }
 }
 

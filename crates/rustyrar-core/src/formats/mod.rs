@@ -559,15 +559,18 @@ pub(crate) const MAX_NAME: usize = 64 * 1024;
 /// Counts all paths and link targets that are read in one run.
 pub(crate) struct Names {
     format: ArchiveFormat,
-    left: usize,
+    /// `None` if the run keeps none of them.
+    left: Option<usize>,
 }
 
 impl Names {
     /// Enough for a million entries with paths of 100 bytes. They are kept up to four times.
     const MAX_TOTAL: usize = 128 << 20;
 
-    pub fn new(format: ArchiveFormat) -> Self {
-        Self { format, left: Self::MAX_TOTAL }
+    /// For a run that keeps the names in memory, like a listing. Any other run only has the limit for
+    /// each of them, so that it can extract or test an archive of any size.
+    pub fn new(format: ArchiveFormat, are_kept: bool) -> Self {
+        Self { format, left: are_kept.then_some(Self::MAX_TOTAL) }
     }
 
     /// Count one before it is kept.
@@ -575,7 +578,8 @@ impl Names {
         if len > MAX_NAME {
             return Err(Self::too_long(self.format));
         }
-        self.left = self.left.checked_sub(len).ok_or_else(|| {
+        let Some(left) = &mut self.left else { return Ok(()) };
+        *left = left.checked_sub(len).ok_or_else(|| {
             let (label, most) = (self.format.label(), Self::MAX_TOTAL >> 20);
             RustyRarError::UnsupportedFormat(format!("{label} with more than {most} MB of names"))
         })?;
@@ -930,15 +934,20 @@ mod tests {
 
     #[test]
     fn names_have_a_limit() {
-        let mut names = Names::new(ArchiveFormat::SevenZ);
+        let mut names = Names::new(ArchiveFormat::SevenZ, true);
         // An honest archive with a million entries, and then as much as is left.
         (0..1_000_000).for_each(|_| names.add(100).unwrap());
         (0..522).for_each(|_| names.add(MAX_NAME).unwrap());
-        let left = names.left;
+        let left = names.left.unwrap();
         assert!(left < MAX_NAME && names.add(left + 1).is_err());
         assert!(names.add(left).is_ok() && names.add(0).is_ok());
         assert!(names.add(1).unwrap_err().to_string().contains("7Z with more than 128 MB of names"));
-        assert!(Names::new(ArchiveFormat::Tar).add(MAX_NAME + 1).is_err());
+        assert!(Names::new(ArchiveFormat::Tar, true).add(MAX_NAME + 1).is_err());
+
+        // What is not kept has no limit, but each one still has.
+        let mut names = Names::new(ArchiveFormat::Tar, false);
+        (0..3000).for_each(|_| names.add(MAX_NAME).unwrap());
+        assert!(names.add(MAX_NAME + 1).unwrap_err().to_string().contains("more than 64 KB"));
     }
 
     /// An opened file with 100 bytes, and its path to write to.

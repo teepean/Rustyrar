@@ -2,7 +2,8 @@
 //! parts, or even the list of parts, as the whole file.
 //!
 //! GNU tar has three forms: 0.0 and 0.1 have the map of the parts in the PAX header, and 1.0, which
-//! macOS uses too, in front of the data. In all of them, only the parts are stored.
+//! macOS uses too, in front of the data. In all of them, only the parts are stored. That is also so
+//! in the old form, which has the map in the header of the entry: `tar_entries` reads it.
 
 use std::io::{self, Read};
 use std::vec;
@@ -10,8 +11,9 @@ use std::vec;
 use crate::RustyRarError;
 use crate::formats::{WholeEntry, reading_error};
 
-/// The most parts that are accepted. They take 16 MB of memory.
-const MAX_PARTS: u64 = 1 << 20;
+/// The most parts that are accepted. They take 16 MB of memory, and are read as fast as other data.
+/// A disk image with holes has some thousand of them.
+pub(crate) const MAX_PARTS: u64 = 1 << 20;
 /// The most empty lines in a row inside an attribute. There is no way to tell more of them from the
 /// end of the header, and this many are looked at for each entry with such an attribute.
 const MAX_EMPTY_LINES: u32 = 1 << 16;
@@ -39,7 +41,35 @@ enum Map {
 }
 
 /// The position in the file, and the length.
-type Part = (u64, u64);
+pub(crate) type Part = (u64, u64);
+
+/// The parts as they are read from a PAX header, number by number.
+#[derive(Default)]
+struct Parts {
+    parts: Vec<Part>,
+    /// The start of a part whose length is still to come.
+    start: Option<u64>,
+    is_damaged: bool,
+}
+
+impl Parts {
+    fn add(&mut self, number: Option<u64>) {
+        match (number, self.start.take()) {
+            _ if self.is_damaged => {}
+            (Some(len), Some(start)) if (self.parts.len() as u64) < MAX_PARTS => {
+                self.parts.push((start, len));
+            }
+            (Some(start), None) => self.start = Some(start),
+            _ => self.is_damaged = true,
+        }
+    }
+
+    /// `None` if a number is missing or wrong, or there are not `count` parts.
+    fn complete(self, count: Option<u64>) -> Option<Vec<Part>> {
+        let is_complete = !self.is_damaged && self.start.is_none();
+        Some(self.parts).filter(|parts| is_complete && count == Some(parts.len() as u64))
+    }
+}
 
 fn number(value: &[u8]) -> Option<u64> {
     // `parse` would accept a plus sign.
@@ -50,6 +80,12 @@ fn number(value: &[u8]) -> Option<u64> {
 }
 
 impl Sparse {
+    /// A file of the old form, with `size` bytes. `parts` is `None` if its list is damaged.
+    pub fn old(size: u64, parts: Option<Vec<Part>>) -> Self {
+        let map = parts.map(Map::InHeader).ok_or(Refused::Damaged);
+        Self { name: None, size: Some(size), map }
+    }
+
     /// `None` if the entry is stored completely. It must be a file.
     pub fn of<R: Read>(entry: &mut tar::Entry<'_, R>) -> io::Result<Option<Self>> {
         let stored = entry.size();
@@ -64,7 +100,7 @@ impl Sparse {
         let mut name = None;
         let mut size = None;
         let (mut major, mut minor, mut count) = (None, None, None);
-        let mut numbers = Vec::new();
+        let mut parts = Parts::default();
         let mut is_sparse = false;
         let mut problem = None;
         // Records that the crate cannot read are other attributes with line ends in them.
@@ -106,13 +142,15 @@ impl Sparse {
                 b"minor" => minor = Some(value),
                 b"numblocks" => count = Some(number(value)),
                 // They come in pairs, and in this order.
-                b"offset" if numbers.len() % 2 == 0 => numbers.push(number(value)),
-                b"numbytes" if numbers.len() % 2 == 1 => numbers.push(number(value)),
+                b"offset" if parts.start.is_none() => parts.add(number(value)),
+                b"numbytes" if parts.start.is_some() => parts.add(number(value)),
                 b"offset" | b"numbytes" => problem = Some(Refused::Damaged),
                 b"map" => {
-                    // One more than allowed is enough to notice it.
-                    let parts = value.split(|b| *b == b',').take(2 * MAX_PARTS as usize + 1);
-                    numbers = parts.map(number).collect();
+                    // Room for all at once. A list that grows stays in memory after it is freed.
+                    let count = value.iter().filter(|b| **b == b',').count() / 2 + 1;
+                    let room = Vec::with_capacity(count.min(MAX_PARTS as usize));
+                    parts = Parts { parts: room, ..Parts::default() };
+                    value.split(|b| *b == b',').for_each(|value| parts.add(number(value)));
                 }
                 _ => problem = Some(Refused::Unknown),
             }
@@ -130,16 +168,7 @@ impl Sparse {
             match (major, minor) {
                 (Some(b"1"), Some(b"0")) => Ok(Map::BeforeData),
                 (None, None) | (Some(b"0"), Some(b"0" | b"1")) if count.is_some() => {
-                    let is_complete = numbers.len() as u64 <= 2 * MAX_PARTS
-                        && count == Some(Some(numbers.len() as u64 / 2))
-                        && numbers.len() % 2 == 0;
-                    let numbers: Option<Vec<u64>> = numbers.into_iter().collect();
-                    match numbers.filter(|_| is_complete) {
-                        Some(n) => Ok(Map::InHeader(
-                            n.chunks_exact(2).map(|part| (part[0], part[1])).collect(),
-                        )),
-                        None => Err(Refused::Damaged),
-                    }
+                    parts.complete(count.flatten()).map(Map::InHeader).ok_or(Refused::Damaged)
                 }
                 _ => Err(Refused::Unknown),
             }

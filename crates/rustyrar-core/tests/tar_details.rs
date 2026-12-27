@@ -313,6 +313,122 @@ fn an_unsafe_name_of_a_sparse_file_is_refused() {
 }
 
 /// The form that `tar` itself knows. Its real size must be listed too.
+/// A sparse file of the old form: four parts are in its header, and 21 in each block after it.
+fn old_sparse(parts: &[(u64, u64)], size: u64, data: &[u8]) -> Vec<u8> {
+    let mut header = tar::Header::new_gnu();
+    header.set_path("s").unwrap();
+    header.set_entry_type(tar::EntryType::GNUSparse);
+    header.set_size(data.len() as u64);
+    header.set_mode(0o644);
+    header.set_mtime(1);
+    let field = |number: u64| format!("{number:011o}\0").into_bytes();
+    let fields: Vec<u8> = parts.iter().flat_map(|(start, len)| [field(*start), field(*len)].concat()).collect();
+    let (first, rest) = fields.split_at(fields.len().min(96));
+    let bytes = header.as_mut_bytes();
+    bytes[386..386 + first.len()].copy_from_slice(first);
+    bytes[482] = u8::from(!rest.is_empty());
+    bytes[483..495].copy_from_slice(&field(size));
+    header.set_cksum();
+    let mut entry = header.as_bytes().to_vec();
+    let mut blocks = rest.chunks(504).peekable();
+    while let Some(block) = blocks.next() {
+        entry.extend(block);
+        entry.resize(entry.len().next_multiple_of(512) - 8, 0);
+        entry.push(u8::from(blocks.peek().is_some()));
+        entry.resize(entry.len().next_multiple_of(512), 0);
+    }
+    entry.extend(data);
+    entry.resize(entry.len().next_multiple_of(512), 0);
+    entry
+}
+
+#[test]
+fn reads_old_sparse_files_with_many_parts() {
+    // Each part is a block after a hole of the same size.
+    let mut parts: Vec<_> = (0..60u64).map(|i| (1024 * i + 512, 512)).collect();
+    // GNU tar ends the list like this if the file ends with a hole.
+    parts.push((60 * 1024 + 100, 0));
+    let data: Vec<u8> = (0..60 * 512).map(|i| (i / 512) as u8 + 1).collect();
+    let mut expected = vec![0; 60 * 1024 + 100];
+    for i in 0..60 {
+        expected[1024 * i + 512..1024 * (i + 1)].fill(i as u8 + 1);
+    }
+    let fx = Fixture::new();
+    let tar = tar_of(&[file("a", b"1"), old_sparse(&parts, 60 * 1024 + 100, &data), file("z", b"26")]);
+    for suffix in SUFFIXES {
+        let archive = packed(&fx, suffix, &tar);
+        let sizes: Vec<_> = list_archive(&archive, None).unwrap().entries.iter().map(|e| e.size).collect();
+        assert_eq!(sizes, [1, 60 * 1024 + 100, 2], "{suffix}");
+        fx.extract(&archive, &[]).unwrap();
+        assert!(fs::read(fx.path("dest/s")).unwrap() == expected, "{suffix}");
+        assert_eq!(fs::read(fx.path("dest/z")).unwrap(), b"26", "{suffix}");
+        assert_eq!(fx.test(&archive).unwrap(), expected.len() as u64 + 3, "{suffix}");
+        fs::remove_dir_all(fx.path("dest")).unwrap();
+    }
+}
+
+/// The `tar` crate takes the parts from the front of a list, which takes longer for each one.
+#[test]
+fn an_old_sparse_file_with_very_many_parts_is_read_quickly() {
+    const PARTS: u64 = 300_000;
+    let parts: Vec<_> = (1..=PARTS).map(|i| (512 * i, 0)).collect();
+    let fx = Fixture::new();
+    let archive = packed(&fx, "tar.gz", &tar_of(&[old_sparse(&parts, 512 * PARTS, &[]), file("z", b"26")]));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let tracker = ProgressTracker::noop("test");
+        sender.send(test_archive(&archive, None, &tracker, &CancelToken::new()).map(|s| s.bytes_verified))
+    });
+    let tested = receiver.recv_timeout(std::time::Duration::from_secs(8)).expect("it takes too long");
+    assert_eq!(tested.unwrap(), 512 * PARTS + 2);
+}
+
+/// A long list is kept in memory while its file is read, and stays there for a while afterwards.
+#[test]
+fn all_long_lists_of_old_sparse_files_have_a_limit() {
+    const PARTS: u64 = 200_000;
+    let parts: Vec<_> = (1..=PARTS).map(|i| (512 * i, 0)).collect();
+    let sparse = old_sparse(&parts, 512 * PARTS, &[]);
+    let fx = Fixture::new();
+    let build = |count: usize| {
+        let mut packer = zstd::Encoder::new(Vec::new(), 1).unwrap();
+        (0..count).for_each(|_| packer.write_all(&sparse).unwrap());
+        packer.write_all(&[0; 1024]).unwrap();
+        fx.write("t.tar.zst", &packer.finish().unwrap())
+    };
+    let archive = build(40);
+    assert_eq!(list_archive(&archive, None).unwrap().entries.len(), 40);
+    let archive = build(42);
+    for error in [list_archive(&archive, None).map(|_| ()).unwrap_err(), fx.test(&archive).unwrap_err()] {
+        assert!(matches!(error, RustyRarError::UnsupportedFormat(_)), "{error:?}");
+        assert!(error.to_string().contains("more than 128 MB"), "{error}");
+    }
+}
+
+#[test]
+fn damaged_old_sparse_maps_are_refused() {
+    let fx = Fixture::new();
+    for (case, parts, size) in [
+        ("overlap", &[(0, 6), (5, 4)][..], 100),
+        ("order", &[(50, 5), (10, 5)], 100),
+        ("past the end", &[(5, 10)], 12),
+        ("too little data", &[(0, 11)], 100),
+        ("too much data", &[(0, 9)], 100),
+        // The first part would need a block of its own.
+        ("not a whole block", &[(0, 5), (50, 5)], 100),
+    ] {
+        let tar = tar_of(&[file("a", b"1"), old_sparse(parts, size, b"0123456789")]);
+        let error = fx.assert_refused(&tar, case);
+        assert!(matches!(error, RustyRarError::Damaged(_)), "{case}: {error:?}");
+        assert!(error.to_string().contains("sparse file 's'"), "{case}: {error}");
+    }
+    // Both forms for one file.
+    let records = [("GNU.sparse.size", "10"), ("GNU.sparse.numblocks", "1"), ("GNU.sparse.map", "0,10")];
+    let tar = tar_of(&[pax(&records), old_sparse(&[(0, 10)], 10, b"0123456789")]);
+    let error = fx.assert_refused(&tar, "both forms");
+    assert!(matches!(error, RustyRarError::Damaged(_)), "{error:?}");
+}
+
 #[test]
 fn lists_the_real_size_of_old_gnu_sparse_files() {
     let mut header = tar::Header::new_gnu();

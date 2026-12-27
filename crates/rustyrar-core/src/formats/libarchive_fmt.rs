@@ -806,6 +806,8 @@ struct Job<'a> {
     format: ArchiveFormat,
     cancel: &'a CancelToken,
     progress: Option<&'a ProgressTracker>,
+    /// Whether the names of all entries are kept in memory, so that they have a limit.
+    keeps_names: bool,
 }
 
 impl<'a> Job<'a> {
@@ -1021,7 +1023,7 @@ impl<'a> Reader<'a> {
             repetition: Repetition::default(),
             in_entry: false,
             last_size: None,
-            names: Names::new(job.format),
+            names: Names::new(job.format, job.keeps_names),
         })
     }
 
@@ -1353,6 +1355,7 @@ struct Scan {
 /// it fails, it is told that such names are in Latin-1, which accepts all bytes. `decode` turns
 /// them back.
 fn scan(job: Job<'_>) -> Result<Scan, RustyRarError> {
+    let job = Job { keeps_names: true, ..job };
     let scan_with = |latin1| -> Result<Scan, RustyRarError> {
         let mut reader = Reader::open(job, latin1)?;
         let mut items = Vec::new();
@@ -1465,7 +1468,7 @@ fn inner_name(path: &Path, format: ArchiveFormat) -> String {
 
 /// Whether a BZ2 or XZ file contains a TAR.
 pub(crate) fn holds_tar(path: &Path, format: ArchiveFormat, cancel: &CancelToken) -> bool {
-    let Ok(stream) = Stream::open(Job { path, format, cancel, progress: None }) else {
+    let Ok(stream) = Stream::open(Job { path, format, cancel, progress: None, keeps_names: false }) else {
         return false;
     };
     let mut start = Vec::new();
@@ -1502,7 +1505,7 @@ pub fn list(
         }
         return listed.finish(&vol_set, format);
     }
-    let job = Job { path, format, cancel, progress: None };
+    let job = Job { path, format, cancel, progress: None, keeps_names: true };
     let ignored = check_file(job, false)?;
     if is_tar(format) {
         let mut reader = Reader::open(job, false)?;
@@ -1567,7 +1570,7 @@ pub fn extract(
     ex: &Extractor<'_>,
 ) -> Result<(), RustyRarError> {
     single_volume(path, format)?;
-    let job = Job { path, format, cancel: ex.cancel, progress: Some(ex.tracker) };
+    let job = Job { path, format, cancel: ex.cancel, progress: Some(ex.tracker), keeps_names: false };
     let archive_name = path.file_name().unwrap_or_default().to_string_lossy();
     let ignored = check_file(job, true)?;
     if ignored.udf {
@@ -1701,7 +1704,7 @@ pub fn test(
 ) -> Result<TestSummary, RustyRarError> {
     cancel.check()?;
     let vol_set = single_volume(path, format)?;
-    let job = Job { path, format, cancel, progress: Some(tracker) };
+    let job = Job { path, format, cancel, progress: Some(tracker), keeps_names: false };
     check_file(job, true)?;
     let mut sink = TrackedWriter::new(io::sink(), tracker, cancel);
     let (mut files, mut bytes) = (0, 0u64);
@@ -1762,7 +1765,7 @@ pub fn preview(
     single_volume(path, format)?;
     let limit = (max_preview_bytes_for_entry(entry_path) + 1) as u64;
     let cancel = CancelToken::new();
-    let job = Job { path, format, cancel: &cancel, progress: None };
+    let job = Job { path, format, cancel: &cancel, progress: None, keeps_names: false };
     check_file(job, false)?;
     let mut buf = Vec::new();
     if is_stream(format) {

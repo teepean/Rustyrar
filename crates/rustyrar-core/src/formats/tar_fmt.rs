@@ -189,7 +189,7 @@ pub fn list_tar(
 
 fn read_tar_entries<R: Read>(reader: R, listed: &mut Listed) -> Result<(), RustyRarError> {
     let mut archive = TarReader::new(reader);
-    let mut entries = archive.entries()?;
+    let mut entries = archive.entries(true)?;
     while let Some(TarEntry { entry, path: raw_path, sparse }) = entries.next()? {
         let Some(norm) = listed.path(&raw_path) else {
             continue;
@@ -445,7 +445,7 @@ fn extract_tar_stream<R: Read>(
     // Entries that are not wanted are read too, if the archive is compressed. They do not count.
     let not_counted = ProgressTracker::noop("read");
     let mut archive = TarReader::new(TrackedReader::new(reader, &not_counted, ex.cancel));
-    let mut entries = archive.entries()?;
+    let mut entries = archive.entries(false)?;
     while let Some(TarEntry { mut entry, path: raw_path, sparse }) = entries.next()? {
         ex.cancel.check()?;
         let norm = normalize_archive_entry_path(&raw_path)?;
@@ -543,7 +543,7 @@ fn test_tar_stream<R: Read>(
     cancel: &CancelToken,
 ) -> Result<TestSummary, RustyRarError> {
     let mut archive = TarReader::new(reader);
-    let mut entries = archive.entries()?;
+    let mut entries = archive.entries(false)?;
     let mut files = 0u64;
     let mut bytes = 0u64;
     while let Some(TarEntry { mut entry, path: raw_path, sparse }) = entries.next()? {
@@ -613,7 +613,7 @@ fn read_tar_entry_preview<R: Read>(
 ) -> Result<PreviewContent, RustyRarError> {
     let target_norm = normalize_archive_entry_path(target_path)?;
     let mut archive = TarReader::new(reader);
-    let mut entries = archive.entries()?;
+    let mut entries = archive.entries(false)?;
     // Like when extracting, the last entry of a name wins, so all of the archive is read.
     let mut found = None;
     while let Some(TarEntry { mut entry, path: raw_path, sparse }) = entries.next()? {

@@ -89,7 +89,7 @@ impl<R: Read + Seek> Reader<R> {
                 reading_error(&e, None)
             }
         })?;
-        let mut names = Names::new(ArchiveFormat::SevenZ);
+        let mut names = Names::new(ArchiveFormat::SevenZ, true);
         archive.files.iter().try_for_each(|entry| names.add(entry.name().len()))?;
         Ok(Self { archive, source, password, header_kb, verified: 0 })
     }

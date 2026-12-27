@@ -175,11 +175,13 @@ fn one_name_in_a_tar_has_a_limit() {
 
 fn assert_not_listed(archive: &Path, text: &str) {
     let error = list(archive).err().unwrap_or_else(|| panic!("{}: works", archive.display()));
+    assert!(matches!(error, RustyRarError::UnsupportedFormat(_)), "{}: {error:?}", archive.display());
     assert!(error.to_string().contains(text), "{}: {error}", archive.display());
 }
 
+/// A listing keeps all names in memory. The other ways to read a TAR keep none, so they work.
 #[test]
-fn all_names_in_a_tar_have_a_limit() {
+fn all_names_in_a_listing_of_a_tar_have_a_limit() {
     const TEXT: &str = "128 MB of names";
     let many = |is_link: bool| {
         move |write: &mut dyn FnMut(&[u8])| {
@@ -191,10 +193,12 @@ fn all_names_in_a_tar_have_a_limit() {
     // Every way to read an archive goes through the same place, so all of them are tried only once
     // for each library.
     each_tar(&many(false), &|tmp, archive| {
+        assert_not_listed(archive, TEXT);
         if archive.extension().is_some_and(|suffix| suffix == "zst" || suffix == "xz") {
-            assert_refused("paths", tmp, archive, TEXT);
-        } else {
-            assert_not_listed(archive, TEXT);
+            for (way, result) in results(tmp, archive).into_iter().skip(1) {
+                result.unwrap_or_else(|e| panic!("{}: {way}: {e}", archive.display()));
+            }
+            assert_eq!(fs::read(tmp.path().join("dest/last")).unwrap(), b"last");
         }
     });
     each_tar(&many(true), &|_, archive| assert_not_listed(archive, TEXT));
@@ -297,6 +301,42 @@ fn one_name_in_a_7z_has_a_limit() {
     assert_refused("7z", &tmp, &archive, "more than 64 KB");
 }
 
+/// A header of 3 MB that says nothing, for the next entry or for the whole archive.
+fn long_header(kind: EntryType) -> Vec<u8> {
+    let record = format!("3145728 a={}\n", "b".repeat((3 << 20) - 11));
+    assert_eq!(record.len(), 3 << 20);
+    entry(b"PaxHeader/x", kind, record.as_bytes())
+}
+
+/// What is read into memory piece by piece stays there after it is freed, on macOS. So all long
+/// headers of a run have a limit, whatever is done with the archive.
+#[test]
+fn all_long_headers_of_a_tar_have_a_limit() {
+    let build = |count: usize, kind: EntryType| -> (TempDir, PathBuf) {
+        let header = long_header(kind);
+        let tmp = TempDir::new().unwrap();
+        let archive = tmp.path().join("t.tar.zst");
+        let mut packer = zstd::Encoder::new(fs::File::create(&archive).unwrap(), 1).unwrap();
+        for i in 0..count {
+            packer.write_all(&header).unwrap();
+            packer.write_all(&entry(format!("file {i}").as_bytes(), EntryType::Regular, b"data")).unwrap();
+        }
+        packer.write_all(&entry(b"last", EntryType::Regular, b"last")).unwrap();
+        packer.write_all(&[0; 1024]).unwrap();
+        packer.finish().unwrap();
+        (tmp, archive)
+    };
+    // Those for the whole archive are not read into memory.
+    for (count, kind) in [(40, EntryType::XHeader), (45, EntryType::XGlobalHeader)] {
+        let (tmp, archive) = build(count, kind);
+        for (way, result) in results(&tmp, &archive) {
+            result.unwrap_or_else(|e| panic!("{kind:?}: {way}: {e}"));
+        }
+    }
+    let (tmp, archive) = build(45, EntryType::XHeader);
+    assert_refused("long headers", &tmp, &archive, "more than 128 MB");
+}
+
 /// Tapes and some programs fill up the end.
 #[test]
 fn a_tar_can_have_much_after_its_end() {
@@ -325,5 +365,5 @@ fn the_list_of_a_sparse_file_has_a_limit() {
     let tmp = TempDir::new().unwrap();
     let archive = tmp.path().join("t.tar");
     fs::write(&archive, data).unwrap();
-    assert_refused("sparse", &tmp, &archive, "header of 32 MB");
+    assert_refused("sparse", &tmp, &archive, "sparse file of more than 1048576 parts");
 }
