@@ -22,7 +22,28 @@ final class FinderSync: FIFinderSync {
 
     override init() {
         super.init()
-        FIFinderSyncController.default().directoryURLs = [URL(fileURLWithPath: "/")]
+        let center = NSWorkspace.shared.notificationCenter
+        for (name, event) in [(NSWorkspace.didMountNotification, "mount"), (NSWorkspace.didUnmountNotification, "unmount"),
+                              (NSWorkspace.didRenameVolumeNotification, "rename")] {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.watchVolumes(after: event) }
+        }
+        watchVolumes(after: "start")
+    }
+
+    // ---- Where the menu appears ----
+
+    private var watched: Set<URL> = []
+
+    /// Finder may not count other volumes as being inside of `/`, so each is named.
+    private func watchVolumes(after event: String) {
+        let volumes = mountedVolumes()
+        // If the system does not tell, what was known stays.
+        if volumes == nil, !watched.isEmpty { return }
+        let folders = watchedFolders(for: volumes ?? [])
+        guard folders != watched else { return }
+        watched = folders
+        FIFinderSyncController.default().directoryURLs = folders
+        NSLog("RustyRAR: %ld folders are watched after: %@", folders.count, event)
     }
 
     // ---- The menu ----
