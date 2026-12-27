@@ -77,8 +77,16 @@ Right-click any archive in Windows Explorer and choose **Extract Here**, **Extra
 | `.tar.zst` / `.tzst` | Yes | Yes | Yes | - |
 | `.gz` | Yes | Yes | Yes | - |
 | `.zst` | Yes | Yes | Yes | - |
+| `.bz2`† | Yes | Yes | Extract-only | - |
+| `.xz`† | Yes | Yes | Extract-only | - |
+| `.tar.bz2` / `.tbz2` / `.tbz`† | Yes | Yes | Extract-only | - |
+| `.tar.xz` / `.txz`† | Yes | Yes | Extract-only | - |
+| `.iso`† | Yes | Yes | Extract-only | - |
+| `.cab`† | Yes | Yes | Extract-only | - |
+| `.lha` / `.lzh`† | Yes | Yes | Extract-only | - |
 
-<sub>*RAR creation uses a proprietary format; use `.7z` or `.zip` when creating archives.</sub>
+<sub>*RAR creation uses a proprietary format; use `.7z` or `.zip` when creating archives.</sub><br>
+<sub>†Read-only, and on macOS only.</sub>
 
 ## Desktop vs CLI
 
@@ -95,6 +103,20 @@ rustyrar.exe extract bundle.rar --here
 rustyrar.exe test bundle.zip
 ```
 
+`--level ultra` makes the smallest `.7z`, slower and with more memory; other formats treat it like `maximum`. These `create` options are for 7Z only, and what you leave out comes from the level:
+
+| Option | Meaning |
+| --- | --- |
+| `--dictionary <SIZE>` | Dictionary size, from 64K to 768M |
+| `--word <LENGTH>` | Word size, from 8 to 273 |
+| `--solid-block <SIZE>` | How much is compressed together (e.g. 256M); 0 compresses every file on its own |
+| `--no-encrypt-names` | Leave the file names readable when a password is set |
+
+```powershell
+rustyrar.exe create small.7z .\folder --level ultra
+rustyrar.exe create small.7z .\folder --dictionary 128M --word 128 --solid-block 1G
+```
+
 ## Workspace Layout
 
 ```text
@@ -102,6 +124,8 @@ crates/rustyrar-core   Standalone Rust archive, encryption & security engine
 crates/rustyrar-cli    Standalone command-line tool (rustyrar.exe)
 desktop/               Tauri v2 + React + TypeScript + Tailwind + shadcn/ui + GSAP GUI
 scripts/               NSIS Windows installer & HKCU context menu scripts
+scripts/bench-7z.sh    Compare Ultra 7Z sizes with 7-Zip's best (needs 7z)
+scripts/check-app-roundtrip.sh   macOS: check that a signed app survives ZIP, 7Z and TAR.GZ
 design-system/         Color, spacing, and typography tokens
 docs/                  Brand guidelines
 ```
