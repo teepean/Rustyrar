@@ -39,18 +39,20 @@ struct FileTypesPane: View {
 }
 
 extension DefaultApps.Row {
-    /// ".gz, .tar.gz". The app for `.gz` also opens `.tar.gz`, as only the last part counts.
-    fileprivate var names: String {
+    /// ".gz", ".tar.gz". The app for `.gz` also opens `.tar.gz`, as only the last part counts.
+    var names: [String] {
         // The app is changed for the type, so also for the names that only macOS knows.
         let others = (type.tags[.filenameExtension] ?? []).filter { !suffixes.contains($0.lowercased()) }
-        return (suffixes + others).flatMap { ["gz", "zst", "bz2", "xz"].contains($0) ? [".\($0)", ".tar.\($0)"] : [".\($0)"] }.joined(separator: ", ")
+        return (suffixes + others).flatMap { ["gz", "zst", "bz2", "xz"].contains($0) ? [".\($0)", ".tar.\($0)"] : [".\($0)"] }
     }
 
+    fileprivate var nameList: String { names.joined(separator: ", ") }
+
     var title: String {
-        if isDiskImage { return names + " – " + L("disk image") }
-        if suffixes.contains("001") { return names + " – " + L("first part of a split archive") }
-        if suffixes.contains("r00") { return names + " – " + L("part of a split RAR") }
-        return names
+        if isDiskImage { return nameList + " – " + L("disk image") }
+        if suffixes.contains("001") { return nameList + " – " + L("first part of a split archive") }
+        if suffixes.contains("r00") { return nameList + " – " + L("part of a split RAR") }
+        return nameList
     }
 
     var appText: String {
@@ -62,7 +64,7 @@ extension DefaultApps.AllResult {
     /// For VoiceOver. The rows show the same with their notes.
     var text: String {
         guard !failed.isEmpty else { return L("RustyRAR now opens all of these types, except disk images.") }
-        let text = fill(L("RustyRAR did not become the app for: %@."), failed.map(\.names).joined(separator: "; "))
+        let text = fill(L("RustyRAR did not become the app for: %@."), failed.map(\.nameList).joined(separator: "; "))
         return isStopped ? text + " " + L("The other types were not tried.") : text
     }
 }

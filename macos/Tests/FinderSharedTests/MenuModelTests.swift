@@ -177,6 +177,16 @@ final class MenuModelTests: XCTestCase {
         XCTAssertTrue(titles(menu([file("/a/...zip")])).contains("Extract to \"archive/\""))
     }
 
+    /// The engine's own names for these are longer, so they are not in the shared list; see `RustEngine`.
+    func testGzipAndBz() {
+        for (name, folder) in [("notes.txt.gzip", "notes.txt"), ("notes.txt.bz", "notes.txt"), ("photos.tar.gzip", "photos"), ("photos.tar.bz", "photos"),
+                               ("Photos.TAR.GZIP", "Photos"), ("...gzip", "archive")] {
+            let shown = menu([file("/a/" + name)])
+            XCTAssertTrue(titles(shown).contains("Extract to \"\(folder)/\""), name)
+            XCTAssertEqual(Array(commands(shown).prefix(5)), [.open, .extractFiles, .extractHere, .extractToFolder, .test], name)
+        }
+    }
+
     func testTitlesReplaceControlCharacters() {
         let url = file("/a/one\ntwo\r\nthree\tfour\u{2028}five\u{202E}six.zip")
         for title in titles(menu([url])) {

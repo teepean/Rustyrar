@@ -68,6 +68,7 @@ final class NamingTests: XCTestCase {
         XCTAssertEqual(unique("a.7z", taken: ["a.7z", "a 2.7z"]), "/x/a 3.7z")
         XCTAssertEqual(unique("v1.2.zip", taken: ["v1.2.zip"]), "/x/v1.2 2.zip")
         XCTAssertEqual(unique("a.tar.gz", taken: ["a.tar.gz"]), "/x/a 2.tar.gz")
+        XCTAssertEqual(unique("a.tar.gzip", taken: ["a.tar.gzip"]), "/x/a 2.tar.gzip")
         XCTAssertEqual(unique("folder", taken: ["folder"]), "/x/folder 2")
         XCTAssertEqual(unique(".env", taken: [".env"]), "/x/.env 2")
     }
@@ -77,8 +78,9 @@ final class NamingTests: XCTestCase {
             "a.zip", "a.7z", "a.rar", "a.tar", "a.tar.gz", "a.tgz", "a.tar.zst", "a.tzst", "a.gz", "a.zst",
             "a.zstd", "a.bz2", "a.xz", "a.tar.bz2", "a.tbz", "a.tbz2", "a.tar.xz", "a.txz", "a.iso", "a.cab",
             "a.lha", "a.lzh", "a.001", "a.7z.001", "a.part1.rar", "a.part12.rar", "a.r00", "A.ZIP", "a.Tar.Gz",
+            "a.gzip", "a.bz", "a.tar.gzip", "a.tar.bz", "a.GZIP",
         ]
-        let no = ["a.txt", "a", "zip", ".zip", "a.zipx", "a.sit", "a.002", "a.r01", "a.dmg", "a.zip.txt", ".001"]
+        let no = ["a.txt", "a", "zip", ".zip", "a.zipx", "a.sit", "a.002", "a.r01", "a.dmg", "a.zip.txt", ".001", ".gzip", "abz"]
         for file in yes { XCTAssertTrue(isArchive(url("/x/" + file)), file) }
         for file in no { XCTAssertFalse(isArchive(url("/x/" + file)), file) }
         XCTAssertFalse(isArchive(URL(fileURLWithPath: "/x/a.zip", isDirectory: true)))

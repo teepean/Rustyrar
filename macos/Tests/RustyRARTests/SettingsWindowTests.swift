@@ -179,6 +179,17 @@ import XCTest
         XCTAssertEqual(DefaultApps.Row(type: .bz2, suffixes: ["bz2"]).title, ".bz2, .tar.bz2, .bz")
     }
 
+    /// A type that RustyRAR can be the app for must open as an archive, not in the window for compressing.
+    func testEachNameInTheRowsIsAnArchive() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("App/Info.plist")
+        let info = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: file), format: nil) as? [String: Any])
+        // The types as macOS knows them, which only reads names.
+        let rows = try DefaultApps.declaredSuffixes(in: info).map { DefaultApps.Row(type: try XCTUnwrap(UTType(filenameExtension: $0)), suffixes: [$0]) }
+        let names = rows.flatMap(\.names)
+        XCTAssertTrue(Set([".zip", ".gzip", ".bz", ".tar.gz", ".001"]).isSubset(of: names), "\(names)")
+        for name in names { XCTAssertTrue(isArchive(URL(exactPath: "/x/a" + name)), name) }
+    }
+
     func testTextsOfTheRows() {
         settings.select(.fileTypes)
         XCTAssertEqual(settings.apps.rows.map(\.title), [

@@ -1,10 +1,11 @@
 import Foundation
 
-// The formats the engine reads; see `detect.rs` in rustyrar-core.
-private let compoundSuffixes = [".tar.gz", ".tar.zst", ".tar.bz2", ".tar.xz"]
+// The formats the engine reads; see `detect.rs` in rustyrar-core. It opens `.gzip` and `.bz` by their
+// content. To macOS they are the same types as `.gz` and `.bz2`.
+private let compoundSuffixes = [".tar.gz", ".tar.gzip", ".tar.zst", ".tar.bz2", ".tar.bz", ".tar.xz"]
 private let archiveSuffixes = compoundSuffixes + [
     ".tgz", ".tzst", ".tbz2", ".tbz", ".txz",
-    ".zip", ".7z", ".rar", ".tar", ".gz", ".zst", ".bz2", ".xz", ".iso", ".cab", ".lha", ".lzh",
+    ".zip", ".7z", ".rar", ".tar", ".gz", ".gzip", ".zst", ".bz2", ".bz", ".xz", ".iso", ".cab", ".lha", ".lzh",
 ]
 
 /// Judges by the name only: the extension cannot look into the files.
@@ -17,8 +18,8 @@ public func isArchive(_ url: URL) -> Bool {
 }
 
 /// The folder for "Extract to": the name without its whole suffix. A copy of the engine's
-/// `archive_folder_stem`, tested with the same names.
-func archiveFolderStem(_ url: URL) -> String {
+/// `archive_folder_stem`, tested with the same names, that also knows `.tar.gzip` and `.tar.bz`.
+public func archiveFolderStem(_ url: URL) -> String {
     let name = stripVolumeSuffix(url.lastPathComponent)
     // Bytes, not `Character`s, as in the engine.
     let lower = name.utf8.map { (65...90).contains($0) ? $0 + 32 : $0 }

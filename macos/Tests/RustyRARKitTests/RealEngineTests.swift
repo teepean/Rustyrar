@@ -175,6 +175,48 @@ private final class WatchedEngine: ArchiveEngine, @unchecked Sendable {
         XCTAssertEqual(read(target.appending(exactName: "hard")), "hello")
     }
 
+    // ---- Other names of the same types ----
+
+    /// macOS has `.gzip` and `.bz` in the same types as `.gz` and `.bz2`.
+    func testGzipAndBz() async throws {
+        let engine = RustEngine()
+        try folder.file("notes.txt")
+        _ = try folder.tar([("a.txt", "one"), ("b.txt", "two")], as: "photos.tar")
+        for file in ["notes.txt", "photos.tar"] {
+            try run("/usr/bin/gzip", ["-k", "-S", ".gzip", file])
+            try run("/bin/bash", ["-c", "/usr/bin/bzip2 -c \(file) > \(file).bz"])
+        }
+        // For a single file the engine takes only `.gz` and `.bz2` off. Here it adds `.out` to the whole name.
+        let photos = ["a.txt": "one", "b.txt": "two"]
+        let cases: [(name: String, own: String, files: [String: String])] = [
+            ("notes.txt.gzip", "notes.txt", ["notes.txt.gzip.out": "hello"]), ("notes.txt.bz", "notes.txt", ["notes.txt.bz.out": "hello"]),
+            ("photos.tar.gzip", "photos", photos), ("photos.tar.bz", "photos", photos),
+        ]
+        for (name, own, files) in cases {
+            let place = folder.folder("for " + name)
+            let archive = place.appending(exactName: name)
+            try FileManager.default.moveItem(at: folder.url.appending(exactName: name), to: archive)
+
+            let listing = try await engine.list(archive, password: nil)
+            XCTAssertEqual(listing.entries.map(\.path), files.keys.sorted(), name)
+            let test = try await engine.test(archive, password: nil, job: EngineJob()) { _ in }
+            XCTAssertEqual(Int(test.filesTested), files.count, name)
+            XCTAssertEqual(try engine.destination(of: archive, target: .toFolder), place.appending(exactName: own), name)
+
+            queue = JobQueue(engine: engine, email: { _ in }, freeSpace: { _ in nil })
+            queue.prompter = prompter
+            queue.add(.extract(ExtractRequest(archivePath: archive, target: .toFolder)))
+            await queue.waitUntilFinished()
+            XCTAssertEqual(folder.names(in: place), [own, name].sorted(), name)
+            queue.add(.extract(ExtractRequest(archivePath: archive, target: .here)))
+            await queue.waitUntilFinished()
+            for (file, text) in files {
+                XCTAssertEqual(read(place.appending(exactName: own).appending(exactName: file)), text, name)
+                XCTAssertEqual(read(place.appending(exactName: file)), text, name)
+            }
+        }
+    }
+
     // ---- Sizes ----
 
     func testKnownAndUnknownSizes() async throws {
