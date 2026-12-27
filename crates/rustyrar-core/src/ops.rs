@@ -1,13 +1,14 @@
 use std::path::{Path, PathBuf};
 
 use crate::detect::{archive_folder_stem, detect_format};
-use crate::extract_out::ConflictHandler;
+use crate::extract_out::{ConflictHandler, Extractor};
 use crate::formats::{rar_fmt, sevenz_fmt, tar_fmt, zip_fmt, zstd_fmt};
 use crate::model::{
     ArchiveFormat, ArchiveListing, CreateOptions, ExtractOptions, ExtractTarget, OperationSummary,
     PreviewContent, TestSummary,
 };
 use crate::progress::{CancelToken, ProgressTracker};
+use crate::volume::resolve_volume_set;
 use crate::RustyRarError;
 
 /// Inspect an archive's contents without extracting it to disk.
@@ -75,10 +76,8 @@ pub fn extract_archive(
     extract_archive_with(opts, threads, tracker, cancel, None)
 }
 
-/// Like `extract_archive`, but `on_conflict` decides about each file that already exists.
-///
-/// The formats do not use the output layer (`extract_out`) yet, so nobody is asked: with a
-/// handler, a file that exists is an `AlreadyExists` error, even if `overwrite` is set.
+/// Like `extract_archive`, but `on_conflict` decides about each file that already exists, whatever
+/// `overwrite` says.
 pub fn extract_archive_with(
     opts: &ExtractOptions,
     threads: usize,
@@ -86,59 +85,24 @@ pub fn extract_archive_with(
     cancel: &CancelToken,
     on_conflict: Option<ConflictHandler<'_>>,
 ) -> Result<OperationSummary, RustyRarError> {
-    let overwrite = opts.overwrite && on_conflict.is_none();
-    let format = detect_format(&opts.archive_path)?;
-    let dest_dir = resolve_extract_destination(&opts.archive_path, &opts.target);
+    let path = opts.archive_path.as_path();
+    let format = detect_format(path)?;
+    let volume_count = resolve_volume_set(path)?.volume_count();
+    let dest_dir = resolve_extract_destination(path, &opts.target);
     let pw = opts.password.as_deref().filter(|s| !s.is_empty());
+    let selected = &opts.selected_entries;
+    let ex = Extractor::new(&dest_dir, opts.overwrite, on_conflict, tracker, cancel)?;
 
     let result = match format {
-        ArchiveFormat::Zip => zip_fmt::extract_zip(
-            &opts.archive_path,
-            &dest_dir,
-            pw,
-            &opts.selected_entries,
-            overwrite,
-            threads,
-            tracker,
-            cancel,
-        ),
-        ArchiveFormat::SevenZ => sevenz_fmt::extract_7z(
-            &opts.archive_path,
-            &dest_dir,
-            pw,
-            &opts.selected_entries,
-            overwrite,
-            tracker,
-            cancel,
-        ),
-        ArchiveFormat::Rar => rar_fmt::extract_rar(
-            &opts.archive_path,
-            &dest_dir,
-            pw,
-            &opts.selected_entries,
-            overwrite,
-            tracker,
-            cancel,
-        ),
+        ArchiveFormat::Zip => zip_fmt::extract_zip(path, pw, selected, threads, &ex),
+        ArchiveFormat::SevenZ => sevenz_fmt::extract_7z(path, pw, selected, &ex),
+        ArchiveFormat::Rar => rar_fmt::extract_rar(path, pw, selected, &ex),
         ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::TarZst | ArchiveFormat::Gz => {
-            tar_fmt::extract_tar(
-                &opts.archive_path,
-                &dest_dir,
-                format,
-                &opts.selected_entries,
-                overwrite,
-                tracker,
-                cancel,
-            )
+            tar_fmt::extract_tar(path, format, selected, &ex)
         }
-        ArchiveFormat::Zst => zstd_fmt::extract_zst(
-            &opts.archive_path,
-            &dest_dir,
-            overwrite,
-            tracker,
-            cancel,
-        ),
+        ArchiveFormat::Zst => zstd_fmt::extract_zst(path, &ex),
     };
+    let result = result.and_then(|()| ex.finish(format, volume_count));
     cancelled_or(result, cancel)
 }
 

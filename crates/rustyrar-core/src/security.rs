@@ -1,24 +1,13 @@
-use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 use crate::RustyRarError;
 
-/// Sanitize an untrusted archive entry path and resolve it safely inside `dest_root`.
+/// Check an untrusted archive entry path and return it as a clean path below the destination.
 ///
-/// Enforces strict Zip-Slip protection:
+/// Zip-Slip protection, together with `Extractor`, which looks for links on the disk:
 /// - Rejects NUL bytes, drive prefixes (`C:\`; on Windows any `:`), UNC prefixes (`\\host\share`), root `/`, and `..`.
 /// - Normalizes Windows and POSIX separators (`\` -> `/`).
 /// - Rejects Windows reserved device names (`CON`, `NUL`, `COM1`, etc.).
-/// - Ensures every existing parent directory along the resolved path does not escape
-///   `dest_root` via symlinks/junctions.
-pub fn sanitize_extract_path(dest_root: &Path, raw_entry_path: &str) -> Result<PathBuf, RustyRarError> {
-    let mut out = dest_root.to_path_buf();
-    out.extend(clean_entry_path(raw_entry_path)?.split('/'));
-    verify_contained_path(dest_root, &out, raw_entry_path)?;
-    Ok(out)
-}
-
-/// The checks of `sanitize_extract_path` that need no disk access. Returns the relative path.
 pub(crate) fn clean_entry_path(raw_entry_path: &str) -> Result<String, RustyRarError> {
     clean_entry_path_for(raw_entry_path, cfg!(windows))
 }
@@ -127,101 +116,6 @@ pub fn normalize_archive_entry_path(raw: &str) -> Result<String, RustyRarError> 
     Ok(clean_parts.join("/"))
 }
 
-/// Verify that `target` does not escape `dest_root` through an existing symlink/junction.
-///
-/// The caller already rejects `..`, drive letters and absolute paths, so only a link
-/// inside `dest_root` can lead out. A link check on each path part is cheap; a full path
-/// resolution is not, so it runs only when a link is really found. This keeps a many-file
-/// extraction fast.
-pub fn verify_contained_path(
-    dest_root: &Path,
-    target: &Path,
-    raw_entry_path: &str,
-) -> Result<(), RustyRarError> {
-    let Ok(rest) = target.strip_prefix(dest_root) else {
-        return Err(RustyRarError::UnsafePath {
-            entry: raw_entry_path.to_owned(),
-            reason: format!("path is outside '{}'", dest_root.display()),
-        });
-    };
-    fs::create_dir_all(dest_root)?;
-
-    #[cfg(windows)]
-    use std::os::windows::fs::MetadataExt;
-
-    // A reparse point (symlink or junction) anywhere on the path can redirect
-    // outside dest_root, so treat both like a link. This keeps the fast path for
-    // normal files while closing the junction escape on Windows.
-    fn is_reparse_point(meta: &fs::Metadata) -> bool {
-        #[cfg(windows)]
-        {
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-            meta.file_type().is_symlink()
-                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        }
-        #[cfg(not(windows))]
-        {
-            meta.file_type().is_symlink()
-        }
-    }
-
-    let root_is_link = fs::symlink_metadata(dest_root)
-        .map(|m| is_reparse_point(&m))
-        .unwrap_or(false);
-    let mut link_on_path = root_is_link;
-
-    let mut probe = dest_root.to_path_buf();
-    for part in rest.components() {
-        probe.push(part);
-        match fs::symlink_metadata(&probe) {
-            Ok(meta) => {
-                if is_reparse_point(&meta) {
-                    link_on_path = true;
-                    break;
-                }
-            }
-            // Not created yet, so nothing below it can be a link.
-            Err(_) => break,
-        }
-    }
-
-    // A link is on the path: resolve both sides once and compare them.
-    if link_on_path {
-        let canon_root = fs::canonicalize(dest_root)?;
-        let mut probe = target.to_path_buf();
-        while !probe.exists() {
-            if !probe.pop() {
-                break;
-            }
-        }
-        if probe.exists() {
-            let canon_existing = fs::canonicalize(&probe)?;
-            if !canon_existing.starts_with(&canon_root) {
-                return Err(RustyRarError::UnsafePath {
-                    entry: raw_entry_path.to_owned(),
-                    reason: format!(
-                        "resolved ancestor '{}' escapes target root '{}'",
-                        canon_existing.display(),
-                        canon_root.display()
-                    ),
-                });
-            }
-        }
-    }
-
-    // Also forbid overwriting an existing symlink at the exact destination path.
-    if let Ok(meta) = fs::symlink_metadata(target) {
-        if meta.file_type().is_symlink() {
-            return Err(RustyRarError::UnsafePath {
-                entry: raw_entry_path.to_owned(),
-                reason: "destination path is a symbolic link".to_owned(),
-            });
-        }
-    }
-
-    Ok(())
-}
-
 fn is_windows_reserved_name(segment: &str) -> bool {
     let stem = segment.split('.').next().unwrap_or(segment);
     let upper = stem.to_ascii_uppercase();
@@ -255,11 +149,9 @@ fn is_windows_reserved_name(segment: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
 
     #[test]
     fn rejects_zip_slip_variants() {
-        let dir = TempDir::new().unwrap();
         let bad_cases = [
             "../evil.txt",
             "a/../../evil.txt",
@@ -273,7 +165,7 @@ mod tests {
             "foo\0bar.txt",
         ];
         for bad in bad_cases {
-            let res = sanitize_extract_path(dir.path(), bad);
+            let res = clean_entry_path(bad);
             assert!(res.is_err(), "expected Zip-Slip rejection for '{bad}'");
         }
     }
@@ -289,33 +181,10 @@ mod tests {
         assert_eq!(clean_entry_path_for("a/plain.txt", true).unwrap(), "a/plain.txt");
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn sanitize_rejects_a_drive_prefix_in_a_later_segment() {
-        let dir = TempDir::new().unwrap();
-        for bad in ["a/C:evil.txt", "./C:/evil.txt", "a/file.txt:stream"] {
-            let res = sanitize_extract_path(dir.path(), bad);
-            assert!(matches!(res, Err(RustyRarError::UnsafePath { .. })), "'{bad}'");
-        }
-    }
-
-    #[test]
-    fn a_target_outside_the_root_is_not_contained() {
-        let dir = TempDir::new().unwrap();
-        let root = dir.path().join("dest");
-        let res = verify_contained_path(&root, &dir.path().join("evil.txt"), "evil.txt");
-        assert!(matches!(res, Err(RustyRarError::UnsafePath { .. })));
-        verify_contained_path(&root, &root.join("fine.txt"), "fine.txt").unwrap();
-    }
-
     #[test]
     fn accepts_safe_nested_paths() {
-        let dir = TempDir::new().unwrap();
-        let ok = sanitize_extract_path(dir.path(), "./crates/core/src/lib.rs").unwrap();
-        assert!(ok.starts_with(dir.path()));
-        assert!(ok.ends_with(Path::new("crates").join("core").join("src").join("lib.rs")));
-
-        let win_sep = sanitize_extract_path(dir.path(), "docs\\readme.md").unwrap();
-        assert!(win_sep.ends_with(Path::new("docs").join("readme.md")));
+        let clean = |raw| clean_entry_path(raw).unwrap();
+        assert_eq!(clean("./crates/core/src/lib.rs"), "crates/core/src/lib.rs");
+        assert_eq!(clean("docs\\readme.md"), "docs/readme.md");
     }
 }

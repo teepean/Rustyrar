@@ -556,12 +556,6 @@ fn extraction_cancel_leaves_no_partial_files() {
         .unwrap();
 
         let out_dir = tmp.path().join(format!("out_{:?}", format));
-        // Gz and Zst hold no entry name: the output is the archive name without its suffix.
-        let expected = out_dir.join(match format {
-            ArchiveFormat::Gz | ArchiveFormat::Zst => "big",
-            _ => "big.bin",
-        });
-
         let cancel2 = CancelToken::new();
         let trigger = cancel2.clone();
         let bytes_at_cancel = Arc::new(AtomicU64::new(0));
@@ -601,12 +595,9 @@ fn extraction_cancel_leaves_no_partial_files() {
         );
         assert!(matches!(res, Err(RustyRarError::Cancelled)), "{format:?}: {res:?}");
 
-        // The single extracted file must not be left behind (partially or fully).
-        assert!(
-            !expected.exists(),
-            "{format:?}: partial file left behind at {}",
-            expected.display()
-        );
+        // Nothing may be left behind: no file, whole or partial, and no temporary file.
+        let left: Vec<_> = fs::read_dir(&out_dir).unwrap().map(|e| e.unwrap().path()).collect();
+        assert!(left.is_empty(), "{format:?}: left behind: {left:?}");
     }
 }
 

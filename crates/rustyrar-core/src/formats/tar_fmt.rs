@@ -2,12 +2,14 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::Path;
-use tar::{Archive, Builder, EntryType};
+use std::time::{Duration, SystemTime};
+use tar::{Archive, Builder};
 
+use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::{
-    build_listing_from_volumes, collect_input_items, format_unix_timestamp, make_entry,
+    WholeEntry, build_listing_from_volumes, collect_input_items, format_unix_timestamp, make_entry,
     matches_selection,
 };
 use crate::model::{
@@ -16,7 +18,7 @@ use crate::model::{
 };
 use crate::preview::{build_preview, max_preview_bytes_for_entry};
 use crate::progress::{CancelToken, ProgressTracker, TrackedReader, TrackedWriter};
-use crate::security::{normalize_archive_entry_path, sanitize_extract_path};
+use crate::security::normalize_archive_entry_path;
 use crate::volume::{ArchiveSink, MultiVolumeReader, resolve_volume_set};
 use crate::RustyRarError;
 
@@ -197,79 +199,31 @@ pub fn write_tar_items<W: Write>(
 
 pub fn extract_tar(
     archive_path: &Path,
-    dest_dir: &Path,
     format: ArchiveFormat,
     selected: &[String],
-    overwrite: bool,
-    tracker: &ProgressTracker,
-    cancel: &CancelToken,
-) -> Result<OperationSummary, RustyRarError> {
-    cancel.check()?;
+    ex: &Extractor<'_>,
+) -> Result<(), RustyRarError> {
     let vol_set = resolve_volume_set(archive_path)?;
-    let vol_count = vol_set.volume_count();
-    fs::create_dir_all(dest_dir)?;
-
+    let reader = BufReader::new(MultiVolumeReader::open(&vol_set)?);
     match format {
         ArchiveFormat::Gz => {
-            let out_name = gzip_inner_name(&vol_set.logical_archive_path);
-            let target = sanitize_extract_path(dest_dir, &out_name)?;
-            if target.exists() && !overwrite {
-                return Err(RustyRarError::AlreadyExists(target.display().to_string()));
-            }
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            tracker.set_totals(1, vol_set.total_size);
-            tracker.set_current_file(&out_name);
-            let is_new = !target.exists();
-            let mut decoder = GzDecoder::new(BufReader::new(MultiVolumeReader::open(&vol_set)?));
-            let mut out = TrackedWriter::new(BufWriter::new(File::create(&target)?), tracker, cancel);
-            let copy_res = io::copy(&mut decoder, &mut out);
-            if copy_res.is_err() && cancel.is_cancelled() && is_new {
-                let _ = fs::remove_file(&target);
-            }
-            copy_res?;
-            out.flush()?;
-            tracker.inc_files(1);
-            tracker.finish();
-            let snap = tracker.snapshot();
-            Ok(OperationSummary {
-                output_path: dest_dir.to_path_buf(),
-                format,
-                files_processed: 1,
-                bytes_processed: snap.bytes_done,
-                elapsed_ms: snap.elapsed_ms,
-                average_speed_mb_s: snap.speed_mb_s,
-                volume_count: vol_count,
-                skipped: Vec::new(),
-            })
+            ex.tracker.set_totals(1, vol_set.total_size);
+            let name = gzip_inner_name(&vol_set.logical_archive_path);
+            let mut decoder = GzDecoder::new(reader);
+            let meta = EntryMeta {
+                mode: None,
+                modified: decoder.header().and_then(|h| h.mtime_as_datetime()),
+            };
+            let Some(mut out) = ex.file(&name, meta)? else {
+                return Ok(());
+            };
+            io::copy(&mut decoder, &mut out)?;
+            out.commit()
         }
-        ArchiveFormat::Tar => extract_tar_stream(
-            BufReader::new(MultiVolumeReader::open(&vol_set)?),
-            dest_dir,
-            format,
-            vol_count,
-            selected,
-            overwrite,
-            tracker,
-            cancel,
-        ),
-        ArchiveFormat::TarGz => extract_tar_stream(
-            GzDecoder::new(BufReader::new(MultiVolumeReader::open(&vol_set)?)),
-            dest_dir,
-            format,
-            vol_count,
-            selected,
-            overwrite,
-            tracker,
-            cancel,
-        ),
+        ArchiveFormat::Tar => extract_tar_stream(reader, selected, ex),
+        ArchiveFormat::TarGz => extract_tar_stream(GzDecoder::new(reader), selected, ex),
         ArchiveFormat::TarZst => {
-            let dec =
-                zstd::stream::read::Decoder::new(BufReader::new(MultiVolumeReader::open(&vol_set)?))?;
-            extract_tar_stream(
-                dec, dest_dir, format, vol_count, selected, overwrite, tracker, cancel,
-            )
+            extract_tar_stream(zstd::stream::read::Decoder::new(reader)?, selected, ex)
         }
         _ => Err(RustyRarError::UnsupportedFormat(
             archive_path.display().to_string(),
@@ -279,81 +233,49 @@ pub fn extract_tar(
 
 fn extract_tar_stream<R: Read>(
     reader: R,
-    dest_dir: &Path,
-    format: ArchiveFormat,
-    volume_count: usize,
     selected: &[String],
-    overwrite: bool,
-    tracker: &ProgressTracker,
-    cancel: &CancelToken,
-) -> Result<OperationSummary, RustyRarError> {
+    ex: &Extractor<'_>,
+) -> Result<(), RustyRarError> {
     let mut archive = Archive::new(reader);
     for entry_res in archive.entries()? {
-        cancel.check()?;
+        ex.cancel.check()?;
         let mut entry = entry_res?;
         let raw_path = entry.path()?.to_string_lossy().into_owned();
         if raw_path.is_empty() || raw_path == "." || raw_path == "./" {
             continue;
         }
-        let kind = entry.header().entry_type();
-
-        // Reject symlinks and hardlinks in untrusted archives to prevent Zip-Slip / link attacks.
-        if kind == EntryType::Symlink || kind == EntryType::Link {
-            if let Ok(Some(link_target)) = entry.link_name() {
-                let link_str = link_target.to_string_lossy();
-                if sanitize_extract_path(dest_dir, &link_str).is_err() {
-                    return Err(RustyRarError::UnsafePath {
-                        entry: raw_path,
-                        reason: format!("symlink/hardlink target '{link_str}' escapes destination"),
-                    });
-                }
-            }
-            continue;
-        }
-
         let norm = normalize_archive_entry_path(&raw_path)?;
         if norm.is_empty() || !matches_selection(&norm, selected) {
             continue;
         }
 
-        let target = sanitize_extract_path(dest_dir, &raw_path)?;
-        tracker.set_current_file(&norm);
-
+        let header = entry.header();
+        let kind = header.entry_type();
+        let meta = EntryMeta {
+            mode: header.mode().ok(),
+            modified: header
+                .mtime()
+                .ok()
+                .and_then(|secs| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs))),
+        };
         if kind.is_dir() {
-            fs::create_dir_all(&target)?;
-            continue;
+            ex.dir(&raw_path, meta)?;
+        } else if kind.is_symlink() || kind.is_hard_link() {
+            // A link without a target gets an empty one, which is reported.
+            let target = entry.link_name()?.unwrap_or_default();
+            let target = target.to_string_lossy();
+            if kind.is_symlink() {
+                ex.symlink(&raw_path, &target)?;
+            } else {
+                ex.hardlink(&raw_path, &target)?;
+            }
+        } else if let Some(mut out) = ex.file(&raw_path, meta)? {
+            let size = entry.size();
+            io::copy(&mut WholeEntry::new(&mut entry, size), &mut out)?;
+            out.commit()?;
         }
-
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if target.exists() && !overwrite {
-            return Err(RustyRarError::AlreadyExists(target.display().to_string()));
-        }
-        let is_new = !target.exists();
-
-        let mut writer = TrackedWriter::new(BufWriter::new(File::create(&target)?), tracker, cancel);
-        let copy_res = io::copy(&mut entry, &mut writer);
-        if copy_res.is_err() && is_new {
-            let _ = fs::remove_file(&target);
-        }
-        copy_res?;
-        writer.flush()?;
-        tracker.inc_files(1);
     }
-
-    tracker.finish();
-    let snap = tracker.snapshot();
-    Ok(OperationSummary {
-        output_path: dest_dir.to_path_buf(),
-        format,
-        files_processed: snap.files_done,
-        bytes_processed: snap.bytes_done,
-        elapsed_ms: snap.elapsed_ms,
-        average_speed_mb_s: snap.speed_mb_s,
-        volume_count,
-        skipped: Vec::new(),
-    })
+    Ok(())
 }
 
 pub fn test_tar(

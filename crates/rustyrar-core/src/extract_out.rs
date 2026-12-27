@@ -40,8 +40,8 @@ pub struct Extractor<'a> {
     root: PathBuf,
     overwrite: bool,
     on_conflict: Option<ConflictHandler<'a>>,
-    tracker: &'a ProgressTracker,
-    cancel: &'a CancelToken,
+    pub(crate) tracker: &'a ProgressTracker,
+    pub(crate) cancel: &'a CancelToken,
     state: Mutex<State>,
 }
 
@@ -52,12 +52,20 @@ struct State {
     placed: HashMap<String, Placed>,
     /// Every file and folder made by this extraction. Tells them from what was there before.
     written: HashSet<FileId>,
-    /// Folders made by this extraction, with the details to set at the end.
-    dirs: HashMap<FileId, (PathBuf, EntryMeta)>,
+    /// Folders made by this extraction that have an entry of their own.
+    dirs: HashMap<FileId, Dir>,
     /// Decisions already made, by `Slot::key`, so nobody is asked twice.
     choices: HashMap<String, (Existing, ConflictChoice)>,
     links: Vec<Link>,
     skipped: Vec<SkippedEntry>,
+}
+
+/// A folder, with the details to set at the end.
+struct Dir {
+    path: PathBuf,
+    /// The cleaned entry path, for reports.
+    name: String,
+    meta: EntryMeta,
 }
 
 struct Placed {
@@ -104,6 +112,7 @@ enum Decision {
 /// Where an entry ended up, and for a link, the file it replaced.
 struct Landed {
     path: PathBuf,
+    id: FileId,
     old: Option<TempPath>,
 }
 
@@ -129,7 +138,8 @@ fn id_of(path: &Path) -> io::Result<FileId> {
     file_id(path, &fs::symlink_metadata(path)?)
 }
 
-fn entry_key(raw: &str) -> String {
+/// Entries with the same key are the same file, and the last one wins.
+pub(crate) fn entry_key(raw: &str) -> String {
     let parts: Vec<&str> = raw.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
     parts.join("/")
 }
@@ -182,11 +192,19 @@ impl<'a> Extractor<'a> {
         self.cancel.check()?;
         let name = clean_entry_path(raw)?;
         let mut state = self.lock();
-        if let Some(path) = self.enter(&mut state, &name, &name)?
-            && let Some(dir) = state.dirs.get_mut(&id_of(&path)?)
-        {
-            dir.1 = meta;
+        if let Some(path) = self.enter(&mut state, &name, &name)? {
+            let id = id_of(&path)?;
+            if state.written.contains(&id) {
+                state.dirs.insert(id, Dir { path, name, meta });
+            }
         }
+        Ok(())
+    }
+
+    /// Report an entry that a format cannot extract.
+    pub(crate) fn skip(&self, raw: &str, reason: &str) -> Result<(), RustyRarError> {
+        let name = clean_entry_path(raw)?;
+        self.lock().skip(&name, reason);
         Ok(())
     }
 
@@ -310,8 +328,9 @@ impl<'a> Extractor<'a> {
         }
     }
 
-    /// Go into `folder` below the destination, making what is missing, and return its path with
-    /// links resolved. A link that was there before may be followed if it stays inside.
+    /// Go into `folder` below the destination, making what is missing, and return its path. That
+    /// always starts with `dest`, and the rest has its links resolved. A link that was there
+    /// before may be followed if it stays inside.
     /// `None` means that something else has the name of a folder; then `entry` is reported.
     fn enter(
         &self,
@@ -324,14 +343,13 @@ impl<'a> Extractor<'a> {
             path.push(part);
             let is_dir = match fs::symlink_metadata(&path) {
                 Ok(meta) if meta.is_symlink() => match fs::canonicalize(&path) {
-                    Ok(real) if !real.starts_with(&self.root) => {
-                        return Err(RustyRarError::UnsafePath {
-                            entry: entry.to_owned(),
-                            reason: format!("'{}' leads outside the destination", path.display()),
-                        });
-                    }
                     Ok(real) => {
-                        path = real;
+                        let Ok(inside) = real.strip_prefix(&self.root) else {
+                            let reason =
+                                format!("'{}' leads outside the destination", path.display());
+                            return Err(RustyRarError::UnsafePath { entry: entry.to_owned(), reason });
+                        };
+                        path = self.dest.join(inside);
                         path.is_dir()
                     }
                     Err(_) => false,
@@ -339,9 +357,7 @@ impl<'a> Extractor<'a> {
                 Ok(meta) => meta.is_dir(),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     fs::create_dir(&path)?;
-                    let id = id_of(&path)?;
-                    state.written.insert(id.clone());
-                    state.dirs.insert(id, (path.clone(), EntryMeta::default()));
+                    state.written.insert(id_of(&path)?);
                     true
                 }
                 Err(e) => return Err(e.into()),
@@ -447,11 +463,11 @@ impl<'a> Extractor<'a> {
         state.written.insert(id.clone());
         let placed = Placed {
             path: path.clone(),
-            id,
+            id: id.clone(),
             seq: slot.seq,
         };
         state.placed.insert(slot.key.clone(), placed);
-        Ok(Some(Landed { path, old }))
+        Ok(Some(Landed { path, id, old }))
     }
 
     /// "name 2.ext", "name 3.ext" and so on.
@@ -502,30 +518,37 @@ impl<'a> Extractor<'a> {
 
         // A link can lead out through another one that was created after it, so check them all
         // at the end, also after an error. Every step of a link must stay inside, so a link that
-        // passes does not depend on one that is removed.
-        let escapes: Vec<bool> = created
-            .iter()
-            .map(|(_, landed)| {
-                !fs::read_link(&landed.path).is_ok_and(|target| {
-                    self.stays_inside(parent_of(&landed.path), target)
-                })
-            })
-            .collect();
-        for ((link, landed), escapes) in created.into_iter().zip(escapes).rev() {
-            if !escapes {
-                self.tracker.inc_files(1);
-                continue;
+        // passes does not depend on one that is removed. But removing a link can bring back what
+        // it had replaced, an earlier link among them, so check again until nothing is removed.
+        loop {
+            let (escaping, safe): (Vec<_>, Vec<_>) =
+                created.into_iter().partition(|(_, landed)| self.leads_out(landed));
+            created = safe;
+            if escaping.is_empty() {
+                break;
             }
-            if landed.old.is_some() {
-                restore(landed.old, &landed.path);
-            } else if let Err(e) = fs::remove_file(&landed.path) {
-                result = result.and(Err(e.into()));
-                continue;
+            for (link, landed) in escaping.into_iter().rev() {
+                if landed.old.is_some() {
+                    restore(landed.old, &landed.path);
+                } else if let Err(e) = fs::remove_file(&landed.path) {
+                    result = result.and(Err(e.into()));
+                    continue;
+                }
+                let reason = format!("link to '{}' leads outside the destination", link.target);
+                state.skip(&link.slot.name, reason);
             }
-            let reason = format!("link to '{}' leads outside the destination", link.target);
-            state.skip(&link.slot.name, reason);
         }
+        self.tracker.inc_files(created.len() as u64);
         result
+    }
+
+    /// Whether a created link leads outside. False for one that a later link has replaced.
+    fn leads_out(&self, landed: &Landed) -> bool {
+        if !id_of(&landed.path).is_ok_and(|id| id == landed.id) {
+            return false;
+        }
+        !fs::read_link(&landed.path)
+            .is_ok_and(|target| self.stays_inside(parent_of(&landed.path), target))
     }
 
     fn create_hardlink(&self, state: &mut State, link: &Link) -> Result<(), RustyRarError> {
@@ -645,9 +668,10 @@ impl OutFile<'_> {
         let temp = temp.into_temp_path();
 
         let mut state = extractor.lock();
-        if extractor.place(&mut state, &self.slot, temp)?.is_some()
-            && let Err(e) = details
-        {
+        if extractor.place(&mut state, &self.slot, temp)?.is_none() {
+            return Ok(());
+        }
+        if let Err(e) = details {
             report_details(&mut state, &self.slot.name, &e);
         }
         drop(state);
@@ -715,14 +739,11 @@ fn make_symlink(_target: &str, _path: &Path) -> io::Result<()> {
 
 /// Set the modes and dates of the new folders, the deepest first: a mode may close a folder.
 fn restore_dirs(state: &mut State) {
-    let mut dirs: Vec<_> = std::mem::take(&mut state.dirs).into_values().collect();
-    dirs.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
-    for (path, meta) in dirs {
-        if meta.mode.is_none() && meta.modified.is_none() {
-            continue;
-        }
-        if let Err(e) = set_dir_details(&path, meta) {
-            report_details(state, &path.to_string_lossy(), &e);
+    let mut dirs: Vec<Dir> = std::mem::take(&mut state.dirs).into_values().collect();
+    dirs.sort_by_key(|dir| std::cmp::Reverse(dir.path.components().count()));
+    for dir in dirs {
+        if let Err(e) = set_dir_details(&dir.path, dir.meta) {
+            report_details(state, &dir.name, &e);
         }
     }
 }

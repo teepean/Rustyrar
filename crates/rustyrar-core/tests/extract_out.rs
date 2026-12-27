@@ -252,7 +252,7 @@ fn the_last_entry_wins_even_when_it_is_written_first() {
     second.commit().unwrap();
     first.write_all(b"first").unwrap();
     first.commit().unwrap();
-    done(ex);
+    assert_eq!(done(ex).files_processed, 1, "only written files count");
     assert_eq!(fx.read("a.txt"), "second");
     assert_eq!(fx.names(), ["a.txt"]);
 }
@@ -450,7 +450,7 @@ fn writing_waits_while_paused() {
 // ---- The entry point ----
 
 #[test]
-fn extract_archive_with_never_replaces_without_asking() {
+fn extract_archive_with_asks_before_it_replaces() {
     let fx = Fixture::new();
     let archive = fx.parent.join("t.tar");
     let mut tar = tar::Builder::new(fs::File::create(&archive).unwrap());
@@ -467,8 +467,8 @@ fn extract_archive_with_never_replaces_without_asking() {
         selected_entries: Vec::new(),
         overwrite: true,
     };
-    // Until the formats use the output layer this is an error; afterwards the file is skipped.
-    let _ = extract_archive_with(&opts, 1, &fx.tracker, &fx.cancel, Some(&skip));
+    let summary = extract_archive_with(&opts, 1, &fx.tracker, &fx.cancel, Some(&skip)).unwrap();
+    assert_eq!(skipped(&summary), ["a.txt"]);
     assert_eq!(fx.read("a.txt"), "old");
     extract_archive_with(&opts, 1, &fx.tracker, &fx.cancel, None).unwrap();
     assert_eq!(fx.read("a.txt"), "new");
@@ -575,6 +575,39 @@ mod unix {
     }
 
     #[test]
+    fn a_folder_is_reported_by_its_entry_name() {
+        let fx = Fixture::new();
+        let ex = fx.open(false, None);
+        ex.dir("d/in/", meta(0o755, 0)).unwrap();
+        // A folder that cannot be opened, so its details cannot be set.
+        fs::set_permissions(fx.dest.join("d/in"), fs::Permissions::from_mode(0)).unwrap();
+        let summary = done(ex);
+        assert_eq!(skipped(&summary), ["d/in"]);
+        fs::set_permissions(fx.dest.join("d/in"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// One folder is reached through an old link and the one inside it directly. The destination
+    /// is itself a link to a deeper place, so resolved paths have more parts than others.
+    #[test]
+    fn folders_reached_through_links_are_also_closed_last() {
+        let fx = Fixture::new();
+        let deep = fx.parent.join("1/2/3/4/deep");
+        fs::create_dir_all(deep.join("real")).unwrap();
+        symlink("real", deep.join("link")).unwrap();
+        let dest = fx.parent.join("short");
+        symlink(&deep, &dest).unwrap();
+        let ex = Extractor::new(&dest, false, None, &fx.tracker, &fx.cancel).unwrap();
+        ex.dir("link/closed", meta(0o600, 1_000_000_000)).unwrap();
+        ex.dir("real/closed/in", meta(0o700, 1_000_000_000)).unwrap();
+        let summary = done(ex);
+        let closed = deep.join("real/closed");
+        assert_eq!(mode(&closed), 0o600);
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(summary.skipped.is_empty(), "{:?}", summary.skipped);
+        assert_eq!(mode(&closed.join("in")), 0o700);
+    }
+
+    #[test]
     fn an_existing_folder_keeps_its_mode_and_date() {
         let fx = Fixture::new();
         let dir = fx.dest.join("d");
@@ -661,6 +694,32 @@ mod unix {
         let res = ex.finish(ArchiveFormat::Tar, 1);
         assert!(matches!(res, Err(RustyRarError::AlreadyExists(_))));
         assert_eq!(fx.names(), ["x", "z"]);
+    }
+
+    /// `P` takes the place of `p` and is then removed, which brings `p` back.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_link_is_checked_again_when_the_one_that_replaced_it_is_removed() {
+        let fx = Fixture::new();
+        let ex = fx.open(false, Some(&replace));
+        put(&ex, "t", "target");
+        ex.symlink("p", "t").unwrap();
+        ex.symlink("P", "x/..").unwrap();
+        ex.symlink("x", ".").unwrap();
+        let summary = done(ex);
+        assert_eq!(skipped(&summary), ["P"]);
+        assert_eq!(fs::read_link(fx.dest.join("p")).unwrap(), Path::new("t"));
+        assert_eq!(fx.names().len(), 3);
+
+        // The one that comes back can be unsafe too.
+        let fx = Fixture::new();
+        let ex = fx.open(false, Some(&replace));
+        ex.symlink("p", "x/../t").unwrap();
+        ex.symlink("P", "x/..").unwrap();
+        ex.symlink("x", ".").unwrap();
+        let summary = done(ex);
+        assert_eq!(skipped(&summary), ["P", "p"]);
+        assert_eq!(fx.names(), ["x"]);
     }
 
     #[test]

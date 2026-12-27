@@ -6,48 +6,16 @@ pub mod zstd_fmt;
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 use walkdir::WalkDir;
 
-use crate::progress::CancelToken;
+use crate::extract_out::Extractor;
 use crate::model::{ArchiveEntry, ArchiveFormat, ArchiveListing};
 use crate::security::normalize_archive_entry_path;
 use crate::volume::VolumeSet;
 use crate::RustyRarError;
-
-/// Tracks files created during an extraction so they can be removed if the operation is cancelled.
-/// Only files that did not exist before extraction are tracked, so pre-existing files are never deleted.
-pub struct PartialFileGuard {
-    paths: Vec<PathBuf>,
-    cancel: CancelToken,
-}
-
-impl PartialFileGuard {
-    pub fn new(cancel: CancelToken) -> Self {
-        Self {
-            paths: Vec::new(),
-            cancel,
-        }
-    }
-
-    pub fn track(&mut self, path: PathBuf) {
-        self.paths.push(path);
-    }
-
-    pub fn disarm(&mut self) {
-        self.paths.clear();
-    }
-}
-
-impl Drop for PartialFileGuard {
-    fn drop(&mut self) {
-        if self.cancel.is_cancelled() {
-            for p in &self.paths {
-                let _ = fs::remove_file(p);
-            }
-        }
-    }
-}
 
 /// Source item collected from disk for archiving.
 #[derive(Debug, Clone)]
@@ -264,4 +232,67 @@ pub fn matches_selection(entry_path: &str, selected: &[String]) -> bool {
 pub fn format_unix_timestamp(secs: u64) -> Option<String> {
     chrono::DateTime::from_timestamp(secs as i64, 0)
         .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+}
+
+/// Reads the data of an entry and fails if it ends before `left` bytes. Some libraries take an
+/// archive that is cut off for the end of the entry.
+pub(crate) struct WholeEntry<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R> WholeEntry<R> {
+    pub fn new(inner: R, size: u64) -> Self {
+        Self { inner, left: size }
+    }
+}
+
+impl<R: Read> Read for WholeEntry<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 && !buf.is_empty() && self.left > 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.left = self.left.saturating_sub(n as u64);
+        Ok(n)
+    }
+}
+
+/// Whether to make a link of an entry with this Unix mode. ZIP and 7Z store the target of a link
+/// as its content, and other systems get that content as a file.
+pub(crate) fn is_symlink_mode(mode: Option<u32>) -> bool {
+    cfg!(unix) && mode.is_some_and(|m| m & 0o170000 == 0o120000)
+}
+
+/// The content of a symbolic link entry: its target. `None` if it cannot be one.
+pub(crate) fn read_link_target(mut reader: impl Read) -> io::Result<Option<String>> {
+    // Longer than any system allows.
+    const MAX_LEN: u64 = 64 * 1024;
+    let mut target = Vec::new();
+    reader.by_ref().take(MAX_LEN + 1).read_to_end(&mut target)?;
+    if target.len() as u64 > MAX_LEN {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(target).ok())
+}
+
+/// Add a symbolic link with the result of `read_link_target`.
+pub(crate) fn add_symlink(
+    ex: &Extractor<'_>,
+    raw: &str,
+    target: Option<String>,
+) -> Result<(), RustyRarError> {
+    match target {
+        Some(target) => ex.symlink(raw, &target),
+        None => ex.skip(raw, "its link target is not a valid path"),
+    }
+}
+
+/// 7Z and RAR count time in steps of 100 ns since 1601.
+pub(crate) fn from_windows_time(ticks: u64) -> Option<SystemTime> {
+    const UNIX_EPOCH_SECS: u64 = 11_644_473_600;
+    let since_1601 = Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100);
+    SystemTime::UNIX_EPOCH
+        .checked_sub(Duration::from_secs(UNIX_EPOCH_SECS))?
+        .checked_add(since_1601)
 }

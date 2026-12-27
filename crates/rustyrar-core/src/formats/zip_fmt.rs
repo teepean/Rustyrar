@@ -1,19 +1,24 @@
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::Path;
+use std::time::{Duration, SystemTime};
+use zip::read::ZipFile;
 use zip::write::SimpleFileOptions;
-use zip::{AesMode, CompressionMethod, ZipArchive, ZipWriter};
+use zip::{AesMode, CompressionMethod, System, ZipArchive, ZipWriter};
 
+use crate::extract_out::{EntryMeta, Extractor, entry_key};
 use crate::formats::{
-    build_listing_from_volumes, collect_input_items, make_entry, matches_selection,
+    add_symlink, build_listing_from_volumes, collect_input_items, is_symlink_mode, make_entry,
+    matches_selection, read_link_target,
 };
 use crate::model::{
     ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent, TestSummary,
 };
 use crate::preview::{build_preview, max_preview_bytes_for_entry};
 use crate::progress::{CancelToken, ProgressTracker, TrackedWriter};
-use crate::security::{normalize_archive_entry_path, sanitize_extract_path};
+use crate::security::normalize_archive_entry_path;
 use crate::volume::{ArchiveSink, MultiVolumeReader, resolve_volume_set};
 use crate::RustyRarError;
 
@@ -268,148 +273,156 @@ pub fn create_zip(
     })
 }
 
-/// Extract a `.zip` (or split `.zip.001`..) archive in parallel using Rayon worker-local `ZipArchive` handles,
-/// enforcing Zip-Slip protection on every entry.
+/// Extract a `.zip` (or split `.zip.001`..) archive in parallel using Rayon worker-local `ZipArchive` handles.
 pub fn extract_zip(
     archive_path: &Path,
-    dest_dir: &Path,
     password: Option<&str>,
     selected: &[String],
-    overwrite: bool,
     threads: usize,
-    tracker: &ProgressTracker,
-    cancel: &CancelToken,
-) -> Result<OperationSummary, RustyRarError> {
-    cancel.check()?;
+    ex: &Extractor<'_>,
+) -> Result<(), RustyRarError> {
     let vol_set = resolve_volume_set(archive_path)?;
-    fs::create_dir_all(dest_dir)?;
-
-    let mut partial_guard = super::PartialFileGuard::new(cancel.clone());
-
     let mut index_archive = ZipArchive::new(BufReader::new(MultiVolumeReader::open(&vol_set)?))?;
-    let mut file_indices: Vec<usize> = Vec::new();
+    let mut dirs: Vec<(String, EntryMeta)> = Vec::new();
+    // Entries with the same name stay together, so that they are opened in archive order and the
+    // last one wins.
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut group_of: HashMap<String, usize> = HashMap::new();
+    let mut total_files = 0u64;
     let mut total_bytes = 0u64;
 
+    // Opening an entry checks its password, so a wrong one is found before anything is written.
     for i in 0..index_archive.len() {
-        cancel.check()?;
-        let mut need_decrypt = false;
-        let basic = match index_archive.by_index(i) {
-            Ok(e) => Some((e.name()?.into_owned(), e.is_dir(), e.size())),
-            Err(zip::result::ZipError::UnsupportedArchive(_)) => {
-                need_decrypt = true;
-                None
-            }
-            Err(e) => return Err(e.into()),
-        };
-
-        let (raw_name, is_dir, size) = if need_decrypt {
-            let pw = password.ok_or(RustyRarError::PasswordRequired)?;
-            let e = index_archive
-                .by_index_decrypt(i, pw.as_bytes())
-                .map_err(map_zip_decrypt_error)?;
-            (e.name()?.into_owned(), e.is_dir(), e.size())
-        } else {
-            basic.ok_or_else(|| RustyRarError::InvalidInput("missing zip entry metadata".to_owned()))?
-        };
-
+        ex.cancel.check()?;
+        let raw_name = index_archive.by_index_data(i)?.name()?.into_owned();
         let norm = normalize_archive_entry_path(&raw_name)?;
         if norm.is_empty() || !matches_selection(&norm, selected) {
             continue;
         }
-        let target = sanitize_extract_path(dest_dir, &raw_name)?;
-        if is_dir {
-            fs::create_dir_all(&target)?;
-        } else {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            if target.exists() && !overwrite {
-                return Err(RustyRarError::AlreadyExists(target.display().to_string()));
-            }
-            if !target.exists() {
-                partial_guard.track(target.clone());
-            }
-            total_bytes = total_bytes.saturating_add(size);
-            file_indices.push(i);
+        let entry = open_entry(&mut index_archive, i, password)?;
+        if entry.is_dir() {
+            dirs.push((raw_name, entry_meta(&entry)));
+            continue;
         }
+        total_files += 1;
+        total_bytes = total_bytes.saturating_add(entry.size());
+        let group = *group_of.entry(entry_key(&raw_name)).or_insert(groups.len());
+        if group == groups.len() {
+            groups.push(Vec::new());
+        }
+        groups[group].push(i);
     }
 
-    tracker.set_totals(file_indices.len() as u64, total_bytes);
+    ex.tracker.set_totals(total_files, total_bytes);
+    for (raw_name, meta) in dirs {
+        ex.dir(&raw_name, meta)?;
+    }
 
     let pool = build_rayon_pool(threads)?;
-    let pw_owned = password.map(str::to_owned);
-    let volume_paths = vol_set.volumes.clone();
-
     pool.install(|| {
         // One archive handle and one copy buffer per worker thread, made on first use. Opening an
         // archive re-reads its index, so we must not open one for every few files.
-        file_indices
+        groups
             .par_iter()
             .map_init(
                 || None::<(ZipArchive<BufReader<MultiVolumeReader>>, Vec<u8>)>,
-                |worker, &idx| -> Result<(), RustyRarError> {
+                |worker, group| -> Result<(), RustyRarError> {
                     if worker.is_none() {
                         let archive = ZipArchive::new(BufReader::with_capacity(
                             1024 * 1024,
-                            MultiVolumeReader::from_paths(&volume_paths)?,
+                            MultiVolumeReader::from_paths(&vol_set.volumes)?,
                         ))?;
                         *worker = Some((archive, vec![0u8; 1024 * 1024]));
                     }
-                    let (local_archive, copy_buf) = worker.as_mut().expect("worker state");
-                    cancel.check()?;
-                    let mut entry = if let Some(pw) = pw_owned.as_deref() {
-                        local_archive
-                            .by_index_decrypt(idx, pw.as_bytes())
-                            .map_err(map_zip_decrypt_error)?
-                    } else {
-                        match local_archive.by_index(idx) {
-                            Ok(e) => e,
-                            Err(zip::result::ZipError::UnsupportedArchive(_)) => {
-                                return Err(RustyRarError::PasswordRequired);
-                            }
-                            Err(e) => return Err(e.into()),
-                        }
-                    };
-
-                    let raw_name = entry.name()?.into_owned();
-                    let target = sanitize_extract_path(dest_dir, &raw_name)?;
-                    tracker.set_current_file(&raw_name);
-                    if let Some(parent) = target.parent() {
-                        fs::create_dir_all(parent)?;
+                    let (archive, copy_buf) = worker.as_mut().expect("worker state");
+                    for &idx in group {
+                        ex.cancel.check()?;
+                        extract_entry(open_entry(archive, idx, password)?, copy_buf, ex)?;
                     }
-                    let mut writer = TrackedWriter::new(
-                        BufWriter::with_capacity(1024 * 1024, File::create(&target)?),
-                        tracker,
-                        cancel,
-                    );
-                    loop {
-                        let n = entry.read(&mut copy_buf[..])?;
-                        if n == 0 {
-                            break;
-                        }
-                        writer.write_all(&copy_buf[..n])?;
-                    }
-                    writer.flush()?;
-                    tracker.inc_files(1);
                     Ok(())
                 },
             )
             .try_for_each(|result| result)
-    })?;
-
-    partial_guard.disarm();
-    tracker.finish();
-    let snap = tracker.snapshot();
-    Ok(OperationSummary {
-        output_path: dest_dir.to_path_buf(),
-        format: ArchiveFormat::Zip,
-        files_processed: snap.files_done,
-        bytes_processed: snap.bytes_done,
-        elapsed_ms: snap.elapsed_ms,
-        average_speed_mb_s: snap.speed_mb_s,
-        volume_count: vol_set.volume_count(),
-        skipped: Vec::new(),
     })
+}
+
+fn open_entry<'a, R: Read + Seek>(
+    archive: &'a mut ZipArchive<R>,
+    index: usize,
+    password: Option<&str>,
+) -> Result<ZipFile<'a, R>, RustyRarError> {
+    match password {
+        Some(pw) => archive.by_index_decrypt(index, pw.as_bytes()),
+        None => archive.by_index(index),
+    }
+    .map_err(map_zip_decrypt_error)
+}
+
+fn extract_entry<R: Read>(
+    mut entry: ZipFile<'_, R>,
+    copy_buf: &mut [u8],
+    ex: &Extractor<'_>,
+) -> Result<(), RustyRarError> {
+    let raw_name = entry.name()?.into_owned();
+    let meta = entry_meta(&entry);
+    if is_symlink_mode(meta.mode) {
+        let target = read_link_target(&mut entry)?;
+        return add_symlink(ex, &raw_name, target);
+    }
+    let Some(mut out) = ex.file(&raw_name, meta)? else {
+        return Ok(());
+    };
+    // The checksum is checked by the read that finds the end.
+    loop {
+        let n = entry.read(copy_buf)?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&copy_buf[..n])?;
+    }
+    out.commit()
+}
+
+fn entry_meta<R: Read>(entry: &ZipFile<'_, R>) -> EntryMeta {
+    EntryMeta {
+        // For an archive from DOS or Windows the library makes up a mode.
+        mode: entry
+            .unix_mode()
+            .filter(|mode| *mode != 0 && entry.system() != System::Dos),
+        modified: entry
+            .extra_data()
+            .and_then(|extra| extended_mtime(&extra))
+            .or_else(|| local_time(entry.last_modified()?)),
+    }
+}
+
+/// The modification date in the extended timestamp field, if there is one.
+fn extended_mtime(mut extra: &[u8]) -> Option<SystemTime> {
+    const EXTENDED_TIMESTAMP: u16 = 0x5455;
+    const HAS_MTIME: u8 = 1;
+    while let [id0, id1, len0, len1, rest @ ..] = extra {
+        let (field, next) = rest.split_at_checked(u16::from_le_bytes([*len0, *len1]).into())?;
+        if u16::from_le_bytes([*id0, *id1]) == EXTENDED_TIMESTAMP
+            && let [flags, a, b, c, d, ..] = field
+            && flags & HAS_MTIME != 0
+        {
+            let secs = u32::from_le_bytes([*a, *b, *c, *d]);
+            return Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs.into()));
+        }
+        extra = next;
+    }
+    None
+}
+
+/// The DOS date of an entry has no time zone.
+fn local_time(date: zip::DateTime) -> Option<SystemTime> {
+    let day = chrono::NaiveDate::from_ymd_opt(
+        date.year().into(),
+        date.month().into(),
+        date.day().into(),
+    )?;
+    let time = day.and_hms_opt(date.hour().into(), date.minute().into(), date.second().into())?;
+    Some(time.and_local_timezone(chrono::Local).earliest()?.into())
 }
 
 pub fn test_zip(

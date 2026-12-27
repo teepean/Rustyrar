@@ -22,7 +22,7 @@ pub use ops::{
     resolve_extract_destination, test_archive, zip_bomb_ratio,
 };
 pub use progress::{CancelToken, ProgressEvent, ProgressTracker};
-pub use security::{normalize_archive_entry_path, sanitize_extract_path};
+pub use security::normalize_archive_entry_path;
 pub use volume::{
     MIN_VOLUME_SIZE, MultiVolumeReader, MultiVolumeWriter, VolumeKind, VolumeSet,
     format_volume_size, parse_volume_size, resolve_volume_set, strip_split_output_suffix,

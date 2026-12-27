@@ -3,19 +3,21 @@ use sevenz_rust::{
     AesEncoderOptions, Password, SevenZArchiveEntry, SevenZMethodConfiguration, SevenZReader,
     SevenZWriter,
 };
-use std::fs::{self, File};
-use std::io::{self, BufWriter, Read, Write};
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::path::Path;
 
+use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::{
-    build_listing_from_volumes, collect_input_items, make_entry, matches_selection,
+    WholeEntry, add_symlink, build_listing_from_volumes, collect_input_items, from_windows_time,
+    is_symlink_mode, make_entry, matches_selection, read_link_target,
 };
 use crate::model::{
     ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent, TestSummary,
 };
 use crate::preview::{build_preview, max_preview_bytes_for_entry};
 use crate::progress::{CancelToken, ProgressTracker, TrackedReader, TrackedWriter};
-use crate::security::{normalize_archive_entry_path, sanitize_extract_path};
+use crate::security::normalize_archive_entry_path;
 use crate::volume::{ArchiveSink, MultiVolumeReader, resolve_volume_set};
 use crate::RustyRarError;
 
@@ -127,17 +129,11 @@ pub fn create_7z(
 
 pub fn extract_7z(
     archive_path: &Path,
-    dest_dir: &Path,
     password: Option<&str>,
     selected: &[String],
-    overwrite: bool,
-    tracker: &ProgressTracker,
-    cancel: &CancelToken,
-) -> Result<OperationSummary, RustyRarError> {
-    cancel.check()?;
+    ex: &Extractor<'_>,
+) -> Result<(), RustyRarError> {
     let vol_set = resolve_volume_set(archive_path)?;
-    fs::create_dir_all(dest_dir)?;
-
     let pw = password.map(Password::from).unwrap_or_else(Password::empty);
     let mv = MultiVolumeReader::open(&vol_set)?;
     let mut reader = SevenZReader::new(mv, vol_set.total_size, pw)
@@ -150,85 +146,64 @@ pub fn extract_7z(
         .filter(|f| !f.is_directory())
         .count() as u64;
     let total_bytes: u64 = reader.archive().files.iter().map(|f| f.size).sum();
-    tracker.set_totals(total_files, total_bytes);
+    ex.tracker.set_totals(total_files, total_bytes);
 
-    let dest_owned = dest_dir.to_path_buf();
-    let selected_owned = selected.to_vec();
-
-    let mut partial_paths: Vec<std::path::PathBuf> = Vec::new();
-
-    let fe_result = reader
-        .for_each_entries(|entry, r| {
-            if cancel.is_cancelled() {
-                return Err(sevenz_rust::Error::other("operation cancelled"));
-            }
-            let raw_name = entry.name().to_owned();
-            let norm = normalize_archive_entry_path(&raw_name)
-                .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
-            if norm.is_empty() || !matches_selection(&norm, &selected_owned) {
-                if !entry.is_directory() {
-                    io::copy(r, &mut io::sink())?;
-                }
-                return Ok(true);
-            }
-
-            let target = sanitize_extract_path(&dest_owned, &raw_name)
-                .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
-            tracker.set_current_file(&norm);
-
-            if entry.is_directory() {
-                fs::create_dir_all(&target)?;
-                return Ok(true);
-            }
-
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            if target.exists() && !overwrite {
-                return Err(sevenz_rust::Error::other(format!(
-                    "target exists: {}",
-                    target.display()
-                )));
-            }
-            let is_new = !target.exists();
-            if is_new {
-                partial_paths.push(target.clone());
-            }
-
-            let mut writer =
-                TrackedWriter::new(BufWriter::new(File::create(&target)?), tracker, cancel);
-            io::copy(r, &mut writer)?;
-            writer.flush()?;
-            tracker.inc_files(1);
-            Ok(true)
-        })
-        .map_err(|e| {
-            if cancel.is_cancelled() {
-                RustyRarError::Cancelled
-            } else {
-                map_7z_error(e, password.is_some())
-            }
-        });
-
-    if let Err(_) = &fe_result {
-        for p in &partial_paths {
-            let _ = fs::remove_file(p);
+    // The library takes only its own error type, and with a password it reports every I/O error as
+    // a wrong password. So errors that do not come from reading the archive are kept here.
+    let mut failed = None;
+    let mut buf = vec![0u8; 64 * 1024];
+    let result = reader.for_each_entries(|entry, r| {
+        let mut keep = |e: RustyRarError| {
+            failed = Some(e);
+            sevenz_rust::Error::other("extraction stopped")
+        };
+        ex.cancel.check().map_err(&mut keep)?;
+        let raw_name = entry.name();
+        let norm = normalize_archive_entry_path(raw_name).map_err(&mut keep)?;
+        let mut data = WholeEntry::new(r, entry.size);
+        if norm.is_empty() || !matches_selection(&norm, selected) {
+            io::copy(&mut data, &mut io::sink())?;
+            return Ok(true);
         }
-    }
-    fe_result?;
 
-    tracker.finish();
-    let snap = tracker.snapshot();
-    Ok(OperationSummary {
-        output_path: dest_dir.to_path_buf(),
-        format: ArchiveFormat::SevenZ,
-        files_processed: snap.files_done,
-        bytes_processed: snap.bytes_done,
-        elapsed_ms: snap.elapsed_ms,
-        average_speed_mb_s: snap.speed_mb_s,
-        volume_count: vol_set.volume_count(),
-        skipped: Vec::new(),
-    })
+        let meta = entry_meta(entry);
+        if entry.is_directory() {
+            ex.dir(raw_name, meta).map_err(&mut keep)?;
+        } else if is_symlink_mode(meta.mode) {
+            let target = read_link_target(&mut data)?;
+            add_symlink(ex, raw_name, target).map_err(&mut keep)?;
+        } else if let Some(mut out) = ex.file(raw_name, meta).map_err(&mut keep)? {
+            loop {
+                let n = data.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n]).map_err(|e| keep(e.into()))?;
+            }
+            out.commit().map_err(&mut keep)?;
+        }
+        // The next entry starts where this one ends, so read what was skipped.
+        io::copy(&mut data, &mut io::sink())?;
+        Ok(true)
+    });
+    match failed {
+        Some(e) => Err(e),
+        None => result.map_err(|e| map_7z_error(e, password.is_some())),
+    }
+}
+
+fn entry_meta(entry: &SevenZArchiveEntry) -> EntryMeta {
+    // 7-Zip on Unix sets this bit and puts the mode in the high half.
+    const UNIX_MODE: u32 = 0x8000;
+    let attributes = entry.windows_attributes();
+    EntryMeta {
+        mode: (entry.has_windows_attributes && attributes & UNIX_MODE != 0)
+            .then_some(attributes >> 16),
+        modified: entry
+            .has_last_modified_date
+            .then(|| from_windows_time(entry.last_modified_date().to_raw()))
+            .flatten(),
+    }
 }
 
 pub fn test_7z(

@@ -1,8 +1,9 @@
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, Read};
 use std::path::Path;
 use tar::Builder;
 
+use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::{
     build_listing_from_volumes, collect_input_items, make_entry, tar_fmt::write_tar_items,
 };
@@ -11,7 +12,6 @@ use crate::model::{
 };
 use crate::preview::{build_preview, max_preview_bytes_for_entry};
 use crate::progress::{CancelToken, ProgressTracker, TrackedReader, TrackedWriter};
-use crate::security::sanitize_extract_path;
 use crate::volume::{ArchiveSink, MultiVolumeReader, resolve_volume_set};
 use crate::RustyRarError;
 
@@ -118,53 +118,18 @@ pub fn create_zst(
     })
 }
 
-pub fn extract_zst(
-    archive_path: &Path,
-    dest_dir: &Path,
-    overwrite: bool,
-    tracker: &ProgressTracker,
-    cancel: &CancelToken,
-) -> Result<OperationSummary, RustyRarError> {
-    cancel.check()?;
+pub fn extract_zst(archive_path: &Path, ex: &Extractor<'_>) -> Result<(), RustyRarError> {
     let vol_set = resolve_volume_set(archive_path)?;
-    fs::create_dir_all(dest_dir)?;
-
-    let out_name = zst_inner_name(&vol_set.logical_archive_path);
-    let target = sanitize_extract_path(dest_dir, &out_name)?;
-    if target.exists() && !overwrite {
-        return Err(RustyRarError::AlreadyExists(target.display().to_string()));
-    }
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    tracker.set_totals(1, vol_set.total_size);
-    tracker.set_current_file(&out_name);
-
-    let is_new = !target.exists();
+    ex.tracker.set_totals(1, vol_set.total_size);
+    // The format stores neither a mode nor a date.
+    let name = zst_inner_name(&vol_set.logical_archive_path);
+    let Some(mut out) = ex.file(&name, EntryMeta::default())? else {
+        return Ok(());
+    };
     let mut decoder =
         zstd::stream::read::Decoder::new(BufReader::new(MultiVolumeReader::open(&vol_set)?))?;
-    let mut writer = TrackedWriter::new(BufWriter::new(File::create(&target)?), tracker, cancel);
-    let copy_res = io::copy(&mut decoder, &mut writer);
-    if copy_res.is_err() && cancel.is_cancelled() && is_new {
-        let _ = fs::remove_file(&target);
-    }
-    copy_res?;
-    writer.flush()?;
-
-    tracker.inc_files(1);
-    tracker.finish();
-    let snap = tracker.snapshot();
-    Ok(OperationSummary {
-        output_path: dest_dir.to_path_buf(),
-        format: ArchiveFormat::Zst,
-        files_processed: 1,
-        bytes_processed: snap.bytes_done,
-        elapsed_ms: snap.elapsed_ms,
-        average_speed_mb_s: snap.speed_mb_s,
-        volume_count: vol_set.volume_count(),
-        skipped: Vec::new(),
-    })
+    io::copy(&mut decoder, &mut out)?;
+    out.commit()
 }
 
 pub fn test_zst(

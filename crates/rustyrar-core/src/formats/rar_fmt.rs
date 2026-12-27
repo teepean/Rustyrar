@@ -3,16 +3,19 @@ use std::ffi::CString;
 use std::os::windows::ffi::OsStrExt;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-use std::os::raw::c_int;
+use std::os::raw::{c_char, c_int, c_uint};
 use std::path::{Path, PathBuf};
 use unrar::Archive;
 use unrar_sys as sys;
 
-use crate::formats::{build_listing_from_volumes, make_entry, matches_selection};
-use crate::model::{ArchiveFormat, ArchiveListing, OperationSummary, PreviewContent, TestSummary};
+use crate::extract_out::{EntryMeta, Extractor, OutFile};
+use crate::formats::{
+    build_listing_from_volumes, from_windows_time, make_entry, matches_selection,
+};
+use crate::model::{ArchiveFormat, ArchiveListing, PreviewContent, TestSummary};
 use crate::preview::build_preview;
 use crate::progress::{CancelToken, ProgressTracker};
-use crate::security::{normalize_archive_entry_path, sanitize_extract_path};
+use crate::security::normalize_archive_entry_path;
 use crate::volume::{MultiVolumeReader, VolumeKind, VolumeSet, resolve_volume_set};
 use crate::RustyRarError;
 
@@ -92,20 +95,76 @@ pub fn list_rar(path: &Path, password: Option<&str>) -> Result<ArchiveListing, R
     build_listing_from_volumes(&vol_set, ArchiveFormat::Rar, entries)
 }
 
+/// `RARHeaderDataEx` of the library, which packs its structs. `unrar_sys::HeaderDataEx` does not,
+/// so on 64-bit systems all its fields after `file_attr` are in the wrong place.
+#[repr(C, packed)]
+struct RawHeader {
+    archive_name: [c_char; 1024],
+    archive_name_w: [sys::WCHAR; 1024],
+    filename: [c_char; 1024],
+    filename_w: [sys::WCHAR; 1024],
+    flags: c_uint,
+    pack_size: c_uint,
+    pack_size_high: c_uint,
+    unp_size: c_uint,
+    unp_size_high: c_uint,
+    host_os: c_uint,
+    file_crc: c_uint,
+    file_time: c_uint,
+    unp_ver: c_uint,
+    method: c_uint,
+    file_attr: c_uint,
+    comment_buffer: *mut c_char,
+    comment_buffer_size: c_uint,
+    comment_size: c_uint,
+    comment_state: c_uint,
+    dict_size: c_uint,
+    hash_type: c_uint,
+    hash: [c_char; 32],
+    redir_type: c_uint,
+    redir_name: *mut sys::WCHAR,
+    redir_name_size: c_uint,
+    dir_target: c_uint,
+    mtime_low: c_uint,
+    mtime_high: c_uint,
+    ctime_low: c_uint,
+    ctime_high: c_uint,
+    atime_low: c_uint,
+    atime_high: c_uint,
+    archive_name_ex: *mut sys::WCHAR,
+    archive_name_ex_size: c_uint,
+    filename_ex: *mut sys::WCHAR,
+    filename_ex_size: c_uint,
+    reserved: [c_uint; 982],
+}
+
 /// Header fields of one RAR entry, copied out of the C header struct.
 struct RarEntryMeta {
     raw_name: String,
     is_dir: bool,
-    unpacked_size: u64,
+    details: EntryMeta,
+    redirect: Option<Redirect>,
 }
+
+/// What an entry has instead of data. The numbers are those of the RAR 5 format.
+struct Redirect {
+    kind: c_uint,
+    /// `None` if the library does not give it.
+    target: Option<String>,
+}
+
+const UNIX_SYMLINK: c_uint = 1;
+const WINDOWS_SYMLINK: c_uint = 2;
+const WINDOWS_JUNCTION: c_uint = 3;
+const HARD_LINK: c_uint = 4;
 
 /// State that the UnRAR data callback fills while one entry is unpacked.
 struct StreamSink<'a> {
     tracker: &'a ProgressTracker,
     cancel: &'a CancelToken,
-    writer: Option<BufWriter<File>>,
+    writer: Option<OutFile<'a>>,
     written: u64,
-    failed: Option<String>,
+    failed: Option<io::Error>,
 }
 
 /// Called by UnRAR for every block of unpacked data. Returning -1 stops the operation.
@@ -121,7 +180,7 @@ extern "C" fn stream_callback(
     // SAFETY: `user` is the live `StreamSink` passed to `process_entry`, and UnRAR calls this
     // callback on the same thread while that borrow is active.
     let sink = unsafe { &mut *(user as *mut StreamSink<'_>) };
-    if sink.cancel.is_cancelled() {
+    if sink.cancel.wait_if_paused().is_err() {
         return -1;
     }
     if msg == sys::UCM_CHANGEVOLUME || msg == sys::UCM_CHANGEVOLUMEW {
@@ -132,34 +191,37 @@ extern "C" fn stream_callback(
         return 0;
     }
     let data = unsafe { std::slice::from_raw_parts(p1 as *const u8, p2 as usize) };
-    if let Some(out) = sink.writer.as_mut() {
-        if let Err(err) = out.write_all(data) {
-            sink.failed = Some(err.to_string());
-            return -1;
+    match sink.writer.as_mut() {
+        // The output file reports the progress itself.
+        Some(out) => {
+            if let Err(err) = out.write_all(data) {
+                sink.failed = Some(err);
+                return -1;
+            }
         }
+        None => sink.tracker.inc_bytes(data.len() as u64),
     }
     sink.written += data.len() as u64;
-    sink.tracker.inc_bytes(data.len() as u64);
     0
 }
 
 /// Unpacks the entry that the last header call selected, and streams the data to the sink.
-/// Test mode verifies the CRC and hands every block to the callback, so no buffer is built.
+/// Test mode verifies the CRC and hands every block to the callback, so no buffer is built and the
+/// library writes no file.
 fn process_entry(handle: *const sys::Handle, sink: &mut StreamSink<'_>) -> Result<(), RustyRarError> {
     let user = sink as *mut StreamSink<'_> as sys::LPARAM;
     let code = unsafe {
         sys::RARSetCallback(handle, Some(stream_callback), user);
         #[cfg(windows)]
-        {
-            sys::RARProcessFileW(handle, sys::RAR_TEST, std::ptr::null(), std::ptr::null())
-        }
+        let code = sys::RARProcessFileW(handle, sys::RAR_TEST, std::ptr::null(), std::ptr::null());
         #[cfg(not(windows))]
-        {
-            sys::RARProcessFile(handle, sys::RAR_TEST, std::ptr::null(), std::ptr::null())
-        }
+        let code = sys::RARProcessFile(handle, sys::RAR_TEST, std::ptr::null(), std::ptr::null());
+        // Later calls can ask for the next volume, and `sink` is gone by then.
+        sys::RARSetCallback(handle, None, 0);
+        code
     };
     if let Some(err) = sink.failed.take() {
-        return Err(RustyRarError::Io(std::io::Error::other(err)));
+        return Err(RustyRarError::Io(err));
     }
     if sink.cancel.is_cancelled() {
         return Err(RustyRarError::Cancelled);
@@ -245,9 +307,14 @@ fn walk_rar_archive(
         }
     }
 
+    // Room for the longest link target that the library reads.
+    let mut target = vec![0 as sys::WCHAR; 0x10000];
     loop {
-        let mut header: sys::HeaderDataEx = unsafe { std::mem::zeroed() };
-        let code = unsafe { sys::RARReadHeaderEx(handle.0, &mut header) };
+        let mut header: RawHeader = unsafe { std::mem::zeroed() };
+        header.redir_name = target.as_mut_ptr();
+        header.redir_name_size = target.len() as c_uint;
+        target[0] = 0;
+        let code = unsafe { sys::RARReadHeaderEx(handle.0, (&raw mut header).cast_const().cast()) };
         if code == sys::ERAR_END_ARCHIVE {
             break;
         }
@@ -257,19 +324,55 @@ fn walk_rar_archive(
         let meta = RarEntryMeta {
             raw_name: header_name(&header),
             is_dir: header.flags & sys::RHDF_DIRECTORY != 0,
-            unpacked_size: header.unp_size as u64 | ((header.unp_size_high as u64) << 32),
+            details: header_details(&header),
+            redirect: (header.redir_type != 0).then(|| Redirect {
+                kind: header.redir_type,
+                target: link_target(&target, is_unix(&header)),
+            }),
         };
         on_entry(handle.0, &meta)?;
     }
     Ok(())
 }
 
+/// The library also says Unix when it does not know the system.
+fn is_unix(header: &RawHeader) -> bool {
+    const HOST_UNIX: c_uint = 3;
+    header.host_os == HOST_UNIX
+}
+
+fn header_details(header: &RawHeader) -> EntryMeta {
+    // A real Unix mode always has a file type.
+    const FILE_TYPE: c_uint = 0o170000;
+    let modified = u64::from(header.mtime_low) | (u64::from(header.mtime_high) << 32);
+    EntryMeta {
+        mode: (is_unix(header) && header.file_attr & FILE_TYPE != 0).then_some(header.file_attr),
+        // Zero means that the archive has no date.
+        modified: (modified != 0).then(|| from_windows_time(modified)).flatten(),
+    }
+}
+
+/// The text in `raw`, which ends with a zero. `None` if it is empty or not valid text.
+fn link_target(raw: &[sys::WCHAR], from_unix: bool) -> Option<String> {
+    let chars = raw.iter().take_while(|c| **c != 0);
+    #[cfg(windows)]
+    let target = String::from_utf16(&chars.copied().collect::<Vec<u16>>()).ok()?;
+    #[cfg(not(windows))]
+    let target = chars
+        .map(|c| u32::try_from(*c).ok().and_then(char::from_u32))
+        .collect::<Option<String>>()?;
+    if target.is_empty() {
+        return None;
+    }
+    Some(if from_unix { target } else { target.replace('\\', "/") })
+}
+
 /// Entry name from the header. Windows keeps the wide field, other systems the narrow one.
-fn header_name(header: &sys::HeaderDataEx) -> String {
+fn header_name(header: &RawHeader) -> String {
     #[cfg(windows)]
     {
-        let raw: Vec<u16> = header
-            .filename_w
+        let name = header.filename_w;
+        let raw: Vec<u16> = name
             .iter()
             .take_while(|c| **c != 0)
             .map(|c| *c as u16)
@@ -290,103 +393,61 @@ fn header_name(header: &sys::HeaderDataEx) -> String {
 
 pub fn extract_rar(
     archive_path: &Path,
-    dest_dir: &Path,
     password: Option<&str>,
     selected: &[String],
-    overwrite: bool,
-    tracker: &ProgressTracker,
-    cancel: &CancelToken,
-) -> Result<OperationSummary, RustyRarError> {
-    cancel.check()?;
-    let (vol_set, effective_path, tmp) = prepare_rar_source(archive_path)?;
+    ex: &Extractor<'_>,
+) -> Result<(), RustyRarError> {
+    let (_vol_set, effective_path, tmp) = prepare_rar_source(archive_path)?;
     let _cleanup = TempCleanup(tmp);
-    fs::create_dir_all(dest_dir)?;
 
     // Header-only pass for the totals. It reads no file data, so it is cheap.
     if let Ok(listing) = list_rar(&effective_path, password) {
-        tracker.set_totals(listing.entry_count as u64, listing.total_uncompressed);
+        ex.tracker.set_totals(listing.entry_count as u64, listing.total_uncompressed);
     }
 
-    // Cache of directories already created, so we do not call create_dir_all
-    // (a stat + syscall) for every file that shares a parent folder.
-    let mut created_dirs: std::collections::HashSet<std::path::PathBuf> =
-        std::collections::HashSet::new();
-    created_dirs.insert(dest_dir.to_path_buf());
-
-    let mut partial_paths: Vec<std::path::PathBuf> = Vec::new();
-
-    let walk_result = walk_rar_archive(&effective_path, password, |handle, meta| {
-        cancel.check()?;
+    walk_rar_archive(&effective_path, password, |handle, meta| {
+        ex.cancel.check()?;
         let norm = normalize_archive_entry_path(&meta.raw_name)?;
         if norm.is_empty() || !matches_selection(&norm, selected) {
             return skip_entry(handle);
         }
-
-        let target = sanitize_extract_path(dest_dir, &meta.raw_name)?;
-        tracker.set_current_file(&norm);
-        if meta.is_dir {
-            if created_dirs.insert(target.clone()) {
-                fs::create_dir_all(&target)?;
-            }
+        if let Some(redirect) = &meta.redirect {
+            add_redirect(ex, &meta.raw_name, redirect)?;
             return skip_entry(handle);
         }
-        if let Some(parent) = target.parent() {
-            if created_dirs.insert(parent.to_path_buf()) {
-                fs::create_dir_all(parent)?;
-            }
+        if meta.is_dir {
+            ex.dir(&meta.raw_name, meta.details)?;
+            return skip_entry(handle);
         }
-        if target.exists() && !overwrite {
-            return Err(RustyRarError::AlreadyExists(target.display().to_string()));
-        }
-        let is_new = !target.exists();
-        if is_new {
-            partial_paths.push(target.clone());
-        }
-
-        let file = File::create(&target)?;
+        let Some(out) = ex.file(&meta.raw_name, meta.details)? else {
+            return skip_entry(handle);
+        };
         let mut sink = StreamSink {
-            tracker,
-            cancel,
-            // A small entry needs only a small buffer, so an archive with many files
-            // does not allocate a 1 MB buffer for every one of them.
-            writer: Some(BufWriter::with_capacity(
-                meta.unpacked_size.clamp(64 * 1024, 1024 * 1024) as usize,
-                file,
-            )),
+            tracker: ex.tracker,
+            cancel: ex.cancel,
+            writer: Some(out),
             written: 0,
             failed: None,
         };
-        let result = process_entry(handle, &mut sink);
-        if let Some(out) = sink.writer.as_mut() {
-            out.flush()?;
-        }
-        result?;
-        if sink.written < meta.unpacked_size {
-            tracker.inc_bytes(meta.unpacked_size - sink.written);
-        }
-        tracker.inc_files(1);
-        Ok(())
-    });
-
-    if let Err(_) = &walk_result {
-        for p in &partial_paths {
-            let _ = fs::remove_file(p);
-        }
-    }
-    walk_result?;
-
-    tracker.finish();
-    let snap = tracker.snapshot();
-    Ok(OperationSummary {
-        output_path: dest_dir.to_path_buf(),
-        format: ArchiveFormat::Rar,
-        files_processed: snap.files_done,
-        bytes_processed: snap.bytes_done,
-        elapsed_ms: snap.elapsed_ms,
-        average_speed_mb_s: snap.speed_mb_s,
-        volume_count: vol_set.volume_count(),
-        skipped: Vec::new(),
+        process_entry(handle, &mut sink)?;
+        sink.writer.map_or(Ok(()), OutFile::commit)
     })
+}
+
+/// Links are made by the output layer, never by the library, which would not check them.
+fn add_redirect(
+    ex: &Extractor<'_>,
+    raw_name: &str,
+    redirect: &Redirect,
+) -> Result<(), RustyRarError> {
+    let Some(target) = &redirect.target else {
+        return ex.skip(raw_name, "a link whose target cannot be read");
+    };
+    match redirect.kind {
+        UNIX_SYMLINK | WINDOWS_SYMLINK | WINDOWS_JUNCTION => ex.symlink(raw_name, target),
+        HARD_LINK => ex.hardlink(raw_name, target),
+        _ => ex.skip(raw_name, &format!("stored only as a reference to '{target}'")),
+    }
 }
 
 pub fn test_rar(
