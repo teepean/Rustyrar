@@ -6,6 +6,7 @@ use std::path::Path;
 use crate::RustyRarError;
 use crate::formats::{InputFile, InputItem, ItemKind};
 use crate::model::{CompressionLevel, SevenZAdvanced};
+use crate::progress::CancelToken;
 
 const KIB: u64 = 1 << 10;
 const MIB: u64 = 1 << 20;
@@ -119,34 +120,37 @@ pub(crate) enum Order {
 }
 
 impl Order {
-    /// The better order for `level`, measured on source code, on mixed documents and images, and on
-    /// 324 MB of Rust build files.
+    /// The better order for `level` and files of `total_bytes` together, measured on source code,
+    /// on mixed documents and images, and on 324 MB of Rust build files.
     ///
     /// Copies often have the same name and another extension (`x.rlib`, `x.rmeta`). By path they
     /// are neighbours. By extension they can be further apart than the dictionary reaches: the
     /// build files took 68 MB instead of 38 MB with `Normal`, and 67 MB instead of 37 MB with
-    /// `Maximum`. The dictionary of `Ultra` reaches far enough, and there the order by extension
-    /// was 0.2% smaller.
-    pub fn of(level: CompressionLevel) -> Self {
-        match level {
-            CompressionLevel::Ultra => Self::Extension,
-            _ => Self::Path,
+    /// `Maximum`. So `Ultra` sorts by extension only if its dictionary reaches over all the data.
+    /// Then the two orders were within 0.1% of each other: the documents and images were smaller
+    /// by extension, the source code by path.
+    pub fn of(level: CompressionLevel, total_bytes: u64, dictionary: u32) -> Self {
+        if level == CompressionLevel::Ultra && total_bytes <= u64::from(dictionary) {
+            Self::Extension
+        } else {
+            Self::Path
         }
     }
 }
 
 /// Group the files and links for solid compression, at most `solid_block_size` bytes in a block
-/// unless a single file is larger. They are sorted, so the order in which the disk lists them does
-/// not matter. x86 programs have blocks of their own.
+/// unless a single file is larger. With 0 each file is on its own. They are sorted, so the order
+/// in which the disk lists them does not matter.
 ///
-/// With a block size of 0 each file is on its own, in the order of `items`.
+/// With `find_programs`, x86 programs have blocks of their own. This reads the start of each file.
 pub(crate) fn plan_blocks(
     mut items: Vec<InputItem>,
     solid_block_size: u64,
     order: Order,
-) -> Vec<Block> {
+    find_programs: bool,
+    cancel: &CancelToken,
+) -> Result<Vec<Block>, RustyRarError> {
     match order {
-        _ if solid_block_size == 0 => {}
         Order::Extension => items.sort_by_cached_key(|item| {
             let path = Path::new(&item.archive_path);
             let part = |part: Option<&std::ffi::OsStr>| part.map(|p| p.to_owned());
@@ -154,9 +158,14 @@ pub(crate) fn plan_blocks(
         }),
         Order::Path => items.sort_by(|a, b| a.archive_path.cmp(&b.archive_path)),
     }
-    // In a sorted list the programs come after the rest.
-    let (programs, rest): (Vec<_>, Vec<_>) = items.into_iter().partition(is_x86_program);
+    let (mut programs, mut rest) = (Vec::new(), Vec::new());
+    for item in items {
+        cancel.check()?;
+        let list = if find_programs && is_x86_program(&item) { &mut programs } else { &mut rest };
+        list.push(item);
+    }
     let mut blocks: Vec<Block> = Vec::new();
+    // In a sorted list the programs come after the rest.
     for (items, x86_filter) in [(rest, false), (programs, true)] {
         let mut size = 0u64;
         for (i, item) in items.into_iter().enumerate() {
@@ -172,7 +181,7 @@ pub(crate) fn plan_blocks(
             }
         }
     }
-    blocks
+    Ok(blocks)
 }
 
 /// Whether the file is a PE, ELF or Mach-O program for x86. An unreadable file is none, the error
@@ -313,23 +322,54 @@ mod tests {
                 .map(|(name, size)| item(name, size))
                 .to_vec()
         };
-        let blocks = plan_blocks(items(), 10, Order::Extension);
-        let expected = [vec!["none"], vec!["big.rs"], vec!["c.rs", "z/a.txt"], vec!["b.txt"]];
-        assert_eq!(names(&blocks), expected);
-        let blocks = plan_blocks(items(), 10, Order::Path);
-        let expected = [vec!["b.txt"], vec!["big.rs"], vec!["c.rs", "none", "z/a.txt"]];
-        assert_eq!(names(&blocks), expected);
-        for order in [Order::Extension, Order::Path] {
+        let plan = |items, solid, order| {
+            plan_blocks(items, solid, order, true, &CancelToken::new()).unwrap()
+        };
+        let by_extension = [vec!["none"], vec!["big.rs"], vec!["c.rs", "z/a.txt"], vec!["b.txt"]];
+        assert_eq!(names(&plan(items(), 10, Order::Extension)), by_extension);
+        let by_path = [vec!["b.txt"], vec!["big.rs"], vec!["c.rs", "none", "z/a.txt"]];
+        assert_eq!(names(&plan(items(), 10, Order::Path)), by_path);
+        let sorted =
+            [(Order::Extension, by_extension.concat()), (Order::Path, by_path.concat())];
+        for (order, sorted) in sorted {
+            let alone: Vec<_> = sorted.into_iter().map(|name| vec![name]).collect();
+            assert_eq!(names(&plan(items(), 0, order)), alone);
             // The order on the disk makes no difference.
-            let mut reversed = items();
-            reversed.reverse();
-            let blocks = plan_blocks(items(), 10, order);
-            assert_eq!(names(&plan_blocks(reversed, 10, order)), names(&blocks));
-
-            let blocks = plan_blocks(items(), 0, order);
-            assert_eq!(names(&blocks), [["b.txt"], ["z/a.txt"], ["c.rs"], ["big.rs"], ["none"]]);
-            assert!(plan_blocks(Vec::new(), 10, order).is_empty());
+            for solid in [0, 10] {
+                let mut reversed = items();
+                reversed.reverse();
+                let blocks = plan(items(), solid, order);
+                assert_eq!(names(&plan(reversed, solid, order)), names(&blocks));
+            }
+            assert!(plan(Vec::new(), 10, order).is_empty());
         }
+    }
+
+    #[test]
+    fn ultra_sorts_by_extension_if_the_dictionary_reaches_over_all_the_data() {
+        let dictionary = 64 * MIB as u32;
+        let order = |level, total| Order::of(level, total, dictionary);
+        assert_eq!(order(CompressionLevel::Ultra, 64 * MIB), Order::Extension);
+        assert_eq!(order(CompressionLevel::Ultra, 64 * MIB + 1), Order::Path);
+        assert_eq!(order(CompressionLevel::Maximum, 1), Order::Path);
+    }
+
+    #[test]
+    fn looking_for_programs_can_be_cancelled_or_left_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("program");
+        let mut data = vec![0; 4096];
+        data[..8].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1]);
+        std::fs::write(&path, data).unwrap();
+        let items = || vec![InputItem { disk_path: path.clone(), ..item("program", 4096) }];
+        let cancel = CancelToken::new();
+        for find in [true, false] {
+            let blocks = plan_blocks(items(), 10, Order::Path, find, &cancel).unwrap();
+            assert_eq!(blocks[0].x86_filter, find);
+        }
+        cancel.cancel();
+        let result = plan_blocks(items(), 10, Order::Path, true, &cancel);
+        assert!(matches!(result, Err(RustyRarError::Cancelled)));
     }
 
     #[test]

@@ -58,3 +58,18 @@ fn settings_for_7z_are_used() {
         assert!(!out.status.success() && printed.contains(name), "{args:?}: {printed}");
     }
 }
+
+#[test]
+fn settings_that_store_ignores_are_reported() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("a"), "a").unwrap();
+    let create = ["create", "t.7z", "a", "--level", "store"];
+    let printed = stderr(dir, &[&create[..], &["--word", "64"]].concat());
+    assert!(printed.contains("note: --word has no effect with --level store\n"), "{printed}");
+    let both = ["--dictionary", "1M", "--word", "64"];
+    let printed = stderr(dir, &[&create[..], &both].concat());
+    assert!(printed.contains("note: --dictionary and --word have no effect with"), "{printed}");
+    let printed = stderr(dir, &[&create[..], &["--solid-block", "1M"]].concat());
+    assert!(!printed.contains("note: "), "{printed}");
+}

@@ -560,8 +560,10 @@ fn create_while(
     let output = fx.write(&format!("dest/a.bin.{}", format.extension()), b"old");
     let (tracker, at) = act_mid_entry(move || act(&a, &b));
     let mut opts = create_opts(&output, format, &inputs, None);
-    // With more, 7Z would read both files at the same time.
-    opts.threads = 1;
+    if format == ArchiveFormat::SevenZ {
+        // With more, both files would be read at the same time.
+        opts.threads = 1;
+    }
     let result = create_archive(&opts, &tracker, &CancelToken::new());
     assert!(at.load(Ordering::SeqCst) > 0, "{format:?}: nothing was done to the files");
     Created { fx, output, result }

@@ -120,6 +120,20 @@ impl AdvancedArgs {
         settings.encrypt_names = !no_encrypt_names;
         Ok(Some(settings))
     }
+
+    /// Say which settings have no effect because nothing is compressed.
+    fn print_ignored(&self, level: CompressionLevel) {
+        if level != CompressionLevel::Store {
+            return;
+        }
+        let ignored = match (&self.dictionary, self.word) {
+            (Some(_), Some(_)) => "--dictionary and --word have",
+            (Some(_), None) => "--dictionary has",
+            (None, Some(_)) => "--word has",
+            (None, None) => return,
+        };
+        eprintln!("note: {ignored} no effect with --level store");
+    }
 }
 
 #[derive(Subcommand)]
@@ -263,7 +277,8 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
                 Some(raw) => Some(parse_volume_size(raw)?),
                 None => None,
             };
-            let advanced = advanced.settings(resolved_fmt, level.into())?;
+            let settings = advanced.settings(resolved_fmt, level.into())?;
+            advanced.print_ignored(level.into());
             let tracker = make_cli_tracker("create");
             let opts = CreateOptions {
                 inputs,
@@ -273,7 +288,7 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
                 password,
                 threads,
                 volume_size,
-                advanced,
+                advanced: settings,
             };
             let summary = create_archive(&opts, &tracker, cancel)?;
             eprintln!();

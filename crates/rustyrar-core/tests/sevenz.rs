@@ -189,6 +189,43 @@ fn blocks_are_solid_and_sorted() {
 }
 
 #[test]
+fn the_archive_does_not_depend_on_the_order_of_the_inputs() {
+    let fx = Fixture::new();
+    for name in ["d.txt", "a.txt", "c.rs"] {
+        fx.write(name, name.as_bytes());
+    }
+    fx.write("program", &x86_program());
+    fx.write("empty2", b"");
+    fx.write("empty1", b"");
+    for name in ["folder2", "folder1"] {
+        fs::create_dir(fx.path(name)).unwrap();
+    }
+    let names = [
+        "folder2", "d.txt", "empty2", "program", "a.txt", "folder1", "empty1", "c.rs",
+    ];
+    for level in LEVELS {
+        for solid in [0, 10, 1 << 20] {
+            let found = [false, true].map(|reversed| {
+                let mut opts = with_blocks_of(fx.options(level), solid);
+                opts.inputs = names.iter().map(|name| fx.path(name)).collect();
+                if reversed {
+                    opts.inputs.reverse();
+                }
+                let read = header(&create(&opts));
+                let names = read.files.iter().map(|f| f.name().to_owned());
+                (names.collect::<Vec<_>>(), read.blocks.len())
+            });
+            assert_eq!(found[0], found[1], "{level:?} {solid}");
+            let without_data = ["empty1", "empty2", "folder1", "folder2"];
+            assert_eq!(found[0].0[..4], without_data, "{level:?} {solid}");
+            if solid == 0 && level == CompressionLevel::Store {
+                assert_eq!(found[0].0[4..], ["a.txt", "c.rs", "d.txt", "program"]);
+            }
+        }
+    }
+}
+
+#[test]
 fn levels_have_the_settings_of_the_table() {
     // On a computer with 6 GB of memory or more.
     let mib = 1u64 << 20;
@@ -383,6 +420,85 @@ fn archives_of_seven_zip_can_be_read() {
         let tracker = ProgressTracker::noop("test");
         test_archive(&archive, password, &tracker, &CancelToken::new()).unwrap();
         preview_entry(&archive, "src/a.txt", password).unwrap();
+        if password.is_some() {
+            continue;
+        }
+
+        // The same method with a password and readable names. A decoder can take the garbage of a
+        // wrong password for good at first, so try several.
+        let file = format!("{name}-locked.7z");
+        run_7z(fx.tmp.path(), &[&["a", "-ppw"], options, &[file.as_str(), "src"]].concat());
+        for i in 0..10 {
+            let wrong = format!("wrong {i}");
+            let res = fx.extract(&fx.path(&file), Some(&wrong), &[]);
+            assert!(matches!(res, Err(RustyRarError::InvalidPassword)), "{name}, {wrong}: {res:?}");
+            assert!(!fx.out().exists(), "{name}");
+        }
+        fx.extract(&fx.path(&file), Some("pw"), &[]).unwrap();
+        fs::remove_dir_all(fx.out()).unwrap();
+    }
+}
+
+#[test]
+fn damage_is_described_with_the_name_of_the_file() {
+    let fx = Fixture::new();
+    fx.write("src/a.bin", &noise(10_000, 1));
+    fx.write("src/b.bin", &noise(10_000, 2));
+    let archive = create(&fx.options(CompressionLevel::Store));
+    let good = fs::read(&archive).unwrap();
+    let message = |bytes: &[u8], password| {
+        fs::write(&archive, bytes).unwrap();
+        let extracted = fx.extract(&archive, password, &[]).unwrap_err().to_string();
+        assert!(!fx.out().exists());
+        let tracker = ProgressTracker::noop("test");
+        let tested = test_archive(&archive, password, &tracker, &CancelToken::new());
+        assert_eq!(tested.unwrap_err().to_string(), extracted);
+        extracted
+    };
+    let mut bytes = good.clone();
+    bytes[15_000] ^= 1;
+    let expected =
+        "7z archive error: 'src/b.bin' is damaged: its content does not match its checksum";
+    assert_eq!(message(&bytes, None), expected);
+    // A password that is not needed is not to blame.
+    assert_eq!(message(&bytes, Some("pw")), expected);
+    for password in [None, Some("pw")] {
+        assert_eq!(
+            message(&good[..15_000], password),
+            "7z archive error: the archive is damaged: its list of files cannot be read"
+        );
+    }
+
+    if !have_7z() {
+        return;
+    }
+    // The start of the data, without which the decoder does not even begin.
+    run_7z(fx.tmp.path(), &["a", "-m0=PPMd", "ppmd.7z", "src"]);
+    let mut bytes = fs::read(fx.path("ppmd.7z")).unwrap();
+    bytes[32] ^= 0xff;
+    for password in [None, Some("pw")] {
+        assert_eq!(
+            message(&bytes, password),
+            "7z archive error: 'src/a.bin' is damaged: its data cannot be decoded"
+        );
+    }
+}
+
+#[test]
+fn the_last_entry_of_a_name_wins_also_when_it_is_older_and_empty() {
+    let fx = Fixture::new();
+    let contents: [&[&[u8]]; 4] =
+        [&[b"", b"new"], &[b"old", b""], &[b"x", b"", b"new"], &[b"", b""]];
+    for contents in contents {
+        let archive = fx.path("t.7z");
+        let mut writer = sevenz_rust2::ArchiveWriter::create(&archive).unwrap();
+        for data in contents {
+            let entry = sevenz_rust2::ArchiveEntry::new_file("a");
+            writer.push_archive_entry(entry, (!data.is_empty()).then_some(*data)).unwrap();
+        }
+        writer.finish().unwrap();
+        fx.extract(&archive, None, &[]).unwrap();
+        assert_eq!(fs::read(fx.out().join("a")).unwrap(), *contents.last().unwrap());
     }
 }
 

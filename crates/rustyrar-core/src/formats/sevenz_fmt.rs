@@ -58,8 +58,19 @@ impl<R: Read + Seek> Reader<R> {
     ) -> Result<Self, RustyRarError> {
         let limit_kb = usize::try_from(memory_limit / 1024).unwrap_or(usize::MAX);
         let password = password.map(Password::from).unwrap_or_else(Password::empty);
-        let archive = Archive::read_with_memory_limit(&mut source, &password, limit_kb)
-            .map_err(|e| map_7z_error(e, !password.is_empty()))?;
+        let mut read =
+            |password: &Password| Archive::read_with_memory_limit(&mut source, password, limit_kb);
+        let archive = read(&password).map_err(|e| {
+            // With a password, the library reports any damage as a wrong one. Without, it tells
+            // whether one is needed.
+            let encrypted = !password.is_empty()
+                && matches!(read(&Password::empty()), Err(LibError::PasswordRequired));
+            if encrypted && is_damage(&e) {
+                RustyRarError::InvalidPassword
+            } else {
+                reading_error(&e, None)
+            }
+        })?;
         Ok(Self { archive, source, password })
     }
 
@@ -72,8 +83,33 @@ impl<R: Read + Seek> Reader<R> {
         mut each: impl FnMut(&Entry, &mut dyn Read) -> Result<bool, EachError>,
     ) -> Result<(), RustyRarError> {
         let Self { archive, source, password } = self;
-        let has_password = !password.is_empty();
-        for index in 0..archive.blocks.len() {
+        let mut next = 0;
+        for index in 0..=archive.blocks.len() {
+            // Folders and empty files are in no block. They are handled in the order of the
+            // archive, as the last entry of a name has to win. A block without files can name an
+            // earlier place.
+            let first = match archive.stream_map.block_first_file_index.get(index) {
+                Some(first) => *first,
+                None => archive.files.len(),
+            };
+            for i in next..first {
+                let entry = &archive.files[i];
+                if archive.stream_map.file_block_index[i].is_some() || !wanted(entry) {
+                    continue;
+                }
+                cancel.check()?;
+                match each(entry, &mut io::empty()) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(()),
+                    Err(EachError::Reading(e)) => return Err(e.into()),
+                    Err(EachError::Other(e)) => return Err(e),
+                }
+            }
+            next = next.max(first);
+            if index == archive.blocks.len() {
+                break;
+            }
+
             cancel.check()?;
             let block = BlockDecoder::new(1, index, archive, password, source);
             let count = block.entry_count();
@@ -86,7 +122,10 @@ impl<R: Read + Seek> Reader<R> {
             let mut failed = None;
             let mut stopped = false;
             let mut position = 0;
+            // The entry to name in an error. The decoder can fail before the first one.
+            let mut current = block.entries().iter().position(&wanted).unwrap_or(last);
             let result = block.for_each_entries(&mut |entry, data| {
+                current = position;
                 let mut one = || -> Result<bool, EachError> {
                     cancel.check()?;
                     if wanted(entry) && !each(entry, data)? {
@@ -115,21 +154,15 @@ impl<R: Read + Seek> Reader<R> {
             if let Some(e) = failed {
                 return Err(e);
             }
-            result.map_err(|e| map_7z_error(e, has_password))?;
+            if let Err(e) = result {
+                // The wrong password gives garbage, which looks like damage.
+                if is_encrypted(&archive.blocks[index]) && !password.is_empty() && is_damage(&e) {
+                    return Err(RustyRarError::InvalidPassword);
+                }
+                return Err(reading_error(&e, Some(archive.files[first + current].name())));
+            }
             if stopped {
                 return Ok(());
-            }
-        }
-        // Folders and empty files.
-        for (entry, block) in archive.files.iter().zip(&archive.stream_map.file_block_index) {
-            if block.is_none() && wanted(entry) {
-                cancel.check()?;
-                match each(entry, &mut io::empty()) {
-                    Ok(true) => {}
-                    Ok(false) => return Ok(()),
-                    Err(EachError::Reading(e)) => return Err(e.into()),
-                    Err(EachError::Other(e)) => return Err(e),
-                }
             }
         }
         Ok(())
@@ -178,6 +211,10 @@ fn copy(
     }
 }
 
+fn is_encrypted(block: &sevenz_rust2::Block) -> bool {
+    block.coders.iter().any(|c| c.encoder_method_id() == EncoderMethod::ID_AES256_SHA256)
+}
+
 /// The names of the methods of a block, without the encryption.
 fn method_names(block: &sevenz_rust2::Block) -> String {
     let names: Vec<_> = block
@@ -193,9 +230,7 @@ fn method_names(block: &sevenz_rust2::Block) -> String {
 pub fn list_7z(path: &Path, password: Option<&str>) -> Result<ArchiveListing, RustyRarError> {
     let vol_set = resolve_volume_set(path)?;
     let Reader { archive, .. } = open(&vol_set, password)?;
-    let archive_encrypted = archive.blocks.iter().any(|block| {
-        block.coders.iter().any(|c| c.encoder_method_id() == EncoderMethod::ID_AES256_SHA256)
-    });
+    let archive_encrypted = archive.blocks.iter().any(is_encrypted);
     let methods: Vec<String> = archive.blocks.iter().map(method_names).collect();
     let mut entries = Vec::with_capacity(archive.files.len());
 
@@ -342,24 +377,67 @@ pub fn preview_7z(
     found.ok_or_else(|| RustyRarError::EntryNotFound(entry_path.to_owned()))
 }
 
-fn map_7z_error(err: LibError, has_password: bool) -> RustyRarError {
+/// Whether the content of the archive is wrong, and not only impossible to read here.
+fn is_damage(err: &LibError) -> bool {
     match err {
-        LibError::PasswordRequired | LibError::MaybeBadPassword(_) if has_password => {
-            RustyRarError::InvalidPassword
-        }
-        LibError::PasswordRequired | LibError::MaybeBadPassword(_) => {
-            RustyRarError::PasswordRequired
-        }
-        LibError::MaxMemLimited { max_kb, actaul_kb } => RustyRarError::SevenZ(format!(
+        LibError::Io(e, _) | LibError::MaybeBadPassword(e) => e.raw_os_error().is_none(),
+        LibError::MaxMemLimited { .. }
+        | LibError::PasswordRequired
+        | LibError::Unsupported(_)
+        | LibError::UnsupportedCompressionMethod(_)
+        | LibError::UnsupportedVersion { .. }
+        | LibError::ExternalUnsupported => false,
+        _ => true,
+    }
+}
+
+/// Describe an error from reading the entry `name`, or the list of files.
+fn reading_error(err: &LibError, name: Option<&str>) -> RustyRarError {
+    let place = name.map_or("the archive".to_owned(), |name| format!("'{name}'"));
+    let text = match err {
+        LibError::PasswordRequired => return RustyRarError::PasswordRequired,
+        LibError::MaxMemLimited { max_kb, actaul_kb } => format!(
             "the archive needs {} MiB of memory to open, more than the {} MiB it may use on this \
              computer",
             actaul_kb.div_ceil(1024),
             max_kb / 1024
-        )),
+        ),
         LibError::UnsupportedCompressionMethod(method) => {
-            RustyRarError::SevenZ(format!("the compression method {method} is not supported"))
+            format!("the compression method {method} is not supported")
         }
-        err => RustyRarError::SevenZ(err.to_string()),
+        LibError::UnsupportedVersion { major, minor } => {
+            format!("version {major}.{minor} of the format is not supported")
+        }
+        LibError::Unsupported(feature) => format!("{place} cannot be read: {feature}"),
+        LibError::ExternalUnsupported => {
+            format!("{place} cannot be read: its header is stored in an unsupported way")
+        }
+        LibError::BadSignature(_) => "this is not a 7z archive".to_owned(),
+        LibError::Io(e, _) | LibError::MaybeBadPassword(e) if e.raw_os_error().is_some() => {
+            format!("cannot read {place}: {e}")
+        }
+        _ if name.is_none() => {
+            "the archive is damaged: its list of files cannot be read".to_owned()
+        }
+        LibError::Io(e, _) | LibError::MaybeBadPassword(e) => {
+            format!("{place} is damaged: {}", damage(e))
+        }
+        _ => format!("{place} is damaged: its data cannot be decoded"),
+    };
+    RustyRarError::SevenZ(text)
+}
+
+/// What is wrong with the data of an entry.
+fn damage(err: &io::Error) -> &'static str {
+    let inner = err.get_ref().and_then(|e| e.downcast_ref::<LibError>());
+    if matches!(inner, Some(LibError::ChecksumVerificationFailed)) {
+        "its content does not match its checksum"
+    } else if err.kind() == io::ErrorKind::UnexpectedEof {
+        "its data ends too early"
+    } else if err.to_string() == "decoded data exceeds declared size" {
+        "it has more data than the archive says"
+    } else {
+        "its data cannot be decoded"
     }
 }
 
@@ -381,7 +459,9 @@ pub fn create_7z(
         check_advanced(level, advanced)?;
     }
 
-    let Inputs { items, total_bytes, skipped } = collect_input_items(inputs, output_path)?;
+    let Inputs { mut items, total_bytes, skipped } = collect_input_items(inputs, output_path)?;
+    // The order in which the disk lists them must not matter.
+    items.sort_by(|a, b| a.archive_path.cmp(&b.archive_path));
     let file_count = items.iter().filter(|i| !i.is_dir()).count() as u64;
     tracker.set_totals(file_count, total_bytes);
 
@@ -407,7 +487,7 @@ pub fn create_7z(
     };
 
     let sink = CancelSink { inner: ArchiveSink::create(output_path, volume_size)?, cancel };
-    let mut writer = ArchiveWriter::new(sink).map_err(|e| map_7z_error(e, false))?;
+    let mut writer = ArchiveWriter::new(sink).map_err(writing_error)?;
     // Also for the header, if there is no block.
     writer.set_content_methods(methods(false));
     writer.set_encrypt_header(settings.encrypt_names);
@@ -428,7 +508,7 @@ pub fn create_7z(
         tracker.set_current_file(&item.archive_path);
         writer
             .push_archive_entry::<File>(archive_entry(&item), None)
-            .map_err(|e| map_7z_error(e, false))?;
+            .map_err(writing_error)?;
         if !item.is_dir() {
             tracker.inc_files(1);
         }
@@ -441,7 +521,10 @@ pub fn create_7z(
         stopped: AtomicBool::new(false),
         error: Mutex::new(None),
     };
-    let blocks = plan_blocks(packed, settings.solid_block_size, Order::of(level));
+    let order = Order::of(level, total_bytes, settings.dictionary_size);
+    // Without compression there is no use for the filter.
+    let find_programs = level != CompressionLevel::Store;
+    let blocks = plan_blocks(packed, settings.solid_block_size, order, find_programs, cancel)?;
     let threads = thread_count(threads, level);
     let mut rest = blocks.as_slice();
     while !rest.is_empty() {
@@ -461,7 +544,7 @@ pub fn create_7z(
             }),
         };
         job.take_error()?;
-        result.map_err(|e| map_7z_error(e, false))?;
+        result.map_err(writing_error)?;
     }
 
     let sink = writer.finish()?;
@@ -478,6 +561,13 @@ pub fn create_7z(
         volume_count,
         skipped: job.skipped.into_inner().unwrap_or_else(|e| e.into_inner()),
     })
+}
+
+fn writing_error(err: LibError) -> RustyRarError {
+    match err {
+        LibError::Io(e, _) => RustyRarError::Io(e),
+        err => RustyRarError::SevenZ(err.to_string()),
+    }
 }
 
 /// How many blocks to compress at the same time, if there is enough memory.
@@ -727,9 +817,14 @@ mod tests {
     #[test]
     fn a_false_size_is_an_error() {
         // The dictionary is never larger than the data is said to be.
-        for size in [6, 1 << 20] {
+        for (size, reason) in [
+            (6, "its data ends too early"),
+            (1 << 20, "its data ends too early"),
+            (4, "it has more data than the archive says"),
+        ] {
             let (result, left) = extract(hostile_archive(size), 1 << 30);
-            assert!(result.is_err(), "{size}");
+            let message = result.unwrap_err().to_string();
+            assert_eq!(message, format!("7z archive error: 'a' is damaged: {reason}"), "{size}");
             assert!(!left, "{size}");
         }
         extract(hostile_archive(5), 1 << 30).0.unwrap();
