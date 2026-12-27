@@ -173,19 +173,23 @@ import XCTest
         XCTAssertEqual(DefaultApps.AllResult(changed: 3, failed: [rows[6], rows[7]], isStopped: false).text, "RustyRAR did not become the app for: .tzst; .zst, .tar.zst.")
     }
 
-    /// The tags are those of macOS itself.
+    /// With a fixed list, as each Mac can know other names.
     func testOtherNamesOfAType() {
-        XCTAssertEqual(DefaultApps.Row(type: .gzip, suffixes: ["gz"]).title, ".gz, .tar.gz, .gzip")
-        XCTAssertEqual(DefaultApps.Row(type: .bz2, suffixes: ["bz2"]).title, ".bz2, .tar.bz2, .bz")
+        XCTAssertEqual(DefaultApps.Row(type: .gzip, suffixes: ["gz"]).title(known: ["gz", "GZ", "gzip"]), ".gz, .tar.gz, .gzip")
+        XCTAssertEqual(DefaultApps.Row(type: .bz2, suffixes: ["bz2"]).title(known: ["bz2", "bz"]), ".bz2, .tar.bz2, .bz")
+        XCTAssertEqual(DefaultApps.Row(type: .diskImage, suffixes: ["iso"]).title(known: []), ".iso – disk image")
+        // Those of this Mac are shown, whatever they are.
+        let row = DefaultApps.Row(type: .gzip, suffixes: ["gz"])
+        XCTAssertEqual(row.title, row.title(known: UTType.gzip.tags[.filenameExtension] ?? []))
     }
 
     /// A type that RustyRAR can be the app for must open as an archive, not in the window for compressing.
     func testEachNameInTheRowsIsAnArchive() throws {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("App/Info.plist")
         let info = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: file), format: nil) as? [String: Any])
-        // The types as macOS knows them, which only reads names.
-        let rows = try DefaultApps.declaredSuffixes(in: info).map { DefaultApps.Row(type: try XCTUnwrap(UTType(filenameExtension: $0)), suffixes: [$0]) }
-        let names = rows.flatMap(\.names)
+        // What macOS 27 knows besides the declared names. Any other type has only its own.
+        let known = ["gz": ["gz", "gzip"], "bz2": ["bz2", "bz"], "tbz2": ["tbz2", "tbz"]]
+        let names = DefaultApps.declaredSuffixes(in: info).flatMap { DefaultApps.Row(type: .data, suffixes: [$0]).names(known: known[$0] ?? [$0]) }
         XCTAssertTrue(Set([".zip", ".gzip", ".bz", ".tar.gz", ".001"]).isSubset(of: names), "\(names)")
         for name in names { XCTAssertTrue(isArchive(URL(exactPath: "/x/a" + name)), name) }
     }

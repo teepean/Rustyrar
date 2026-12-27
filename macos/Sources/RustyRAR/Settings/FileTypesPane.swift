@@ -40,15 +40,23 @@ struct FileTypesPane: View {
 
 extension DefaultApps.Row {
     /// ".gz", ".tar.gz". The app for `.gz` also opens `.tar.gz`, as only the last part counts.
-    var names: [String] {
-        // The app is changed for the type, so also for the names that only macOS knows.
-        let others = (type.tags[.filenameExtension] ?? []).filter { !suffixes.contains($0.lowercased()) }
+    var names: [String] { names(known: knownNames) }
+
+    /// The app is changed for the type, so also for the names that only macOS knows.
+    private var knownNames: [String] { type.tags[.filenameExtension] ?? [] }
+
+    func names(known: [String]) -> [String] {
+        let others = known.filter { !suffixes.contains($0.lowercased()) }
         return (suffixes + others).flatMap { ["gz", "zst", "bz2", "xz"].contains($0) ? [".\($0)", ".tar.\($0)"] : [".\($0)"] }
     }
 
     fileprivate var nameList: String { names.joined(separator: ", ") }
 
-    var title: String {
+    var title: String { title(known: knownNames) }
+
+    /// - Parameter known: the names that macOS has for the type.
+    func title(known: [String]) -> String {
+        let nameList = names(known: known).joined(separator: ", ")
         if isDiskImage { return nameList + " – " + L("disk image") }
         if suffixes.contains("001") { return nameList + " – " + L("first part of a split archive") }
         if suffixes.contains("r00") { return nameList + " – " + L("part of a split RAR") }

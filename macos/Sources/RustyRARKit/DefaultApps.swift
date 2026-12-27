@@ -132,8 +132,8 @@ public struct DefaultApp: Equatable, Sendable {
         guard canUseAll else { return result }
         isUsingAll = true
         defer { isUsingAll = false }
-        // Last those that macOS may not be able to change: types that no app declares, and what did not work before.
-        func doubt(_ row: Row) -> Int { (row.type.isDynamic ? 2 : 0) + (row.note == nil ? 0 : 1) }
+        // Last what did not work before, and before that types that no app declares, which macOS may not be able to change.
+        func doubt(_ row: Row) -> Int { (row.note == nil ? 0 : 2) + (row.type.isDynamic ? 1 : 0) }
         let all = (0...3).flatMap { level in others.filter { doubt($0) == level } }
         for (index, row) in all.enumerated() {
             // The user can have ticked it in the meantime.

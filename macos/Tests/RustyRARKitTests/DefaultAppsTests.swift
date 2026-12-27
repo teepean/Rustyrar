@@ -196,6 +196,16 @@ import XCTest
         XCTAssertTrue(row("tbz2").isOurs && row("7z").isOurs)
     }
 
+    /// Also after types that only macOS makes up and that were not tried yet.
+    func testWhatFailedComesLastOfAll() async {
+        make(["zip", "tzst", "zst", "7z"], undeclared: ["tzst", "zst"])
+        system.onQuestion = { [unowned self] type in if type == row("zip").type { throw CocoaError(.userCancelled) } else { return true } }
+        await apps.useAll()
+        XCTAssertEqual(system.asked, [row("zip").type])
+        await apps.useAll()
+        XCTAssertEqual(system.asked.dropFirst(), ["7z", "tzst", "zst", "zip"].map { row($0).type }[...])
+    }
+
     func testAllStopsWhenTheWindowCloses() async {
         make()
         let asking = Signal(), answer = Signal()
