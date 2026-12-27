@@ -275,8 +275,13 @@ impl<'a> Extractor<'a> {
     /// Report an entry that a format cannot extract.
     pub(crate) fn skip(&self, raw: &str, reason: &str) -> Result<(), RustyRarError> {
         let name = clean_entry_path(raw)?;
-        self.lock().skip(&name, reason);
+        self.report(&name, reason);
         Ok(())
+    }
+
+    /// Report something that was left out and is not an entry.
+    pub(crate) fn report(&self, name: &str, reason: &str) {
+        self.lock().skip(name, reason);
     }
 
     /// Open a file for writing. `None` means that the entry is skipped, and already reported.

@@ -512,11 +512,65 @@ fn every_member_of_a_gz_is_read() {
         preview_entry(&archive, "a.txt", None).unwrap();
     }
 
-    // Anything else after the last member is damage.
+    // The first byte of the second member is the last one in the read buffer.
     let fx = Fixture::new();
-    let archive = fx.write("a.txt.gz", &[&gz(b"one"), &b"\0\0what is this"[..]].concat());
-    assert!(fx.extract(&archive).is_err());
-    assert!(fx.names().is_empty());
+    let first = gz(b"one ");
+    let zeros = vec![0u8; 8191 - first.len()];
+    let archive = fx.write("a.txt.gz", &[&first, &zeros[..], &gz(b"two")].concat());
+    assert!(fx.extract(&archive).unwrap().skipped.is_empty());
+    assert_eq!(fx.read("a.txt"), "one two");
+}
+
+/// A GZ and a TAR.GZ that hold `a.txt`, each with `extra` after the end.
+fn gz_archives_with(fx: &Fixture, extra: &[u8]) -> [PathBuf; 2] {
+    let tar = fs::read(fx.create(ArchiveFormat::Tar, b"content", None)).unwrap();
+    [
+        fx.write("a.txt.gz", &[&gz(b"content"), extra].concat()),
+        fx.write("t.tar.gz", &[&gz(&tar), extra].concat()),
+    ]
+}
+
+/// The `gzip` tool ignores such data with a warning.
+#[test]
+fn extra_data_after_a_gz_is_ignored_and_reported() {
+    let extras: [&[u8]; 4] = [b"some text", b"\0\0some text", b"\x1f", b"\x1fnot gzip"];
+    for extra in extras {
+        for i in 0..2 {
+            let fx = Fixture::new();
+            let archive = &gz_archives_with(&fx, extra)[i];
+            let summary = fx.extract(archive).unwrap();
+            assert_eq!(fx.names(), ["a.txt"]);
+            assert_eq!(fx.read("a.txt"), "content");
+            assert_eq!(skipped(&summary), [["a.txt.gz", "t.tar.gz"][i]]);
+            assert_eq!(
+                summary.skipped[0].reason,
+                "extra data after the end of the archive was ignored"
+            );
+            let tracker = ProgressTracker::noop("test");
+            assert!(test_archive(archive, None, &tracker, &CancelToken::new()).unwrap().ok);
+            assert_eq!(list_archive(archive, None).unwrap().entry_count, 1);
+            let preview = format!("{:?}", preview_entry(archive, "a.txt", None).unwrap());
+            assert!(preview.contains("content"), "{preview}");
+        }
+    }
+}
+
+#[test]
+fn a_damaged_later_gz_member_is_an_error() {
+    let member = gz(b"more");
+    let mut bad_checksum = member.clone();
+    let at = member.len() - 8;
+    bad_checksum[at] ^= 1;
+    for extra in [&member[..2], &member[..member.len() - 4], &bad_checksum] {
+        for i in 0..2 {
+            let fx = Fixture::new();
+            let archive = &gz_archives_with(&fx, extra)[i];
+            assert!(fx.extract(archive).is_err());
+            assert!(fx.names().is_empty(), "{:?}", fx.names());
+            let tracker = ProgressTracker::noop("test");
+            assert!(test_archive(archive, None, &tracker, &CancelToken::new()).is_err());
+        }
+    }
 }
 
 #[test]

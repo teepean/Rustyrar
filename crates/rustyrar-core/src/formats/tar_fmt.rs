@@ -22,21 +22,59 @@ use crate::security::normalize_archive_entry_path;
 use crate::volume::{ArchiveSink, MultiVolumeReader, resolve_volume_set};
 use crate::RustyRarError;
 
-/// Decodes all members of a gzip file. `flate2::MultiGzDecoder` does that too, but fails on the
-/// zeros that some tools and tapes add after the last one.
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+
+/// Decodes all members of a gzip file. `flate2::MultiGzDecoder` does that too, but fails on
+/// anything else that follows the last one. Here zeros are skipped, and other data ends the file.
 pub(crate) struct GzReader<R> {
-    /// Always there, except while the next member is opened.
-    member: Option<GzDecoder<R>>,
+    /// `None` once the file has ended. The start of a later member is already read when it is
+    /// recognised, so it is put back in front.
+    member: Option<GzDecoder<io::Chain<&'static [u8], R>>>,
+    /// Whether data other than zeros was found after the last member.
+    has_extra_data: bool,
 }
 
 impl<R: BufRead> GzReader<R> {
     pub fn new(reader: R) -> Self {
-        Self { member: Some(GzDecoder::new(reader)) }
+        Self {
+            member: Some(GzDecoder::new([].as_slice().chain(reader))),
+            has_extra_data: false,
+        }
     }
 
     /// The date in the header of the current member.
     fn modified(&self) -> Option<SystemTime> {
         self.member.as_ref()?.header()?.mtime_as_datetime()
+    }
+
+    /// Go to the next member. False if there is none.
+    fn next_member(&mut self) -> io::Result<bool> {
+        let Some(member) = self.member.take() else {
+            return Ok(false);
+        };
+        let (_, mut reader) = member.into_inner().into_inner();
+        loop {
+            let next = reader.fill_buf()?;
+            if next.is_empty() {
+                return Ok(false);
+            }
+            let zeros = next.iter().take_while(|b| **b == 0).count();
+            let only_zeros = zeros == next.len();
+            reader.consume(zeros);
+            if !only_zeros {
+                break;
+            }
+        }
+        // One byte at a time, since the buffer can end between them.
+        for byte in GZIP_MAGIC {
+            if reader.fill_buf()?.first() != Some(&byte) {
+                self.has_extra_data = true;
+                return Ok(false);
+            }
+            reader.consume(1);
+        }
+        self.member = Some(GzDecoder::new(GZIP_MAGIC.as_slice().chain(reader)));
+        Ok(true)
     }
 }
 
@@ -47,24 +85,10 @@ impl<R: BufRead> Read for GzReader<R> {
         }
         while let Some(member) = &mut self.member {
             let n = member.read(buf)?;
-            if n > 0 {
+            // At its end the checksum of the member was right.
+            if n > 0 || !self.next_member()? {
                 return Ok(n);
             }
-            // The member has ended, and its checksum was right.
-            let reader = member.get_mut();
-            loop {
-                let next = reader.fill_buf()?;
-                if next.is_empty() {
-                    return Ok(0);
-                }
-                let zeros = next.iter().take_while(|b| **b == 0).count();
-                let only_zeros = zeros == next.len();
-                reader.consume(zeros);
-                if !only_zeros {
-                    break;
-                }
-            }
-            self.member = self.member.take().map(|m| GzDecoder::new(m.into_inner()));
         }
         Ok(0)
     }
@@ -265,6 +289,12 @@ pub fn extract_tar(
 ) -> Result<(), RustyRarError> {
     let vol_set = resolve_volume_set(archive_path)?;
     let reader = BufReader::new(MultiVolumeReader::open(&vol_set)?);
+    let report_extra_data = |gz: &GzReader<_>| {
+        if gz.has_extra_data {
+            let name = archive_path.file_name().unwrap_or_default().to_string_lossy();
+            ex.report(&name, "extra data after the end of the archive was ignored");
+        }
+    };
     match format {
         ArchiveFormat::Gz => {
             ex.tracker.set_totals(1, vol_set.total_size);
@@ -278,10 +308,17 @@ pub fn extract_tar(
                 return Ok(());
             };
             io::copy(&mut decoder, &mut out)?;
-            out.commit()
+            out.commit()?;
+            report_extra_data(&decoder);
+            Ok(())
         }
         ArchiveFormat::Tar => extract_tar_stream(reader, selected, ex),
-        ArchiveFormat::TarGz => extract_tar_stream(GzReader::new(reader), selected, ex),
+        ArchiveFormat::TarGz => {
+            let mut decoder = GzReader::new(reader);
+            extract_tar_stream(&mut decoder, selected, ex)?;
+            report_extra_data(&decoder);
+            Ok(())
+        }
         ArchiveFormat::TarZst => {
             extract_tar_stream(zstd::stream::read::Decoder::new(reader)?, selected, ex)
         }
