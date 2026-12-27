@@ -5,7 +5,9 @@ use rustyrar_core::{
 };
 use std::fs;
 use std::io::Write;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tempfile::TempDir;
 
 fn seed_sample_tree(root: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -524,7 +526,8 @@ fn new_archive_is_created_through_a_dangling_symlink() {
 fn extraction_cancel_leaves_no_partial_files() {
     let tmp = TempDir::new().unwrap();
     let input = tmp.path().join("big.bin");
-    fs::write(&input, vec![7u8; 64 * 1024 * 1024]).unwrap();
+    let size = 64 * 1024 * 1024u64;
+    fs::write(&input, vec![7u8; size as usize]).unwrap();
 
     for format in [
         ArchiveFormat::Zip,
@@ -559,30 +562,43 @@ fn extraction_cancel_leaves_no_partial_files() {
             _ => "big.bin",
         });
 
-        // Progress callbacks are throttled, so a fast extraction can finish before any of them
-        // runs. Start paused and cancel from here instead.
         let cancel2 = CancelToken::new();
-        cancel2.pause();
-        let opts = ExtractOptions {
-            archive_path: archive_path.clone(),
-            target: ExtractTarget::Custom(out_dir.clone()),
-            password: None,
-            selected_entries: vec![],
-            overwrite: true,
-        };
-        let token = cancel2.clone();
-        let extraction = std::thread::spawn(move || {
-            extract_archive(&opts, 1, &ProgressTracker::noop("extract"), &token)
+        let trigger = cancel2.clone();
+        let bytes_at_cancel = Arc::new(AtomicU64::new(0));
+        let fired = bytes_at_cancel.clone();
+        // Progress callbacks are throttled to one per 60 ms. Sleeping 70 ms before the start,
+        // and again in the callback before any byte is written, makes the first write report
+        // progress however fast the machine is.
+        let throttle_gap = Duration::from_millis(70);
+        let tracker = ProgressTracker::new("extract", 0, 0, move |ev| {
+            if ev.bytes_done == 0 {
+                std::thread::sleep(throttle_gap);
+            } else if ev.files_done == 0 {
+                fired.store(ev.bytes_done, Ordering::SeqCst);
+                trigger.cancel();
+            }
         });
+        std::thread::sleep(throttle_gap);
 
-        let started = Instant::now();
-        while !expected.exists() && started.elapsed() < Duration::from_millis(200) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        cancel2.cancel();
-        cancel2.resume();
-        let res = extraction.join().unwrap();
+        let res = extract_archive(
+            &ExtractOptions {
+                archive_path: archive_path.clone(),
+                target: ExtractTarget::Custom(out_dir.clone()),
+                password: None,
+                selected_entries: vec![],
+                overwrite: true,
+            },
+            1,
+            &tracker,
+            &cancel2,
+        );
 
+        // Without a cancel in the middle of the write, the checks below prove nothing.
+        let written = bytes_at_cancel.load(Ordering::SeqCst);
+        assert!(
+            written > 0 && written < size,
+            "{format:?}: cancel did not fire mid-write ({written} of {size} bytes)"
+        );
         assert!(matches!(res, Err(RustyRarError::Cancelled)), "{format:?}: {res:?}");
 
         // The single extracted file must not be left behind (partially or fully).
