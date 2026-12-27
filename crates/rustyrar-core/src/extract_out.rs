@@ -59,10 +59,12 @@ struct State {
     written: HashSet<FileId>,
     /// Folders made by this extraction that have an entry of their own.
     dirs: HashMap<FileId, Dir>,
-    /// Files and links to remove if the extraction fails: those that took a free name. One that
-    /// replaced an older file is not here, because its removal would leave a gap. A hard link
+    /// Files and links to remove if the extraction fails: those that took a free name. A file
+    /// that replaced an older one is not here, because its removal would leave a gap. A hard link
     /// has the identity of its file, so there can be several.
     new_files: HashMap<FileId, Vec<NewFile>>,
+    /// Files that a link replaced, in that order. They go back if the extraction fails.
+    set_aside: Vec<SetAside>,
     /// All folders made, parents first, with the destination and those above it.
     new_dirs: Vec<(PathBuf, FileId)>,
     /// Decisions already made, by `Slot::key`, so nobody is asked twice.
@@ -84,6 +86,12 @@ struct NewFile {
     /// These show a change by someone else, also where an identity can be used again.
     len: u64,
     modified: Option<SystemTime>,
+}
+
+struct SetAside {
+    link: NewFile,
+    link_id: FileId,
+    old: TempPath,
 }
 
 struct Placed {
@@ -127,11 +135,10 @@ enum Decision {
     Skip,
 }
 
-/// Where an entry ended up, and for a link, the file it replaced.
+/// Where an entry ended up.
 struct Landed {
     path: PathBuf,
     id: FileId,
-    old: Option<TempPath>,
 }
 
 /// Identifies a file whatever the case or accents of the name used to reach it.
@@ -181,11 +188,7 @@ impl State {
             names.iter().any(|f| id_of(&f.path).is_ok_and(|now| now == id))
         });
         if is_new {
-            self.new_files.entry(id.clone()).or_default().push(NewFile {
-                path: path.to_path_buf(),
-                len: meta.len(),
-                modified: meta.modified().ok(),
-            });
+            self.new_files.entry(id.clone()).or_default().push(NewFile::new(path, &meta));
         }
         self.written.insert(id.clone());
         Ok(id)
@@ -348,6 +351,8 @@ impl<'a> Extractor<'a> {
         self.cancel.check()?;
         let mut state = self.lock();
         self.create_links(&mut state)?;
+        // Nothing can fail from here on. This changes folder dates, so it comes before those.
+        state.set_aside.clear();
         restore_dirs(&mut state);
         let skipped = std::mem::take(&mut state.skipped);
         drop(state);
@@ -500,7 +505,6 @@ impl<'a> Extractor<'a> {
         if state.placed.get(&slot.key).is_some_and(|p| p.seq > slot.seq) {
             return Ok(None);
         }
-        let mut old = None;
         let mut replaced = None;
         let path = loop {
             let path = match self.decide(state, slot)? {
@@ -512,14 +516,15 @@ impl<'a> Extractor<'a> {
                             state.placed.retain(|_, p| p.id != existing.id);
                         }
                         if slot.is_link {
-                            old = Some(move_aside(&path)?);
+                            let meta = fs::symlink_metadata(&temp)?;
+                            let link_id = file_id(&temp, &meta)?;
+                            let old = move_aside(&path)?;
+                            let link = NewFile::new(&path, &meta);
+                            state.set_aside.push(SetAside { link, link_id, old });
                         }
                         replaced = Some(existing);
                     }
-                    if let Err(e) = temp.persist(&path) {
-                        restore(old, &path);
-                        return Err(e.error.into());
-                    }
+                    temp.persist(&path).map_err(|e| e.error)?;
                     break path;
                 }
                 Decision::Place => slot.path.clone(),
@@ -537,16 +542,18 @@ impl<'a> Extractor<'a> {
             seq: slot.seq,
         };
         state.placed.insert(slot.key.clone(), placed);
-        Ok(Some(Landed { path, id, old }))
+        Ok(Some(Landed { path, id }))
     }
 
-    /// Remove what this extraction made: first the files and links, then the folders that are
-    /// empty, the deepest first. Only things that are still as they were made are removed, and
-    /// only through real folders. Errors are ignored, since the extraction has its own to report.
+    /// Undo this extraction: put back what links replaced, then remove the new files and links,
+    /// then the new folders that are empty, the deepest first. Only things that are still as they
+    /// were made are replaced or removed, and only through real folders. Errors are ignored, since
+    /// the extraction has its own to report.
     fn clean_up(&self) {
         let mut state = self.lock();
         let new_files = std::mem::take(&mut state.new_files);
         let new_dirs = std::mem::take(&mut state.new_dirs);
+        let set_aside = std::mem::take(&mut state.set_aside);
         drop(state);
 
         let dest_moved = !fs::canonicalize(&self.dest).is_ok_and(|now| now == self.root);
@@ -555,6 +562,15 @@ impl<'a> Extractor<'a> {
             Ok(inside) => !dest_moved && !self.passes_a_link(parent_of(inside)),
             Err(_) => true, // A folder above the destination.
         };
+        // A link can have replaced an earlier link, so the last one goes first.
+        for SetAside { link, link_id, old } in set_aside.into_iter().rev() {
+            let is_free = exists(&link.path).is_ok_and(|exists| !exists);
+            if is_reached(&link.path) && (is_free || link.is_unchanged(&link_id)) {
+                restore(old, &link.path);
+            } else {
+                let _ = old.keep();
+            }
+        }
         for (id, files) in new_files {
             for file in files {
                 if is_reached(&file.path) && file.is_unchanged(&id) {
@@ -613,22 +629,15 @@ impl<'a> Extractor<'a> {
         }
 
         let mut created = Vec::new();
-        let mut result = Ok(());
         for link in soft {
-            let landed = self.cancel.check().and_then(|()| self.create_symlink(state, link));
-            match landed {
-                Ok(landed) => created.extend(landed.map(|l| (link, l))),
-                Err(e) => {
-                    result = Err(e);
-                    break;
-                }
-            }
+            self.cancel.check()?;
+            created.extend(self.create_symlink(state, link)?.map(|landed| (link, landed)));
         }
 
         // A link can lead out through another one that was created after it, so check them all
-        // at the end, also after an error. Every step of a link must stay inside, so a link that
-        // passes does not depend on one that is removed. But removing a link can bring back what
-        // it had replaced, an earlier link among them, so check again until nothing is removed.
+        // at the end. Every step of a link must stay inside, so a link that passes does not
+        // depend on one that is removed. But removing a link can bring back what it had replaced,
+        // an earlier link among them, so check again until nothing is removed.
         loop {
             let (escaping, safe): (Vec<_>, Vec<_>) =
                 created.into_iter().partition(|(_, landed)| self.leads_out(landed));
@@ -637,18 +646,16 @@ impl<'a> Extractor<'a> {
                 break;
             }
             for (link, landed) in escaping.into_iter().rev() {
-                if landed.old.is_some() {
-                    restore(landed.old, &landed.path);
-                } else if let Err(e) = fs::remove_file(&landed.path) {
-                    result = result.and(Err(e.into()));
-                    continue;
+                match state.set_aside.iter().position(|s| s.link_id == landed.id) {
+                    Some(i) => restore(state.set_aside.remove(i).old, &landed.path),
+                    None => fs::remove_file(&landed.path)?,
                 }
                 let reason = format!("link to '{}' leads outside the destination", link.target);
                 state.skip(&link.slot.name, reason);
             }
         }
         self.tracker.inc_files(created.len() as u64);
-        result
+        Ok(())
     }
 
     /// Whether a created link leads outside. False for one that a later link has replaced.
@@ -758,6 +765,14 @@ impl Drop for Extractor<'_> {
 }
 
 impl NewFile {
+    fn new(path: &Path, meta: &fs::Metadata) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+
     fn is_unchanged(&self, id: &FileId) -> bool {
         fs::symlink_metadata(&self.path).is_ok_and(|meta| {
             meta.len() == self.len
@@ -846,10 +861,8 @@ fn move_aside(path: &Path) -> io::Result<TempPath> {
     Ok(moved.into_temp_path())
 }
 
-fn restore(old: Option<TempPath>, path: &Path) {
-    if let Some(old) = old
-        && let Err(e) = old.persist(path)
-    {
+fn restore(old: TempPath, path: &Path) {
+    if let Err(e) = old.persist(path) {
         // Better a file with a strange name than none.
         let _ = e.path.keep();
     }

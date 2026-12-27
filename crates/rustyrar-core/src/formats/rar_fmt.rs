@@ -1,9 +1,11 @@
+use std::any::Any;
 use std::ffi::CString;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::os::raw::{c_char, c_int, c_uint};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use unrar::Archive;
 use unrar_sys as sys;
@@ -140,6 +142,17 @@ struct RawHeader {
     reserved: [c_uint; 982],
 }
 
+/// Measured with the C struct. It depends only on the size of pointers and wide characters.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    let (mtime_low, size) = match size_of::<sys::WCHAR>() {
+        2 => (6268, 10244),
+        _ => (10364, 14340),
+    };
+    assert!(std::mem::offset_of!(RawHeader, mtime_low) == mtime_low);
+    assert!(size_of::<RawHeader>() == size);
+};
+
 /// Header fields of one RAR entry, copied out of the C header struct.
 struct RarEntryMeta {
     raw_name: String,
@@ -167,6 +180,8 @@ struct StreamSink<'a> {
     writer: Option<OutFile<'a>>,
     written: u64,
     failed: Option<io::Error>,
+    /// A panic to continue once the library has returned.
+    panicked: Option<Box<dyn Any + Send>>,
 }
 
 /// Called by UnRAR for every block of unpacked data. Returning -1 stops the operation.
@@ -182,6 +197,19 @@ extern "C" fn stream_callback(
     // SAFETY: `user` is the live `StreamSink` passed to `process_entry`, and UnRAR calls this
     // callback on the same thread while that borrow is active.
     let sink = unsafe { &mut *(user as *mut StreamSink<'_>) };
+    // A panic must not go through the C++ code.
+    catch_unwind(AssertUnwindSafe(|| receive(sink, msg, p1, p2))).unwrap_or_else(|panic| {
+        sink.panicked = Some(panic);
+        -1
+    })
+}
+
+fn receive(
+    sink: &mut StreamSink<'_>,
+    msg: sys::UINT,
+    p1: sys::LPARAM,
+    p2: sys::LPARAM,
+) -> c_int {
     if sink.cancel.wait_if_paused().is_err() {
         return -1;
     }
@@ -222,6 +250,9 @@ fn process_entry(handle: *const sys::Handle, sink: &mut StreamSink<'_>) -> Resul
         sys::RARSetCallback(handle, None, 0);
         code
     };
+    if let Some(panic) = sink.panicked.take() {
+        resume_unwind(panic);
+    }
     if let Some(err) = sink.failed.take() {
         return Err(RustyRarError::Io(err));
     }
@@ -293,7 +324,7 @@ fn walk_rar_archive(
         open.archive_name_w = std::ptr::null();
     }
 
-    let raw = unsafe { sys::RAROpenArchiveEx(&open) };
+    let raw = unsafe { sys::RAROpenArchiveEx(&raw mut open) };
     if open.open_result != sys::ERAR_SUCCESS as u32 {
         return Err(map_code(open.open_result as c_int));
     }
@@ -430,6 +461,7 @@ pub fn extract_rar(
             writer: Some(out),
             written: 0,
             failed: None,
+            panicked: None,
         };
         process_entry(handle, &mut sink)?;
         sink.writer.map_or(Ok(()), OutFile::commit)
@@ -483,6 +515,7 @@ pub fn test_rar(
             writer: None,
             written: 0,
             failed: None,
+            panicked: None,
         };
         process_entry(handle, &mut sink)?;
         bytes = bytes.saturating_add(sink.written);

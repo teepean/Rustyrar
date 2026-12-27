@@ -1,8 +1,8 @@
 use flate2::Compression;
-use flate2::read::GzDecoder;
+use flate2::bufread::GzDecoder;
 use flate2::write::GzEncoder;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 use tar::{Archive, Builder};
@@ -22,12 +22,69 @@ use crate::security::normalize_archive_entry_path;
 use crate::volume::{ArchiveSink, MultiVolumeReader, resolve_volume_set};
 use crate::RustyRarError;
 
+/// Decodes all members of a gzip file. `flate2::MultiGzDecoder` does that too, but fails on the
+/// zeros that some tools and tapes add after the last one.
+pub(crate) struct GzReader<R> {
+    /// Always there, except while the next member is opened.
+    member: Option<GzDecoder<R>>,
+}
+
+impl<R: BufRead> GzReader<R> {
+    pub fn new(reader: R) -> Self {
+        Self { member: Some(GzDecoder::new(reader)) }
+    }
+
+    /// The date in the header of the current member.
+    fn modified(&self) -> Option<SystemTime> {
+        self.member.as_ref()?.header()?.mtime_as_datetime()
+    }
+}
+
+impl<R: BufRead> Read for GzReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while let Some(member) = &mut self.member {
+            let n = member.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            // The member has ended, and its checksum was right.
+            let reader = member.get_mut();
+            loop {
+                let next = reader.fill_buf()?;
+                if next.is_empty() {
+                    return Ok(0);
+                }
+                let zeros = next.iter().take_while(|b| **b == 0).count();
+                let only_zeros = zeros == next.len();
+                reader.consume(zeros);
+                if !only_zeros {
+                    break;
+                }
+            }
+            self.member = self.member.take().map(|m| GzDecoder::new(m.into_inner()));
+        }
+        Ok(0)
+    }
+}
+
+/// Reads what follows the end marker of a TAR. The checksum of the compressed data comes last.
+fn read_rest(mut reader: impl Read, cancel: &CancelToken) -> Result<(), RustyRarError> {
+    const STEP: u64 = 1024 * 1024;
+    while io::copy(&mut reader.by_ref().take(STEP), &mut io::sink())? > 0 {
+        cancel.check()?;
+    }
+    Ok(())
+}
+
 pub fn list_tar(path: &Path, format: ArchiveFormat) -> Result<ArchiveListing, RustyRarError> {
     let vol_set = resolve_volume_set(path)?;
     let entries = match format {
         ArchiveFormat::Tar => read_tar_entries(BufReader::new(MultiVolumeReader::open(&vol_set)?))?,
         ArchiveFormat::TarGz => {
-            read_tar_entries(GzDecoder::new(BufReader::new(MultiVolumeReader::open(&vol_set)?)))?
+            read_tar_entries(GzReader::new(BufReader::new(MultiVolumeReader::open(&vol_set)?)))?
         }
         ArchiveFormat::TarZst => {
             let dec =
@@ -61,6 +118,9 @@ fn read_tar_entries<R: Read>(reader: R) -> Result<Vec<ArchiveEntry>, RustyRarErr
 
     for entry_res in archive.entries()? {
         let entry = entry_res?;
+        if entry.header().entry_type().is_pax_global_extensions() {
+            continue;
+        }
         let raw_path = entry.path()?.to_string_lossy().into_owned();
         if raw_path.is_empty() || raw_path == "." || raw_path == "./" {
             continue;
@@ -209,10 +269,10 @@ pub fn extract_tar(
         ArchiveFormat::Gz => {
             ex.tracker.set_totals(1, vol_set.total_size);
             let name = gzip_inner_name(&vol_set.logical_archive_path);
-            let mut decoder = GzDecoder::new(reader);
+            let mut decoder = GzReader::new(reader);
             let meta = EntryMeta {
                 mode: None,
-                modified: decoder.header().and_then(|h| h.mtime_as_datetime()),
+                modified: decoder.modified(),
             };
             let Some(mut out) = ex.file(&name, meta)? else {
                 return Ok(());
@@ -221,7 +281,7 @@ pub fn extract_tar(
             out.commit()
         }
         ArchiveFormat::Tar => extract_tar_stream(reader, selected, ex),
-        ArchiveFormat::TarGz => extract_tar_stream(GzDecoder::new(reader), selected, ex),
+        ArchiveFormat::TarGz => extract_tar_stream(GzReader::new(reader), selected, ex),
         ArchiveFormat::TarZst => {
             extract_tar_stream(zstd::stream::read::Decoder::new(reader)?, selected, ex)
         }
@@ -240,6 +300,10 @@ fn extract_tar_stream<R: Read>(
     for entry_res in archive.entries()? {
         ex.cancel.check()?;
         let mut entry = entry_res?;
+        // Metadata, not a file.
+        if entry.header().entry_type().is_pax_global_extensions() {
+            continue;
+        }
         let raw_path = entry.path()?.to_string_lossy().into_owned();
         if raw_path.is_empty() || raw_path == "." || raw_path == "./" {
             continue;
@@ -269,13 +333,15 @@ fn extract_tar_stream<R: Read>(
             } else {
                 ex.hardlink(&raw_path, &target)?;
             }
+        } else if kind.is_character_special() || kind.is_block_special() || kind.is_fifo() {
+            ex.skip(&raw_path, "devices and pipes are not extracted")?;
         } else if let Some(mut out) = ex.file(&raw_path, meta)? {
             let size = entry.size();
             io::copy(&mut WholeEntry::new(&mut entry, size), &mut out)?;
             out.commit()?;
         }
     }
-    Ok(())
+    read_rest(archive.into_inner(), ex.cancel)
 }
 
 pub fn test_tar(
@@ -288,7 +354,7 @@ pub fn test_tar(
     let vol_set = resolve_volume_set(archive_path)?;
     match format {
         ArchiveFormat::Gz => {
-            let mut dec = GzDecoder::new(BufReader::new(MultiVolumeReader::open(&vol_set)?));
+            let mut dec = GzReader::new(BufReader::new(MultiVolumeReader::open(&vol_set)?));
             let mut sink = TrackedWriter::new(io::sink(), tracker, cancel);
             let bytes = io::copy(&mut dec, &mut sink)?;
             tracker.inc_files(1);
@@ -310,7 +376,7 @@ pub fn test_tar(
             cancel,
         ),
         ArchiveFormat::TarGz => test_tar_stream(
-            GzDecoder::new(BufReader::new(MultiVolumeReader::open(&vol_set)?)),
+            GzReader::new(BufReader::new(MultiVolumeReader::open(&vol_set)?)),
             &vol_set.first_volume,
             format,
             tracker,
@@ -340,6 +406,10 @@ fn test_tar_stream<R: Read>(
     for entry_res in archive.entries()? {
         cancel.check()?;
         let mut entry = entry_res?;
+        // Metadata, not a file.
+        if entry.header().entry_type().is_pax_global_extensions() {
+            continue;
+        }
         let raw_path = entry.path()?.to_string_lossy().into_owned();
         if raw_path.is_empty() || raw_path == "." || raw_path == "./" {
             continue;
@@ -353,6 +423,7 @@ fn test_tar_stream<R: Read>(
             tracker.inc_files(1);
         }
     }
+    read_rest(archive.into_inner(), cancel)?;
     tracker.finish();
     Ok(TestSummary {
         archive_path: archive_path.to_path_buf(),
@@ -373,7 +444,7 @@ pub fn preview_tar_or_gz(
     let vol_set = resolve_volume_set(archive_path)?;
     match format {
         ArchiveFormat::Gz => {
-            let dec = GzDecoder::new(BufReader::new(MultiVolumeReader::open(&vol_set)?));
+            let dec = GzReader::new(BufReader::new(MultiVolumeReader::open(&vol_set)?));
             let mut buf = Vec::new();
             dec.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
             let total = buf.len() as u64;
@@ -385,7 +456,7 @@ pub fn preview_tar_or_gz(
             max_bytes,
         ),
         ArchiveFormat::TarGz => read_tar_entry_preview(
-            GzDecoder::new(BufReader::new(MultiVolumeReader::open(&vol_set)?)),
+            GzReader::new(BufReader::new(MultiVolumeReader::open(&vol_set)?)),
             entry_path,
             max_bytes,
         ),

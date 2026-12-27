@@ -684,7 +684,7 @@ mod unix {
     }
 
     #[test]
-    fn links_are_checked_even_when_finish_fails() {
+    fn no_unsafe_link_stays_when_finish_fails() {
         let fx = Fixture::new();
         fs::write(fx.dest.join("y"), "old").unwrap();
         let ask = |p: &Path| {
@@ -700,7 +700,6 @@ mod unix {
         fs::write(fx.dest.join("z"), "appeared").unwrap();
         let res = ex.finish(ArchiveFormat::Tar, 1);
         assert!(matches!(res, Err(RustyRarError::Cancelled)));
-        // `y` would stay as a replaced file, but it leads outside.
         assert_eq!(fx.read("y"), "old");
         assert_eq!(fx.names(), ["y", "z"]);
     }

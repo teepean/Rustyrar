@@ -302,6 +302,7 @@ fn an_error_in_finish_removes_everything() {
 mod unix {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn links_are_removed_when_finish_fails() {
@@ -322,8 +323,98 @@ mod unix {
         };
         let res = ex.finish(ArchiveFormat::Tar, 1);
         assert!(matches!(res, Err(RustyRarError::AlreadyExists(_))), "{res:?}");
-        assert_eq!(fx.tracker.snapshot().files_done, 4);
+        // The file and the hard link. Symbolic links count once all of them are checked.
+        assert_eq!(fx.tracker.snapshot().files_done, 2);
         assert!(tree(&dest) == before, "{:?}", tree(&dest).keys());
+    }
+
+    /// The links wait for `finish()`, so the files they replace can still be given back.
+    #[test]
+    fn a_file_replaced_by_a_link_comes_back() {
+        for panics in [false, true] {
+            let fx = Fixture::new();
+            let dest = fx.used_dest();
+            for name in ["hard", "soft"] {
+                fs::write(dest.join(name), format!("old {name}")).unwrap();
+            }
+            symlink("in", dest.join("old-link")).unwrap();
+            fs::write(dest.join("in/twice"), "old twice").unwrap();
+            let before = tree(&dest);
+            let finishing = AtomicBool::new(false);
+            let ask = |p: &Path| {
+                if p.ends_with("late") && finishing.load(Ordering::SeqCst) {
+                    // Everything before this link is in place now.
+                    assert_eq!(fs::read_link(dest.join("soft")).unwrap(), Path::new("d/f"));
+                    assert_eq!(fs::read_to_string(dest.join("hard")).unwrap(), "new");
+                    fs::remove_file(dest.join("late")).unwrap();
+                    if panics {
+                        panic!("expected by the test");
+                    }
+                    fx.cancel.cancel();
+                }
+                ConflictChoice::Replace
+            };
+            let ex = fx.open(&dest, Some(&ask));
+            put(&ex, "d/f", "new");
+            // A new file that a link replaces is removed, not given back.
+            put(&ex, "d/x", "new");
+            ex.symlink("d\\x", "f").unwrap();
+            ex.hardlink("hard", "d/f").unwrap();
+            ex.symlink("soft", "d/f").unwrap();
+            ex.symlink("old-link", "d").unwrap();
+            ex.symlink("in/twice", "one").unwrap();
+            ex.symlink("in\\twice", "two").unwrap();
+            ex.symlink("late", "d/f").unwrap();
+            fs::write(dest.join("late"), "appeared").unwrap();
+            finishing.store(true, Ordering::SeqCst);
+            let res = catch_unwind(AssertUnwindSafe(|| ex.finish(ArchiveFormat::Tar, 1)));
+            match res {
+                Ok(res) => assert!(matches!(res, Err(RustyRarError::Cancelled)), "{res:?}"),
+                Err(_) => assert!(panics),
+            }
+            assert!(tree(&dest) == before, "panics {panics}: {:?}", tree(&dest).keys());
+            assert_eq!(fs::read_link(dest.join("old-link")).unwrap(), Path::new("in"));
+        }
+    }
+
+    /// The replaced file is removed on success, and that does not change the date of its folder.
+    #[test]
+    fn a_replaced_file_leaves_no_trace_on_success() {
+        let fx = Fixture::new();
+        let dest = fx.path("dest");
+        let ex = fx.open(&dest, Some(&|_| ConflictChoice::Replace));
+        let date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        ex.dir("d", EntryMeta { mode: None, modified: Some(date) }).unwrap();
+        put(&ex, "d/f", "new");
+        put(&ex, "d/x", "new");
+        ex.symlink("d\\x", "f").unwrap();
+        ex.finish(ArchiveFormat::Tar, 1).unwrap();
+        assert_eq!(fs::read_dir(dest.join("d")).unwrap().count(), 2);
+        assert_eq!(fs::metadata(dest.join("d")).unwrap().modified().unwrap(), date);
+    }
+
+    /// The user puts a file where a link had replaced theirs: nothing of theirs is lost.
+    #[test]
+    fn a_file_swapped_in_for_a_link_survives() {
+        let fx = Fixture::new();
+        let dest = fx.used_dest();
+        fs::write(dest.join("soft"), "before the link").unwrap();
+        let ask = |p: &Path| {
+            if p.ends_with("late") {
+                fs::remove_file(dest.join("soft")).unwrap();
+                fs::write(dest.join("soft"), "user").unwrap();
+                fx.cancel.cancel();
+            }
+            ConflictChoice::Replace
+        };
+        let ex = fx.open(&dest, Some(&ask));
+        ex.symlink("soft", "in").unwrap();
+        ex.symlink("late", "in").unwrap();
+        fs::write(dest.join("late"), "appeared").unwrap();
+        assert!(ex.finish(ArchiveFormat::Tar, 1).is_err());
+        assert_eq!(fs::read_to_string(dest.join("soft")).unwrap(), "user");
+        let texts: Vec<_> = tree(&dest).into_values().flatten().collect();
+        assert!(texts.contains(&b"before the link".to_vec()), "the old file is gone");
     }
 
     /// The user moves a new folder away and leaves a link to it.

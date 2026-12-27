@@ -5,7 +5,7 @@ use rustyrar_core::extract_out::ConflictHandler;
 use rustyrar_core::{
     ArchiveFormat, CancelToken, CompressionLevel, ConflictChoice, CreateOptions, ExtractOptions,
     ExtractTarget, OperationSummary, ProgressTracker, RustyRarError, create_archive,
-    extract_archive_with, test_archive,
+    extract_archive_with, list_archive, preview_entry, test_archive,
 };
 use std::fs::{self, File};
 use std::io::Write;
@@ -295,6 +295,8 @@ fn a_damaged_entry_is_never_put_in_place() {
         (ArchiveFormat::Zip, Some("pw")),
         (ArchiveFormat::SevenZ, None),
         (ArchiveFormat::SevenZ, Some("pw")),
+        (ArchiveFormat::TarGz, None),
+        (ArchiveFormat::TarZst, None),
         (ArchiveFormat::Gz, None),
         (ArchiveFormat::Zst, None),
         (ArchiveFormat::Rar, None),
@@ -303,11 +305,10 @@ fn a_damaged_entry_is_never_put_in_place() {
         let archive = match format {
             ArchiveFormat::Rar => fx.write("a.rar", &rar5(&[RarEntry::file("a.txt", &data)])),
             // RustyRAR's own ZST files have no checksum.
-            ArchiveFormat::Zst => {
-                let mut zst = zstd::Encoder::new(Vec::new(), 1).unwrap();
-                zst.include_checksum(true).unwrap();
-                zst.write_all(&data).unwrap();
-                fx.write("a.txt.zst", &zst.finish().unwrap())
+            ArchiveFormat::Zst => fx.write("a.txt.zst", &zst_with_checksum(&data)),
+            ArchiveFormat::TarZst => {
+                let tar = fs::read(fx.create(ArchiveFormat::Tar, &data, None)).unwrap();
+                fx.write("a.tar.zst", &zst_with_checksum(&tar))
             }
             _ => fx.create(format, &data, password),
         };
@@ -319,7 +320,17 @@ fn a_damaged_entry_is_never_put_in_place() {
         let res = fx.extract_with(&archive, password, None);
         assert!(res.is_err(), "{format:?} {password:?}");
         assert!(fx.names().is_empty(), "{format:?} {password:?}: {:?}", fx.names());
+        let tracker = ProgressTracker::noop("test");
+        let res = test_archive(&archive, password, &tracker, &CancelToken::new());
+        assert!(res.is_err(), "{format:?} {password:?}: the test found nothing");
     }
+}
+
+fn zst_with_checksum(data: &[u8]) -> Vec<u8> {
+    let mut zst = zstd::Encoder::new(Vec::new(), 1).unwrap();
+    zst.include_checksum(true).unwrap();
+    zst.write_all(data).unwrap();
+    zst.finish().unwrap()
 }
 
 #[test]
@@ -338,6 +349,9 @@ fn a_cut_off_entry_is_never_put_in_place() {
         fs::write(&archive, &bytes[..bytes.len() / 2]).unwrap();
         assert!(fx.extract(&archive).is_err(), "{format:?}");
         assert!(fx.names().is_empty(), "{format:?}: {:?}", fx.names());
+        let tracker = ProgressTracker::noop("test");
+        let res = test_archive(&archive, None, &tracker, &CancelToken::new());
+        assert!(res.is_err(), "{format:?}: the test found nothing");
     }
 }
 
@@ -464,6 +478,72 @@ fn gz_keeps_its_date() {
     gz.finish().unwrap();
     fx.extract(&archive).unwrap();
     fx.assert_date("a.txt");
+}
+
+fn gz(data: &[u8]) -> Vec<u8> {
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(data).unwrap();
+    gz.finish().unwrap()
+}
+
+/// `cat a.gz b.gz`, pigz and bgzip make files with several members.
+#[test]
+fn every_member_of_a_gz_is_read() {
+    let zeros = vec![0u8; 20_000];
+    for padding in [&[][..], &[0], &zeros] {
+        let fx = Fixture::new();
+        let archive = fx.write("a.txt.gz", &[&gz(b"one "), &gz(b""), &gz(b"two"), padding].concat());
+        fx.extract(&archive).unwrap();
+        assert_eq!(fx.read("a.txt"), "one two");
+        let tracker = ProgressTracker::noop("test");
+        let tested = test_archive(&archive, None, &tracker, &CancelToken::new()).unwrap();
+        assert_eq!(tested.bytes_verified, 7);
+        let preview = format!("{:?}", preview_entry(&archive, "a.txt", None).unwrap());
+        assert!(preview.contains("one two"), "{preview}");
+
+        let fx = Fixture::new();
+        let tar = fs::read(fx.create(ArchiveFormat::Tar, &noise(5_000), None)).unwrap();
+        let (start, end) = tar.split_at(1_000);
+        let archive = fx.write("t.tar.gz", &[&gz(start), &gz(end), padding].concat());
+        assert_eq!(list_archive(&archive, None).unwrap().entry_count, 1);
+        fx.extract(&archive).unwrap();
+        assert!(fs::read(fx.out().join("a.txt")).unwrap() == noise(5_000));
+        test_archive(&archive, None, &tracker, &CancelToken::new()).unwrap();
+        preview_entry(&archive, "a.txt", None).unwrap();
+    }
+
+    // Anything else after the last member is damage.
+    let fx = Fixture::new();
+    let archive = fx.write("a.txt.gz", &[&gz(b"one"), &b"\0\0what is this"[..]].concat());
+    assert!(fx.extract(&archive).is_err());
+    assert!(fx.names().is_empty());
+}
+
+#[test]
+fn special_tar_entries_are_reported_and_metadata_is_not() {
+    let fx = Fixture::new();
+    let archive = fx.path("t.tar");
+    let mut tar = tar::Builder::new(File::create(&archive).unwrap());
+    for (kind, name, data) in [
+        (tar::EntryType::XGlobalHeader, "pax_global_header", &b"15 comment=abc\n"[..]),
+        (tar::EntryType::Char, "char", b""),
+        (tar::EntryType::Block, "block", b""),
+        (tar::EntryType::Fifo, "pipe", b""),
+        (tar::EntryType::Regular, "f", b"data"),
+    ] {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(kind);
+        header.set_mode(0o644);
+        header.set_size(data.len() as u64);
+        tar.append_data(&mut header, name, data).unwrap();
+    }
+    tar.finish().unwrap();
+    drop(tar);
+    let summary = fx.extract(&archive).unwrap();
+    assert_eq!(skipped(&summary), ["char", "block", "pipe"]);
+    assert_eq!(fx.names(), ["f"]);
+    let listed = list_archive(&archive, None).unwrap().entries;
+    assert!(listed.iter().all(|e| e.name != "pax_global_header"));
 }
 
 // ---- RAR. No free tool makes these archives, so they are built here, without compression. ----
@@ -685,6 +765,22 @@ fn rar_cancel_leaves_nothing() {
     assert!(written > 0 && written < data.len() as u64, "cancelled at {written}");
     assert!(matches!(res, Err(RustyRarError::Cancelled)), "{res:?}");
     assert!(fx.names().is_empty());
+}
+
+/// The library calls back from C++, which a panic must not cross.
+#[test]
+fn a_panic_during_a_rar_entry_is_passed_on() {
+    let fx = Fixture::new();
+    let data = vec![7u8; 32 * 1024 * 1024];
+    let archive = fx.write("t.rar", &rar5(&[RarEntry::file("a", &data)]));
+    let (tracker, _) = act_mid_entry(|| panic!("expected by the test"));
+    let cancel = CancelToken::new();
+    let opts = fx.opts(&archive, None);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        extract_archive_with(&opts, 1, &tracker, &cancel, None)
+    }));
+    assert_eq!(res.unwrap_err().downcast_ref::<&str>(), Some(&"expected by the test"));
+    assert!(!fx.out().exists());
 }
 
 #[test]
