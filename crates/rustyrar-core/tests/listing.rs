@@ -381,20 +381,22 @@ fn a_large_zst_tells_its_size_too() {
     }
 }
 
-/// Then the size in the header is not certain, but still good enough for a warning.
+/// That size is not certain, but still good enough for a warning. The walk that ends too early is
+/// tested in `zstd_fmt`, as it takes a file of more than 1 GB.
 #[test]
 fn a_zst_with_too_many_blocks_can_be_a_bomb() {
     let fx = Fixture::new();
-    // As compressed blocks, which are not looked into.
-    let blocks = || (0..70_000).map(|_| zst_block(2, 600, &[0; 600]));
-    for (size, is_bomb) in [(8 << 30, true), (50 << 20, false)] {
-        let listing = list(&fx.write("a.zst", &zst_frame(size, blocks())));
-        assert!(listing.entries[0].size_unknown && listing.sizes_incomplete);
-        assert_eq!(listing.entries[0].size, listing.archive_size);
-        assert_eq!(listing.total_uncompressed, listing.archive_size);
-        let expected = is_bomb.then_some(size / listing.archive_size);
-        assert_eq!(zip_bomb_ratio(&listing), expected);
-    }
+    // Without a size in its header, because the encoder does not see the end in time.
+    let mut encoder = zstd::Encoder::new(Vec::new(), 3).unwrap();
+    encoder.write_all(&[7; 100_000]).unwrap();
+    encoder.flush().unwrap();
+    let mut listing = list(&fx.write("a.zst", &encoder.finish().unwrap()));
+    assert!(listing.sizes_incomplete);
+    assert_eq!((listing.size_hint, zip_bomb_ratio(&listing)), (None, None));
+    listing.size_hint = Some(8 << 30);
+    assert_eq!(zip_bomb_ratio(&listing), Some((8 << 30) / listing.archive_size));
+    listing.size_hint = Some(5000);
+    assert_eq!(zip_bomb_ratio(&listing), None);
 }
 
 #[test]
@@ -667,6 +669,35 @@ fn a_zip_is_not_unpacked_for_long_for_its_links() {
     let known = listing.entries.iter().filter(|e| e.link_target.is_some()).count();
     assert_eq!(known, (16 << 20) / 60_000);
     assert_eq!(link(&listing, "last"), (SYMBOLIC, None));
+}
+
+/// Zstandard blocks for a few bytes that all bring their own tables take the longest to unpack.
+#[test]
+#[cfg(unix)]
+fn a_zip_is_not_unpacked_for_long_for_many_small_blocks() {
+    let fx = Fixture::new();
+    let tables = [
+        &[0x12, 0, 2][..],
+        // The lengths of 12 codes, and two of them.
+        &[139, 0x11, 0x23, 0x45, 0x67, 0x89, 0xab, 3],
+        // One sequence, with three tables.
+        &[1, 0xa8, 0xf4, 0x3f, 0xf3, 0x1f, 0xf4, 0x3f, 0, 0, 0, 4],
+    ]
+    .concat();
+    let mut data = [&[0x28, 0xb5, 0x2f, 0xfd, 0, 80][..], &zst_block(0, 8, b"abcdefgh")].concat();
+    for _ in 0..16_000 {
+        data.extend(zst_block(2, tables.len() as u32, &tables));
+    }
+    data.extend(zst_block(0, 0, b"").iter().zip([1, 0, 0]).map(|(a, b)| a | b));
+    let content = zstd::decode_all(&data[..]).unwrap();
+    assert_eq!(content.len(), 64_008);
+    let crc = crc32fast::hash(&content);
+    let links: Vec<_> =
+        (0..1000).map(|i| (format!("{i}"), 93, &data[..], content.len() as u32, crc)).collect();
+    let listing = list(&fx.write("t.zip", &zip_of_links(&links)));
+    let known = listing.entries.iter().filter(|e| e.link_target.is_some()).count();
+    // Each takes about 0.2 s without optimization, and a tenth of it with.
+    assert!((1..5).contains(&known), "{known}");
 }
 
 #[test]

@@ -104,7 +104,9 @@ fn known_target<R: Read>(entry: ZipFile<'_, R>, budget: &mut TargetBudget) -> Op
     // size, but by then a decoder can have done more.
     let (start, most) = match entry.compression() {
         CompressionMethod::Stored | CompressionMethod::Deflated => (128, MAX_LINK_TARGET as u64),
-        _ => (4096, TargetBudget::SLOW_START),
+        // Blocks of Zstandard can be 26 bytes that are only tables. Then a byte takes as long as 32
+        // that are unpacked. An ordinary target is short enough for the first number.
+        _ => (packed.saturating_mul(32).max(4096), TargetBudget::SLOW_START),
     };
     if start + packed + size > budget.left() {
         budget.spend(u64::MAX);

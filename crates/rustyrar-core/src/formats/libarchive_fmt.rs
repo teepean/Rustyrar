@@ -31,8 +31,8 @@ use crate::RustyRarError;
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::sevenz_plan::physical_memory;
 use crate::formats::{
-    Cancellable, EXTRA_DATA, Listed, cab_table, format_unix_timestamp, from_io, make_entry,
-    matches_selection, reading_error, xz_index,
+    Cancellable, EXTRA_DATA, Listed, cab_table, format_unix_timestamp, from_io, iso_table,
+    make_entry, matches_selection, reading_error, xz_index,
 };
 use crate::model::{ArchiveFormat, ArchiveListing, LinkKind, PreviewContent, TestSummary};
 use crate::preview::{build_preview, max_preview_bytes_for_entry};
@@ -125,7 +125,10 @@ mod sys {
 const BUFFER_SIZE: usize = 128 * 1024;
 /// The most that is read for one header of an ISO, CAB or LHA file. libarchive keeps what a header
 /// claims to need in memory, without a limit of its own. For a TAR it has one.
-const MAX_HEADER_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_HEADER_BYTES: u64 = 256 * 1024 * 1024;
+/// The most that all paths and link targets of an ISO can have together. Each entry stores only its
+/// own name, so a long one of a folder is used again for everything in it.
+const MAX_ISO_NAMES: usize = 128 * 1024 * 1024;
 
 const GUESSED_NAME: &str =
     "the encoding of its name is unknown, so some characters may be wrong";
@@ -949,6 +952,8 @@ struct Reader<'a> {
     in_entry: bool,
     /// The size of the last file. In an ISO, a hard link always leads to that one.
     last_size: Option<u64>,
+    /// The length of all paths and link targets so far, for an ISO.
+    names_len: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -978,6 +983,7 @@ impl<'a> Reader<'a> {
             repetition: Repetition::default(),
             in_entry: false,
             last_size: None,
+            names_len: 0,
         })
     }
 
@@ -999,6 +1005,17 @@ impl<'a> Reader<'a> {
             self.in_entry = true;
             self.check_count()?;
             let item = self.item(entry, code)?;
+            if self.job.format == ArchiveFormat::Iso {
+                let target_len = match &item.kind {
+                    Kind::Symlink(target) | Kind::Hardlink(target) => target.len(),
+                    _ => 0,
+                };
+                self.names_len += item.name.len() + target_len;
+                if self.names_len > MAX_ISO_NAMES {
+                    let text = format!("ISO with more than {} MB of names", MAX_ISO_NAMES >> 20);
+                    return Err(RustyRarError::UnsupportedFormat(text));
+                }
+            }
             if self.job.format == ArchiveFormat::Iso
                 && self.repetition.found(&item.name, self.archive.input_used())
             {
@@ -1360,6 +1377,7 @@ fn check_file(job: Job<'_>, with_data: bool) -> Result<bool, RustyRarError> {
             "ISO with only a UDF part; macOS can open this disc image".to_owned(),
         ));
     }
+    iso_table::check(&mut file, job.cancel)?;
     Ok(has_udf)
 }
 

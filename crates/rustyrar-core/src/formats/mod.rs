@@ -1,6 +1,8 @@
 #[cfg(target_os = "macos")]
 mod cab_table;
 #[cfg(target_os = "macos")]
+mod iso_table;
+#[cfg(target_os = "macos")]
 pub mod libarchive_fmt;
 mod rar_end;
 pub mod rar_fmt;
@@ -566,7 +568,8 @@ pub(crate) struct TargetBudget {
 }
 
 impl TargetBudget {
-    /// This much work takes a fraction of a second.
+    /// This takes a fraction of a second, if more is spent for packed data that takes longer than its
+    /// content: small blocks of Zstandard with their own tables would take 3 s.
     const WORK: u64 = 32 << 20;
     const TIME: Duration = Duration::from_secs(10);
     /// What some decoders do to give even one byte: BZip2 unpacks a block of up to 900,000 bytes, and

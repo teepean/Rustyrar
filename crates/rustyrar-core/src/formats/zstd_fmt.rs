@@ -59,9 +59,12 @@ enum ContentSize {
 
 /// The most time for the walk through a file. Mostly the number of reads is the limit.
 const MAX_TIME: Duration = Duration::from_secs(10);
-/// How often the disk is read. One read can have many small blocks, and for large ones this is
-/// enough for content of 8 GB.
+/// How often the disk is read. That is enough for 8 GB in blocks of the full 128 KB. Smaller ones
+/// reach it earlier: each read has only as many as fit in `READ_LEN`, so with a window of 4 KB it is
+/// enough for 1 GB that cannot be compressed.
 const MAX_READS: u32 = 1 << 16;
+/// As much as the system reads at once anyway, so that it takes no longer than a few bytes.
+const READ_LEN: usize = 16 << 10;
 
 /// Counts the reads, and the time for them.
 struct Counted<R> {
@@ -99,8 +102,7 @@ fn content_size(
     const SKIPPABLE: [u8; 3] = [0x2a, 0x4d, 0x18];
 
     let reader = Counted { inner: reader, reads: 0, time: Duration::ZERO };
-    // Little is needed at each place.
-    let mut reader = BufReader::with_capacity(512, reader);
+    let mut reader = BufReader::with_capacity(READ_LEN, reader);
     let is_too_much = |reader: &BufReader<Counted<_>>| {
         reader.get_ref().reads > MAX_READS || reader.get_ref().time > MAX_TIME
     };
@@ -437,4 +439,86 @@ fn zst_inner_name(path: &Path) -> String {
         }
     }
     format!("{name}.out")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One frame with equal blocks that are stored as they are, made while it is read.
+    struct Frame {
+        blocks: u64,
+        block_len: u32,
+        position: u64,
+    }
+
+    const HEAD: u64 = 13;
+
+    impl Frame {
+        fn len(&self) -> u64 {
+            HEAD + self.blocks * (3 + u64::from(self.block_len))
+        }
+
+        /// The start of the frame, or the header of a block, and its place.
+        fn part(&self, index: u64) -> (u64, Vec<u8>) {
+            let Some(block) = index.checked_sub(1) else {
+                let size = self.blocks * u64::from(self.block_len);
+                return (0, [&[0x28, 0xb5, 0x2f, 0xfd, 0xe0][..], &size.to_le_bytes()].concat());
+            };
+            let is_last = block + 1 == self.blocks;
+            let header = (self.block_len << 3 | u32::from(is_last)).to_le_bytes();
+            (HEAD + block * (3 + u64::from(self.block_len)), header[..3].to_vec())
+        }
+    }
+
+    impl Read for Frame {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let count = self.len().saturating_sub(self.position).min(buf.len() as u64);
+            let end = self.position + count;
+            buf.fill(0);
+            let whole = 3 + u64::from(self.block_len);
+            let first = self.position.saturating_sub(HEAD) / whole;
+            for index in (first..=self.blocks).take_while(|index| self.part(*index).0 < end) {
+                let (start, bytes) = self.part(index);
+                for (at, byte) in (start..end).zip(bytes) {
+                    if let Some(at) = at.checked_sub(self.position) {
+                        buf[at as usize] = byte;
+                    }
+                }
+            }
+            self.position = end;
+            Ok(count as usize)
+        }
+    }
+
+    impl Seek for Frame {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.position = match to {
+                SeekFrom::Start(position) => Some(position),
+                SeekFrom::Current(count) => self.position.checked_add_signed(count),
+                SeekFrom::End(count) => self.len().checked_add_signed(count),
+            }
+            .ok_or(io::ErrorKind::InvalidInput)?;
+            Ok(self.position)
+        }
+    }
+
+    #[test]
+    fn the_walk_through_a_large_file_ends() {
+        for (blocks, block_len, is_known) in [
+            // 300 MB from an encoder with a window of 4 KB.
+            (75_000, 4 << 10, true),
+            (60_000, 128 << 10, true),
+            (70_000, 20 << 10, false),
+            (70_000, 128 << 10, false),
+        ] {
+            let frame = Frame { blocks, block_len, position: 0 };
+            let (len, size) = (frame.len(), blocks * u64::from(block_len));
+            match content_size(frame, len, &CancelToken::new()).unwrap() {
+                ContentSize::Known(known) if is_known => assert_eq!(known, size),
+                ContentSize::Stated(stated) if !is_known => assert_eq!(stated, size),
+                _ => panic!("{blocks} blocks of {block_len}"),
+            }
+        }
+    }
 }
