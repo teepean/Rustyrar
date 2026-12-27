@@ -4,7 +4,8 @@
 //! - A path never leaves the destination, and nothing is written through a link from the archive:
 //!   links are created in `finish()`, after every file.
 //! - A file is written beside its target under a temporary name and renamed when it is complete.
-//! - A folder is never replaced, and no file is replaced without a decision (see `decide`).
+//! - A folder is never replaced, and no file is replaced without a decision (see `decide`). That can
+//!   be old when the file is replaced, so it is confirmed then (see `ReplaceCheck` and `place`).
 //! - An extraction that does not succeed removes what it made (see `clean_up`).
 //! - On macOS, new files and folders get the archive's quarantine mark (see `with_quarantine`).
 
@@ -32,6 +33,11 @@ pub(crate) const QUARANTINE: &str = "com.apple.quarantine";
 /// Asked with the path that already exists. Only one question is open at a time.
 pub type ConflictHandler<'a> = &'a (dyn Fn(&Path) -> ConflictChoice + Sync);
 
+/// Asked immediately before the file or link at this path is replaced, which can be long after the
+/// `ConflictHandler` agreed to it. `false` keeps it, and the new one gets a number. The answer must
+/// come at once, without the user. Never runs at the same time as the `ConflictHandler`.
+pub type ReplaceCheck<'a> = &'a (dyn Fn(&Path) -> bool + Sync);
+
 /// File details stored in the archive. They are restored on macOS and Linux only.
 #[derive(Default, Clone, Copy)]
 pub struct EntryMeta {
@@ -51,6 +57,7 @@ pub struct Extractor<'a> {
     root: PathBuf,
     overwrite: bool,
     on_conflict: Option<ConflictHandler<'a>>,
+    may_replace: Option<ReplaceCheck<'a>>,
     pub(crate) tracker: &'a ProgressTracker,
     pub(crate) cancel: &'a CancelToken,
     state: Mutex<State>,
@@ -161,8 +168,9 @@ struct Existing {
 
 enum Decision {
     /// The name is free.
-    Place,
-    Replace(PathBuf),
+    Place(PathBuf),
+    /// Only what is there now, and nothing that takes its place.
+    Replace(PathBuf, Existing),
     KeepBoth,
     Skip,
 }
@@ -309,6 +317,7 @@ impl<'a> Extractor<'a> {
             root: PathBuf::new(),
             overwrite,
             on_conflict,
+            may_replace: None,
             tracker,
             cancel,
             state: Mutex::default(),
@@ -321,6 +330,12 @@ impl<'a> Extractor<'a> {
         ex.make_dest()?;
         ex.root = fs::canonicalize(dest)?;
         Ok(ex)
+    }
+
+    /// Ask `may_replace` before each replacement. Without it, the first answer stands.
+    pub fn with_replace_check(mut self, may_replace: Option<ReplaceCheck<'a>>) -> Self {
+        self.may_replace = may_replace;
+        self
     }
 
     /// Give every file and folder that this extraction makes the quarantine mark `value`. A mark
@@ -663,9 +678,16 @@ impl<'a> Extractor<'a> {
     /// Decide what happens to an entry. Called when it is opened and again when it is put in
     /// place, because another entry or program may have taken the name in between.
     fn decide(&self, state: &mut State, slot: &Slot) -> Result<Decision, RustyRarError> {
-        // The same name again: the last one wins.
+        // The same name again: the last one wins. But if the first one is no longer there, what is
+        // there now was not made by this extraction.
         if let Some(placed) = state.placed.get(&slot.key) {
-            return Ok(Decision::Replace(placed.path.clone()));
+            match state.existing(&placed.path)? {
+                None => return Ok(Decision::Place(placed.path.clone())),
+                Some(now) if now.id == placed.id => {
+                    return Ok(Decision::Replace(placed.path.clone(), now));
+                }
+                Some(_) => {}
+            }
         }
         let earlier = state.choices.get(&slot.key);
         match earlier {
@@ -674,11 +696,15 @@ impl<'a> Extractor<'a> {
             _ => {}
         }
         let Some(existing) = state.existing(&slot.path)? else {
-            return Ok(Decision::Place);
+            return Ok(Decision::Place(slot.path.clone()));
         };
         // Permission to replace one file does not cover another one that took its place.
-        if earlier.is_some_and(|(agreed, _)| *agreed == existing) {
-            return Ok(Decision::Replace(slot.path.clone()));
+        match earlier {
+            Some((agreed, _)) if *agreed == existing => {
+                return Ok(Decision::Replace(slot.path.clone(), existing));
+            }
+            Some(_) if self.may_replace.is_some() => return Ok(Decision::KeepBoth),
+            _ => {}
         }
 
         let (mut choice, reason) = if slot.is_link && existing.ours && existing.is_dir {
@@ -697,9 +723,9 @@ impl<'a> Extractor<'a> {
         if existing.is_dir && choice == ConflictChoice::Replace {
             choice = ConflictChoice::KeepBoth;
         }
-        state.choices.insert(slot.key.clone(), (existing, choice));
+        state.choices.insert(slot.key.clone(), (existing.clone(), choice));
         Ok(match choice {
-            ConflictChoice::Replace => Decision::Replace(slot.path.clone()),
+            ConflictChoice::Replace => Decision::Replace(slot.path.clone(), existing),
             ConflictChoice::KeepBoth => Decision::KeepBoth,
             ConflictChoice::Skip => {
                 state.skip_at(&slot.name, slot.seq, reason);
@@ -708,7 +734,17 @@ impl<'a> Extractor<'a> {
         })
     }
 
-    /// Give a finished temporary file its real name. `None` means that it was not needed.
+    /// The last question before `path` is replaced.
+    fn may_replace(&self, path: &Path) -> Result<bool, RustyRarError> {
+        let Some(ask) = self.may_replace else { return Ok(true) };
+        // A pause has to come before the question: the answer holds only for a moment.
+        self.cancel.check()?;
+        let allowed = ask(path);
+        if self.cancel.is_cancelled() { Err(RustyRarError::Cancelled) } else { Ok(allowed) }
+    }
+
+    /// Give a finished temporary file its real name. `None` means that it was not needed, or that
+    /// it is skipped, and already reported.
     fn place(
         &self,
         state: &mut State,
@@ -721,27 +757,44 @@ impl<'a> Extractor<'a> {
         // The system moves the attributes with a file, but leaves them behind if it cannot.
         let beside = self.attributes_beside.then(|| attributes_file(&temp));
         let mut replaced = None;
+        let mut refused = false;
         let path = loop {
-            let path = match self.decide(state, slot)? {
+            let decision = if refused { Decision::KeepBoth } else { self.decide(state, slot)? };
+            let path = match decision {
                 Decision::Skip => return Ok(None),
-                Decision::Replace(path) => {
-                    if let Some(existing) = state.existing(&path)? {
-                        if existing.ours && !state.placed.contains_key(&slot.key) {
-                            // The entry with the other name has lost its file.
-                            state.placed.retain(|_, p| p.id != existing.id);
-                        }
-                        if slot.is_link {
-                            let old = move_aside(&path)?;
-                            let path = path.clone();
-                            state.set_aside.push(SetAside { path, link: None, old });
-                        }
-                        replaced = Some(existing);
+                Decision::Replace(path, agreed) => {
+                    if !self.may_replace(&path)? {
+                        refused = true;
+                        continue;
+                    }
+                    // Any question takes time, so look again, and decide again if it is not the
+                    // same file. Nothing slow may come between this and the replacement.
+                    if state.existing(&path)?.is_none_or(|now| now.id != agreed.id) {
+                        continue;
+                    }
+                    if slot.is_link {
+                        let old = move_aside(&path)?;
+                        let path = path.clone();
+                        state.set_aside.push(SetAside { path, link: None, old });
                     }
                     temp.persist(&path).map_err(|e| e.error)?;
+                    if agreed.ours && !state.placed.contains_key(&slot.key) {
+                        // The entry with the other name has lost its file.
+                        state.placed.retain(|_, p| p.id != agreed.id);
+                    }
+                    replaced = Some(agreed);
                     break path;
                 }
-                Decision::Place => slot.path.clone(),
-                Decision::KeepBoth => self.free_name(&slot.path)?,
+                Decision::Place(path) => path,
+                Decision::KeepBoth => match self.free_name(&slot.path) {
+                    // The name has no room for a number.
+                    Err(RustyRarError::Io(e)) if e.kind() == io::ErrorKind::InvalidFilename => {
+                        let reason = format!("the name is taken, and a number does not fit: {e}");
+                        state.skip_at(&slot.name, slot.seq, reason);
+                        return Ok(None);
+                    }
+                    name => name?,
+                },
             };
             match persist_new(temp, &path)? {
                 None => break path,

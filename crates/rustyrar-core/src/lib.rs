@@ -13,7 +13,7 @@ use thiserror::Error;
 
 pub use checksum::{ChecksumKind, FileChecksums, checksum_files};
 pub use detect::{archive_folder_stem, detect_by_extension, detect_format};
-pub use extract_out::{ConflictHandler, EntryMeta, Extractor, OutFile};
+pub use extract_out::{ConflictHandler, EntryMeta, Extractor, OutFile, ReplaceCheck};
 pub use formats::sevenz_plan::sevenz_defaults;
 pub use model::{
     ArchiveEntry, ArchiveFormat, ArchiveListing, CompressionLevel, ConflictChoice,
@@ -21,8 +21,9 @@ pub use model::{
     PreviewContent, SevenZAdvanced, SkippedEntry, TestSummary,
 };
 pub use ops::{
-    create_archive, extract_archive, extract_archive_with, extract_entry_to, list_archive,
-    list_archive_with, preview_entry, resolve_extract_destination, test_archive, zip_bomb_ratio,
+    create_archive, extract_archive, extract_archive_checked, extract_archive_with,
+    extract_entry_to, list_archive, list_archive_with, preview_entry, resolve_extract_destination,
+    test_archive, zip_bomb_ratio,
 };
 pub use progress::{CancelToken, ProgressEvent, ProgressPhase, ProgressTracker};
 pub use security::normalize_archive_entry_path;

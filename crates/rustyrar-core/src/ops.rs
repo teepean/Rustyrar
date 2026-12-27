@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::detect::{archive_folder_stem, detect_format, detect_format_with};
 #[cfg(target_os = "macos")]
 use crate::extract_out::QUARANTINE;
-use crate::extract_out::{ConflictHandler, Extractor};
+use crate::extract_out::{ConflictHandler, Extractor, ReplaceCheck};
 use crate::formats::{libarchive_fmt, rar_fmt, sevenz_fmt, tar_fmt, zip_fmt, zstd_fmt};
 use crate::model::{
     ArchiveFormat, ArchiveListing, ConflictChoice, CreateOptions, ExtractOptions, ExtractTarget,
@@ -148,11 +148,25 @@ pub fn extract_archive_with(
     cancel: &CancelToken,
     on_conflict: Option<ConflictHandler<'_>>,
 ) -> Result<OperationSummary, RustyRarError> {
+    extract_archive_checked(opts, threads, tracker, cancel, on_conflict, None)
+}
+
+/// Like `extract_archive_with`, but asks `may_replace` once more immediately before a file or link is
+/// replaced, also if only `overwrite` allows that. See `ReplaceCheck`.
+pub fn extract_archive_checked(
+    opts: &ExtractOptions,
+    threads: usize,
+    tracker: &ProgressTracker,
+    cancel: &CancelToken,
+    on_conflict: Option<ConflictHandler<'_>>,
+    may_replace: Option<ReplaceCheck<'_>>,
+) -> Result<OperationSummary, RustyRarError> {
     let path = opts.archive_path.as_path();
     let format = detect_format(path)?;
     let volumes = resolve_volume_set(path)?;
     let dest_dir = resolve_extract_destination(path, &opts.target);
-    let ex = Extractor::new(&dest_dir, opts.overwrite, on_conflict, tracker, cancel)?;
+    let ex = Extractor::new(&dest_dir, opts.overwrite, on_conflict, tracker, cancel)?
+        .with_replace_check(may_replace);
     let password = opts.password.as_deref();
     let selected = &opts.selected_entries;
     let result = extract_into(ex, path, &volumes, format, password, selected, threads)

@@ -2,7 +2,7 @@
 #![cfg(unix)]
 
 use rustyrar_ffi::{
-    rr_call, rr_job, rr_job_cancel, rr_job_free, rr_job_new, rr_job_set_paused, rr_string_free,
+    rr_call, rr_call_checked, rr_job, rr_job_cancel, rr_job_free, rr_job_new, rr_job_set_paused, rr_string_free,
 };
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -50,6 +50,8 @@ struct Watcher<'a> {
     questions: Mutex<Vec<PathBuf>>,
     on_event: Option<Box<dyn Fn(&Value) + Sync + 'a>>,
     on_question: Option<Box<dyn Fn(&Path) -> i32 + Sync + 'a>>,
+    /// With this, the call is `rr_call_checked`.
+    on_replace: Option<Box<dyn Fn(&Path) -> bool + Sync + 'a>>,
 }
 
 unsafe extern "C" fn progress(ctx: *mut c_void, event: *const c_char) {
@@ -68,21 +70,26 @@ unsafe extern "C" fn conflict(ctx: *mut c_void, path: *const c_char) -> i32 {
     watcher.on_question.as_ref().unwrap()(&path)
 }
 
+unsafe extern "C" fn may_replace(ctx: *mut c_void, path: *const c_char) -> bool {
+    let watcher = unsafe { &*ctx.cast::<Watcher<'_>>() };
+    let path = PathBuf::from(unsafe { CStr::from_ptr(path) }.to_str().unwrap());
+    watcher.on_replace.as_ref().unwrap()(&path)
+}
+
 fn call_text(op: &str, request: &str, job: Option<&Job>, watcher: Option<&Watcher<'_>>) -> Value {
     let (op, request) = (CString::new(op).unwrap(), CString::new(request).unwrap());
     let job = job.map_or(ptr::null_mut(), |job| job.0);
     let ctx = watcher.map_or(ptr::null_mut(), |w| ptr::from_ref(w).cast_mut().cast::<c_void>());
     let asks = watcher.is_some_and(|w| w.on_question.is_some());
+    let (op, request) = (op.as_ptr(), request.as_ptr());
+    let on_progress = watcher.map(|_| progress as _);
+    let on_conflict = asks.then_some(conflict as _);
     unsafe {
-        let reply = rr_call(
-            op.as_ptr(),
-            request.as_ptr(),
-            job,
-            watcher.map(|_| progress as _),
-            asks.then_some(conflict as _),
-            ctx,
-        );
-        take(reply)
+        take(if watcher.is_some_and(|w| w.on_replace.is_some()) {
+            rr_call_checked(op, request, job, on_progress, on_conflict, Some(may_replace), ctx)
+        } else {
+            rr_call(op, request, job, on_progress, on_conflict, ctx)
+        })
     }
 }
 
@@ -805,6 +812,103 @@ fn conflict_callback_is_used() {
         let mut texts = vec![fs::read_to_string(fx.path("out/ä.txt")).unwrap()];
         texts.extend(fs::read_to_string(fx.path("out/ä 2.txt")));
         assert_eq!(texts, expected, "{answer}");
+    }
+}
+
+/// A TAR with the file `a`, the symbolic link `soft`, the hard link `hard` and the file `last`.
+fn tar_with_links(fx: &Fixture) -> PathBuf {
+    let mut bytes = Vec::new();
+    for (name, kind, target, content) in [
+        ("a", b'0', "", "new"),
+        ("soft", b'2', "a", ""),
+        ("hard", b'1', "a", ""),
+        ("last", b'0', "", "last"),
+    ] {
+        let mut header = [0u8; 512];
+        let mut put = |at: usize, text: &str| {
+            header[at..at + text.len()].copy_from_slice(text.as_bytes());
+        };
+        put(0, name);
+        put(100, "0000644");
+        put(108, "0000000");
+        put(116, "0000000");
+        put(124, &format!("{:011o}", content.len()));
+        put(136, "00000000000");
+        put(148, "        ");
+        put(157, target);
+        put(257, "ustar\x0000");
+        header[156] = kind;
+        let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+        header[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+        bytes.extend(header);
+        bytes.extend(content.as_bytes());
+        bytes.resize(bytes.len().next_multiple_of(512), 0);
+    }
+    bytes.resize(bytes.len() + 1024, 0);
+    fx.write("t.tar", &bytes)
+}
+
+/// The user agrees to replace everything, and starts to use the files before that is done.
+#[test]
+fn the_replace_callback_has_the_last_word() {
+    for (allowed, asks) in [(true, true), (true, false), (false, true), (false, false)] {
+        let fx = Fixture::new();
+        let archive = tar_with_links(&fx);
+        for name in ["a", "soft", "hard"] {
+            fx.write(&format!("out/{name}"), b"old");
+        }
+        let checked = Mutex::new(Vec::new());
+        let on_replace = |path: &Path| {
+            assert_eq!(fs::read(path).unwrap(), b"old", "asked before it is replaced");
+            checked.lock().unwrap().push(path.to_path_buf());
+            allowed
+        };
+        let watcher = Watcher {
+            on_question: asks.then(|| Box::new(|_: &Path| 0) as _),
+            on_replace: Some(Box::new(on_replace)),
+            ..Watcher::default()
+        };
+        let mut request = fx.extract(&archive);
+        request["overwrite"] = json!(!asks);
+        let reply = ok(call_text("extract", &request.to_string(), None, Some(&watcher)));
+        assert_eq!(reply["filesProcessed"], 4);
+        assert_eq!(reply["skipped"], json!([]));
+        assert_eq!(*checked.lock().unwrap(), ["a", "hard", "soft"].map(|n| fx.path("out").join(n)));
+        let read = |name: &str| fs::read_to_string(fx.path("out").join(name)).unwrap();
+        if allowed {
+            assert_eq!(fx.out(), ["a", "hard", "last", "soft"]);
+            assert_eq!((read("a"), read("hard")), ("new".into(), "new".into()));
+        } else {
+            assert_eq!(fx.out(), ["a", "a 2", "hard", "hard 2", "last", "soft", "soft 2"]);
+            for name in ["a", "hard", "soft"] {
+                assert_eq!(read(name), "old");
+            }
+            assert_eq!((read("a 2"), read("hard 2")), ("new".into(), "new".into()));
+            assert!(fx.path("out/soft 2").is_symlink());
+        }
+    }
+}
+
+#[test]
+fn a_cancel_during_the_replace_callback_takes_effect_after_it() {
+    for allowed in [true, false] {
+        let fx = Fixture::new();
+        let archive = tar_with_links(&fx);
+        fx.write("out/soft", b"old");
+        let job = Job::new();
+        let on_replace = |_: &Path| {
+            job.cancel();
+            allowed
+        };
+        let watcher = Watcher {
+            on_question: Some(Box::new(|_| 0)),
+            on_replace: Some(Box::new(on_replace)),
+            ..Watcher::default()
+        };
+        let request = fx.extract(&archive).to_string();
+        assert_code(&call_text("extract", &request, Some(&job), Some(&watcher)), "cancelled");
+        assert_eq!(fx.out(), ["soft"]);
+        assert_eq!(fs::read(fx.path("out/soft")).unwrap(), b"old");
     }
 }
 

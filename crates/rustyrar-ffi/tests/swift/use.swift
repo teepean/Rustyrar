@@ -19,5 +19,8 @@ func extract(_ request: String, _ answers: Answers) -> String {
     let context = Unmanaged.passUnretained(answers).toOpaque()
     let reply = rr_call("extract", request, job, progress, conflict, context)
     defer { rr_string_free(reply) }
+    let replace: rr_replace_cb = { context, path in context != nil && path.pointee != 0 }
+    rr_string_free(rr_call_checked("extract", request, job, progress, conflict, replace, context))
+    rr_string_free(rr_call_checked("extract", request, job, nil, nil, nil, nil))
     return String(cString: reply)
 }

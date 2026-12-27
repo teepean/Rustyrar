@@ -3,7 +3,8 @@
  *
  * One function does everything: rr_call() takes the name of an operation and a request in JSON,
  * and returns a reply in JSON. It blocks until the work is done, so call it from a background
- * thread.
+ * thread. rr_call_checked() is the same with one more callback. What is said here about rr_call()
+ * is true for both.
  *
  * On macOS, link with -larchive -lc++ -liconv -framework CoreFoundation as well. For Swift there is
  * a module map beside this file, with the module CRustyRAR.
@@ -44,7 +45,8 @@
  *
  * - They are called on other threads than the one in rr_call(). They must not wait for that
  *   thread, and must not throw or jump out.
- * - The two callbacks can run at the same time. Neither runs twice at the same time.
+ * - The one for progress can run at the same time as one of the others. None runs twice at the same
+ *   time, and the ones for conflicts and for replacing never run together.
  * - None is called after rr_call() has returned. It waits for one that is still running.
  *
  *
@@ -145,6 +147,10 @@
  *   `selectedEntries` has paths as `list` gives them. A folder comes with all that is in it, and an
  *   empty list means everything.
  *   `overwrite` is only used without the callback for conflicts.
+ *   A file is replaced when the new one is complete, and by a link only after all other entries. That
+ *   can be long after the answer that allowed it, see rr_replace_cb.
+ *   If a file is kept, but its name is so long that no number fits for the new one, the new one is
+ *   left out and is in `skipped`.
  *   In the reply, `skipped` has everything that was left out or altered. If a RAR 5 ends too early,
  *   what is there is extracted, and `skipped` has the name of the archive with that reason. But if
  *   something in `selectedEntries` is not there then, the error is `damaged`. `extract_entry` does
@@ -292,6 +298,33 @@ enum {
  */
 typedef int32_t (*RR_SENDABLE rr_conflict_cb)(void *RR_NULLABLE ctx, const char *RR_NONNULL path);
 
+/*
+ * Asked by `extract` immediately before the file or link at `path` is replaced, by a file, a symbolic
+ * link or a hard link: may it still be replaced? The answer to rr_conflict_cb can be old by then, and
+ * the user may have started to use the file. It is also asked if `overwrite` allowed the replacement,
+ * and before a file that this extraction has made is replaced, as when an archive has a name twice.
+ *
+ * True replaces the file at once. So from this answer on, it must be treated as gone: decide and note
+ * that in one step, under the same lock as anything that starts to use a file. False keeps the file,
+ * and the new one gets a number, as with RR_CONFLICT_KEEP_BOTH. It is not in `skipped` then.
+ *
+ * It is called on a thread of the engine, like rr_conflict_cb, and the extraction waits for it. It must
+ * answer at once from what is known already. It must not ask the user and must not wait for the main
+ * thread, as every moment here is one in which the answer can become wrong. A pause takes effect
+ * before the question or after the replacement, never between them. Cancelling, also from the
+ * callback, takes effect when it returns, and then nothing is replaced, whatever the answer is.
+ *
+ * `path` is spelled as the destination and the archive have it. On a disk that ignores case, or below
+ * a link, the file can be known by another path, so compare the device and inode, not the text.
+ *
+ * With this callback, a file that has taken the place of the one that rr_conflict_cb was asked about
+ * (another device or inode) is kept as if the answer were false, without asking anybody.
+ *
+ * Without it, the first answer stands. rr_conflict_cb is asked again about a file that has taken the
+ * place of the other one, and if there is only `overwrite`, that file is replaced too.
+ */
+typedef bool (*RR_SENDABLE rr_replace_cb)(void *RR_NULLABLE ctx, const char *RR_NONNULL path);
+
 /* A new job. Free it with rr_job_free(). NULL only if something is badly wrong. */
 rr_job *RR_NULLABLE rr_job_new(void);
 
@@ -314,7 +347,15 @@ char *RR_NONNULL rr_call(const char *RR_NULLABLE op, const char *RR_NULLABLE req
                          rr_job *RR_NULLABLE job, rr_progress_cb RR_NULLABLE on_progress,
                          rr_conflict_cb RR_NULLABLE on_conflict, void *RR_NULLABLE ctx);
 
-/* Free a reply of rr_call(). */
+/*
+ * Like rr_call(), which is the same with NULL for `on_replace`. Only `extract` uses it.
+ */
+char *RR_NONNULL rr_call_checked(const char *RR_NULLABLE op, const char *RR_NULLABLE request_json,
+                                 rr_job *RR_NULLABLE job, rr_progress_cb RR_NULLABLE on_progress,
+                                 rr_conflict_cb RR_NULLABLE on_conflict,
+                                 rr_replace_cb RR_NULLABLE on_replace, void *RR_NULLABLE ctx);
+
+/* Free a reply of rr_call() or rr_call_checked(). */
 void rr_string_free(char *RR_NULLABLE string);
 
 #ifdef __cplusplus

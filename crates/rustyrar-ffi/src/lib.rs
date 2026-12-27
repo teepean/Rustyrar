@@ -17,7 +17,7 @@ use std::time::Duration;
 use rustyrar_core::{
     ArchiveListing, CancelToken, ChecksumKind, CompressionLevel, ConflictChoice, CreateOptions,
     ExtractOptions, ExtractTarget, ExtractedEntry, FileChecksums, OperationSummary, ProgressTracker,
-    RustyRarError, THREAD_NAME, TestSummary, checksum_files, create_archive, extract_archive_with,
+    RustyRarError, THREAD_NAME, TestSummary, checksum_files, create_archive, extract_archive_checked,
     extract_entry_to, list_archive_with, resolve_extract_destination, sevenz_defaults, test_archive,
     zip_bomb_ratio,
 };
@@ -45,6 +45,7 @@ pub struct rr_job {
 
 pub type rr_progress_cb = Option<unsafe extern "C" fn(ctx: *mut c_void, event_json: *const c_char)>;
 pub type rr_conflict_cb = Option<unsafe extern "C" fn(ctx: *mut c_void, path: *const c_char) -> i32>;
+pub type rr_replace_cb = Option<unsafe extern "C" fn(ctx: *mut c_void, path: *const c_char) -> bool>;
 
 const RR_CONFLICT_REPLACE: i32 = 0;
 const RR_CONFLICT_KEEP_BOTH: i32 = 1;
@@ -120,7 +121,23 @@ pub unsafe extern "C" fn rr_call(
     on_conflict: rr_conflict_cb,
     ctx: *mut c_void,
 ) -> *mut c_char {
-    let callbacks = Callbacks { on_progress, on_conflict, ctx };
+    // Safe: the caller promises the same.
+    unsafe { rr_call_checked(op, request_json, job, on_progress, on_conflict, None, ctx) }
+}
+
+/// # Safety
+/// The same as for `rr_call`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rr_call_checked(
+    op: *const c_char,
+    request_json: *const c_char,
+    job: *const rr_job,
+    on_progress: rr_progress_cb,
+    on_conflict: rr_conflict_cb,
+    on_replace: rr_replace_cb,
+    ctx: *mut c_void,
+) -> *mut c_char {
+    let callbacks = Callbacks { on_progress, on_conflict, on_replace, ctx };
     let reply = catch_unwind(AssertUnwindSafe(|| {
         // Safe: the caller promises it.
         let (op, request, job) =
@@ -135,7 +152,7 @@ pub unsafe extern "C" fn rr_call(
 }
 
 /// # Safety
-/// `string` must be null, or a reply of `rr_call` that is not freed.
+/// `string` must be null, or a reply of `rr_call` or `rr_call_checked` that is not freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rr_string_free(string: *mut c_char) {
     let _ = catch_unwind(|| {
@@ -305,6 +322,7 @@ fn code_of(error: &RustyRarError) -> &'static str {
 struct Callbacks {
     on_progress: rr_progress_cb,
     on_conflict: rr_conflict_cb,
+    on_replace: rr_replace_cb,
     ctx: *mut c_void,
 }
 
@@ -328,6 +346,16 @@ impl Callbacks {
             // `RR_CONFLICT_SKIP`, and everything else.
             _ => ConflictChoice::Skip,
         }
+    }
+
+    fn may_replace(
+        &self,
+        ask: unsafe extern "C" fn(*mut c_void, *const c_char) -> bool,
+        path: &Path,
+    ) -> bool {
+        let path = CString::new(path.to_string_lossy().into_owned());
+        // Safe: the string lives until the callback returns.
+        path.is_ok_and(|path| unsafe { ask(self.ctx, path.as_ptr()) })
     }
 }
 
@@ -403,8 +431,12 @@ impl Call<'_> {
                     }
                 });
                 let on_conflict = ask.as_ref().map(|ask| ask as _);
+                let check = self.callbacks.on_replace.map(|ask| {
+                    move |path: &Path| !cancel.is_cancelled() && self.callbacks.may_replace(ask, path)
+                });
+                let may_replace = check.as_ref().map(|check| check as _);
                 let summary = self.with_progress(|tracker| {
-                    extract_archive_with(&opts, 0, tracker, cancel, on_conflict)
+                    extract_archive_checked(&opts, 0, tracker, cancel, on_conflict, may_replace)
                 })?;
                 reply(OperationSummary { output_path: utf8(summary.output_path), ..summary })
             }
@@ -499,7 +531,7 @@ impl Call<'_> {
         let ask = |_: &Path| -> ConflictChoice { panic!("asked for by a test") };
         if let Ok(opts) = parse(request) {
             self.with_progress(|tracker| {
-                extract_archive_with(&opts, 0, tracker, self.cancel, Some(&ask))
+                extract_archive_checked(&opts, 0, tracker, self.cancel, Some(&ask), None)
             })?;
         }
         panic!("asked for by a test");
@@ -598,8 +630,12 @@ mod tests {
             let path = unsafe { CStr::from_ptr(path) };
             i32::from(path.to_str() == Ok("/a/\u{fffd}.txt"))
         }
-        let callbacks =
-            Callbacks { on_progress: None, on_conflict: None, ctx: std::ptr::null_mut() };
+        unsafe extern "C" fn check_too(ctx: *mut c_void, path: *const c_char) -> bool {
+            unsafe { check(ctx, path) == 1 }
+        }
+        let ctx = std::ptr::null_mut();
+        let callbacks = Callbacks { on_progress: None, on_conflict: None, on_replace: None, ctx };
         assert_eq!(callbacks.ask(check, &path), ConflictChoice::KeepBoth);
+        assert!(callbacks.may_replace(check_too, &path));
     }
 }

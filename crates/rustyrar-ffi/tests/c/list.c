@@ -12,6 +12,10 @@ static void count_event(void *ctx, const char *event_json) {
     }
 }
 
+static bool may_replace(void *ctx, const char *path) {
+    return ctx != NULL && path[0] != 0;
+}
+
 static int call(const char *op, const char *path, rr_job *job, int *events) {
     char request[4096];
     snprintf(request, sizeof request, "{\"path\": \"%s\"}", path);
@@ -32,6 +36,9 @@ int main(int argc, char **argv) {
     int fails = !call("list", "/no/such.zip", NULL, &events);
     rr_job_set_paused(job, true);
     rr_job_cancel(job);
+    char *reply = rr_call_checked("list", "{}", NULL, NULL, NULL, may_replace, NULL);
+    fails = fails && strstr(reply, "invalid_request") != NULL;
+    rr_string_free(reply);
     int is_cancelled = !call("test", argv[1], job, &events);
     rr_job_free(job);
     rr_job_free(NULL);
