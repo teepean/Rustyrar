@@ -37,7 +37,7 @@ extension EngineError: LocalizedError {
 
 /// Puts the values where the template has `%@`. Not `String(format:)`: a bad translation must not
 /// crash, and a file name with a `%` must stay as it is.
-func fill(_ template: String, _ values: String...) -> String {
+public func fill(_ template: String, _ values: String...) -> String {
     let parts = template.components(separatedBy: "%@")
     return parts.enumerated().map { index, part in
         index == 0 ? part : (index <= values.count ? values[index - 1] : "%@") + part

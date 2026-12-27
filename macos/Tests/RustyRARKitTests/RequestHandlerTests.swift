@@ -25,9 +25,9 @@ final class RequestHandlerTests: XCTestCase {
         folder = nil
     }
 
-    private func handler(token: String = "secret") -> RequestHandler {
+    private func handler(token: String = "secret", partTimeout: Duration = .seconds(60)) -> RequestHandler {
         RequestHandler(
-            token: token, queue: queue, emailFolder: folder.url.appending(exactName: "email"),
+            token: token, queue: queue, emailFolder: folder.url.appending(exactName: "email"), partTimeout: partTimeout,
             confirm: { [unowned self] command, paths in
                 confirmed.append(FinderRequest(command: command, paths: paths))
                 return answer
@@ -170,6 +170,56 @@ final class RequestHandlerTests: XCTestCase {
             let inside = folder.names(in: parent.appending(exactName: letter))
             XCTAssertEqual(inside.map { Array($0.utf8) }, [Array("\(letter).txt".utf8)])
         }
+    }
+
+    // ---- Requests in parts ----
+
+    private func parts(_ files: [URL], token: String? = "secret") -> [URL] {
+        let urls = FinderRequest(command: .add7z, paths: files.map(\.exactPath), token: token).urls(limit: 1)
+        XCTAssertEqual(urls.count, files.count)
+        return urls
+    }
+
+    func testPartsBecomeOneArchive() async throws {
+        let files = try ["1", "2", "3"].map { try folder.file($0) }
+        let handler = handler()
+        let one = parts(files), other = parts(files.reversed())
+        // In any order, twice, and with another request in between.
+        for url in [one[2], other[0], one[0], one[0], other[1]] { await handler.handle(url) }
+        XCTAssertTrue(handler.isWaitingForParts)
+        XCTAssertTrue(queue.jobs.isEmpty)
+        await handler.handle(one[1])
+        await handler.handle(other[2])
+        XCTAssertFalse(handler.isWaitingForParts)
+        await queue.waitUntilFinished()
+        XCTAssertEqual(engine.created.value.map(\.inputs), [files, files.reversed()])
+        XCTAssertEqual(confirmed, [])
+    }
+
+    func testMissingPartIsTold() async throws {
+        let files = try ["1", "2"].map { try folder.file($0) }
+        let told = Signal()
+        let handler = RequestHandler(token: "secret", queue: queue, partTimeout: .milliseconds(1),
+                                     confirm: { _, _ in true }, openWindow: { _, _ in }, showCompress: { _, _ in },
+                                     showError: { [unowned self] in log.append($0); told.set() })
+        await handler.handle(parts(files)[0])
+        await told.wait()
+        XCTAssertEqual(log, ["Not all of the selected items arrived. Please try again."])
+        XCTAssertFalse(handler.isWaitingForParts)
+        XCTAssertTrue(queue.jobs.isEmpty)
+    }
+
+    /// Others can't make the app collect things, nor add to what the extension sends.
+    func testPartsNeedTheToken() async throws {
+        let files = try ["1", "2"].map { try folder.file($0) }
+        let handler = handler()
+        for token in [nil, "wrong"] {
+            for url in parts(files, token: token) { await handler.handle(url) }
+        }
+        XCTAssertFalse(handler.isWaitingForParts)
+        XCTAssertEqual(log.count, 2)
+        XCTAssertEqual(confirmed, [])
+        XCTAssertTrue(queue.jobs.isEmpty)
     }
 
     // ---- The token ----

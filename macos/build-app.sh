@@ -1,151 +1,101 @@
 #!/usr/bin/env bash
+# Builds macos/build/RustyRAR.app with its Finder extension, signed ad hoc.
+#   build-app.sh              for the architecture of this Mac
+#   build-app.sh --universal  for arm64 and x86_64
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-
-NATIVE_MANIFEST="$REPO_ROOT/crates/rustyrar-native/Cargo.toml"
-NATIVE_BIN="$REPO_ROOT/crates/rustyrar-native/target/release/rustyrar-desktop"
-OUT_APP="$REPO_ROOT/crates/rustyrar-native/target/release/RustyRAR.app"
-
-APPEX_NAME="RustyRARFinderSync"
-APPEX_DIR="$OUT_APP/Contents/PlugIns/$APPEX_NAME.appex"
+MACOS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd "$MACOS_DIR/.." && pwd -P)"
+BUILD_DIR="$MACOS_DIR/build"
+APP="$BUILD_DIR/RustyRAR.app"
+WORK="$BUILD_DIR/work"
+APPEX="$APP/Contents/PlugIns/RustyRARFinderSync.appex"
 
 UNIVERSAL=0
 for arg in "$@"; do
   case "$arg" in
     --universal) UNIVERSAL=1 ;;
-    *)
-      echo "Unknown option: $arg" >&2
-      echo "Usage: $0 [--universal]" >&2
-      exit 1
-      ;;
+    *) echo "Usage: $0 [--universal]" >&2; exit 1 ;;
   esac
 done
 
-ARCH="$(uname -m)"
-VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$NATIVE_MANIFEST" | head -n 1)"
-if [[ -z "$VERSION" ]]; then
-  echo "Could not read version from $NATIVE_MANIFEST" >&2
-  exit 1
-fi
-if [[ "$ARCH" != "arm64" && "$ARCH" != "x86_64" ]]; then
-  echo "Unsupported architecture: $ARCH" >&2
-  exit 1
-fi
+# Removes one of the two folders that this script makes, and nothing else.
+remove_output() {
+  case "$1" in
+    "$MACOS_DIR/build/RustyRAR.app" | "$MACOS_DIR/build/work") ;;
+    *) echo "Refusing to remove $1" >&2; exit 1 ;;
+  esac
+  if [[ -L "$BUILD_DIR" || -L "$1" ]]; then echo "Refusing to follow the link at $1" >&2; exit 1; fi
+  rm -rf "$1"
+}
 
-echo "==> Assembling $OUT_APP..."
-rm -rf "$OUT_APP"
-mkdir -p "$OUT_APP/Contents/MacOS"
-mkdir -p "$OUT_APP/Contents/Resources"
-mkdir -p "$APPEX_DIR/Contents/MacOS"
-mkdir -p "$APPEX_DIR/Contents/Resources"
+VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$REPO_ROOT/crates/rustyrar-native/Cargo.toml" | head -n 1)"
+[[ -n "$VERSION" ]] || { echo "No version in crates/rustyrar-native/Cargo.toml" >&2; exit 1; }
+HOST="$(uname -m)"
+export MACOSX_DEPLOYMENT_TARGET=13.0
 
-export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+remove_output "$APP"
+remove_output "$WORK"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" \
+  "$APPEX/Contents/MacOS" "$APPEX/Contents/Resources" "$WORK"
 
-if [[ "$UNIVERSAL" -eq 1 ]]; then
-  echo "==> Building rustyrar-native (universal: arm64 + x86_64)..."
-  cargo build --release --manifest-path "$NATIVE_MANIFEST" --target aarch64-apple-darwin
+# The zstd library leaves this out when it is built for x86_64 on another architecture.
+add_missing_assembly() { # library
+  local asm crate
+  crate="$(cargo metadata --format-version 1 --manifest-path "$REPO_ROOT/Cargo.toml" --filter-platform x86_64-apple-darwin |
+    /usr/bin/python3 -I -c 'import json, sys
+print(next(p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["name"] == "libzstd-rs-sys"))')"
+  asm="$(dirname "$crate")/lib/decompress/huf_decompress_amd64.S"
+  clang -arch x86_64 -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" -c "$asm" -o "$WORK/huf_decompress_amd64.o"
+  libtool -static -no_warning_for_no_symbols -o "$1.new" "$1" "$WORK/huf_decompress_amd64.o"
+  mv "$1.new" "$1"
+}
 
-  X86_EXTRA_RUSTFLAGS=""
-  TMP_ASM_DIR=""
-  if [[ "$ARCH" != "x86_64" ]]; then
-    # libzstd-rs-sys's build.rs checks host target_arch instead of CARGO_CFG_TARGET_ARCH,
-    # so huf_decompress_amd64.S is skipped when cross-compiling x86_64 on arm64.
-    CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
-    HUF_ASM="$(find "$CARGO_HOME_DIR/registry/src" -path "*/libzstd-rs-sys-*/lib/decompress/huf_decompress_amd64.S" 2>/dev/null | head -n 1 || true)"
-    if [[ -n "$HUF_ASM" ]]; then
-      TMP_ASM_DIR="$(mktemp -d)"
-      clang -arch x86_64 -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" -c "$HUF_ASM" -o "$TMP_ASM_DIR/huf_decompress_amd64.o"
-      X86_EXTRA_RUSTFLAGS="-C link-arg=$TMP_ASM_DIR/huf_decompress_amd64.o"
-    fi
+# Leaves the two programs for one architecture in $WORK/<arch>.
+build() { # arch
+  local arch="$1" rust="$1" bin
+  [[ "$arch" == arm64 ]] && rust=aarch64
+  mkdir "$WORK/$arch" "$WORK/$arch/lib"
+  echo "==> Engine ($arch)"
+  cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" -p rustyrar-ffi --target "$rust-apple-darwin"
+  cp "$REPO_ROOT/target/$rust-apple-darwin/release/librustyrar_ffi.a" "$WORK/$arch/lib/"
+  if [[ "$arch" == x86_64 && "$HOST" != x86_64 ]]; then
+    add_missing_assembly "$WORK/$arch/lib/librustyrar_ffi.a"
   fi
+  echo "==> App and Finder extension ($arch)"
+  # Kept between builds, apart from those of `swift test`, which use another library.
+  local swift=(swift build --package-path "$MACOS_DIR" --scratch-path "$MACOS_DIR/.build/app-$arch" -c release --arch "$arch")
+  RUSTYRAR_LIB_DIR="$WORK/$arch/lib" "${swift[@]}" --product RustyRAR
+  RUSTYRAR_LIB_DIR="$WORK/$arch/lib" "${swift[@]}" --product RustyRARFinderSync
+  bin="$(RUSTYRAR_LIB_DIR="$WORK/$arch/lib" "${swift[@]}" --show-bin-path)"
+  cp "$bin/RustyRAR" "$bin/RustyRARFinderSync" "$WORK/$arch/"
+}
 
-  if [[ -n "$X86_EXTRA_RUSTFLAGS" ]]; then
-    RUSTFLAGS="${RUSTFLAGS:-} $X86_EXTRA_RUSTFLAGS" \
-      cargo build --release --manifest-path "$NATIVE_MANIFEST" --target x86_64-apple-darwin
-  else
-    cargo build --release --manifest-path "$NATIVE_MANIFEST" --target x86_64-apple-darwin
-  fi
-  [[ -n "$TMP_ASM_DIR" ]] && rm -rf "$TMP_ASM_DIR"
+if [[ "$UNIVERSAL" -eq 1 ]]; then ARCHS=(arm64 x86_64); else ARCHS=("$HOST"); fi
+for arch in "${ARCHS[@]}"; do build "$arch"; done
 
-  lipo -create \
-    "$REPO_ROOT/crates/rustyrar-native/target/aarch64-apple-darwin/release/rustyrar-desktop" \
-    "$REPO_ROOT/crates/rustyrar-native/target/x86_64-apple-darwin/release/rustyrar-desktop" \
-    -output "$OUT_APP/Contents/MacOS/rustyrar-desktop"
-else
-  echo "==> Building rustyrar-native (release, $ARCH)..."
-  cargo build --release --manifest-path "$NATIVE_MANIFEST"
-  cp "$NATIVE_BIN" "$OUT_APP/Contents/MacOS/rustyrar-desktop"
-fi
-chmod +x "$OUT_APP/Contents/MacOS/rustyrar-desktop"
-sed "s/__VERSION__/$VERSION/g" "$SCRIPT_DIR/App/Info.plist" > "$OUT_APP/Contents/Info.plist"
+echo "==> $APP"
+combine() { # program, output
+  local inputs=() arch
+  for arch in "${ARCHS[@]}"; do inputs+=("$WORK/$arch/$1"); done
+  lipo -create "${inputs[@]}" -output "$2"
+  strip -x "$2"
+  chmod 755 "$2"
+}
+combine RustyRAR "$APP/Contents/MacOS/RustyRAR"
+combine RustyRARFinderSync "$APPEX/Contents/MacOS/RustyRARFinderSync"
+sed "s/__VERSION__/$VERSION/g" "$MACOS_DIR/App/Info.plist" > "$APP/Contents/Info.plist"
+sed "s/__VERSION__/$VERSION/g" "$MACOS_DIR/FinderSync/Info.plist" > "$APPEX/Contents/Info.plist"
 
-# App icon: reuse existing .icns if present, otherwise generate from 128x128.png
-if [[ -f "$REPO_ROOT/target/release/bundle/dmg/RustyRAR.icns" ]]; then
-  cp "$REPO_ROOT/target/release/bundle/dmg/RustyRAR.icns" "$OUT_APP/Contents/Resources/RustyRAR.icns"
-elif [[ -f "$REPO_ROOT/desktop/src-tauri/icons/128x128.png" ]]; then
-  ICONSET="$(mktemp -d)/RustyRAR.iconset"
-  mkdir -p "$ICONSET"
-  cp "$REPO_ROOT/desktop/src-tauri/icons/128x128.png" "$ICONSET/icon_128x128.png"
-  iconutil -c icns "$ICONSET" -o "$OUT_APP/Contents/Resources/RustyRAR.icns"
-  rm -rf "$(dirname "$ICONSET")"
-fi
+ICONS="$REPO_ROOT/desktop/src-tauri/icons"
+mkdir "$WORK/RustyRAR.iconset"
+cp "$ICONS/128x128.png" "$WORK/RustyRAR.iconset/icon_128x128.png"
+iconutil -c icns "$WORK/RustyRAR.iconset" -o "$APP/Contents/Resources/RustyRAR.icns"
+cp "$ICONS/32x32.png" "$APPEX/Contents/Resources/MenuIcon.png"
 
-# Menu icon for Finder Sync Extension
-cp "$REPO_ROOT/desktop/src-tauri/icons/32x32.png" "$APPEX_DIR/Contents/Resources/MenuIcon.png"
-sed "s/__VERSION__/$VERSION/g" "$SCRIPT_DIR/FinderSync/Info.plist" > "$APPEX_DIR/Contents/Info.plist"
-
-SDK_PATH="$(xcrun --show-sdk-path)"
-if [[ "$UNIVERSAL" -eq 1 ]]; then
-  echo "==> Compiling Finder Sync Extension (universal: arm64 + x86_64)..."
-  TMP_APPEX_DIR="$(mktemp -d)"
-  for slice in arm64 x86_64; do
-    swiftc \
-      -O \
-      -target "$slice-apple-macos13.0" \
-      -sdk "$SDK_PATH" \
-      -module-name "$APPEX_NAME" \
-      -application-extension \
-      -framework Cocoa \
-      -framework FinderSync \
-      -Xlinker -e -Xlinker _NSExtensionMain \
-      "$SCRIPT_DIR/FinderSync/FinderSync.swift" \
-      -o "$TMP_APPEX_DIR/$APPEX_NAME-$slice"
-  done
-  lipo -create \
-    "$TMP_APPEX_DIR/$APPEX_NAME-arm64" \
-    "$TMP_APPEX_DIR/$APPEX_NAME-x86_64" \
-    -output "$APPEX_DIR/Contents/MacOS/$APPEX_NAME"
-  rm -rf "$TMP_APPEX_DIR"
-else
-  echo "==> Compiling Finder Sync Extension ($ARCH)..."
-  swiftc \
-    -O \
-    -target "$ARCH-apple-macos13.0" \
-    -sdk "$SDK_PATH" \
-    -module-name "$APPEX_NAME" \
-    -application-extension \
-    -framework Cocoa \
-    -framework FinderSync \
-    -Xlinker -e -Xlinker _NSExtensionMain \
-    "$SCRIPT_DIR/FinderSync/FinderSync.swift" \
-    -o "$APPEX_DIR/Contents/MacOS/$APPEX_NAME"
-fi
-
-echo "==> Ad-hoc signing extension and app bundle..."
-codesign --force --sign - \
-  --entitlements "$SCRIPT_DIR/FinderSync/FinderSync.entitlements" \
-  "$APPEX_DIR"
-
-codesign --force --sign - "$OUT_APP"
-
-echo "==> Done: $OUT_APP"
-echo ""
-echo "To install and enable the Finder context menu:"
-echo "  1. Copy RustyRAR.app to /Applications (or keep it here and open it once):"
-echo "     cp -R \"$OUT_APP\" /Applications/RustyRAR.app"
-echo "     open -a /Applications/RustyRAR.app"
-echo "  2. Enable the extension in:"
-echo "     System Settings -> General -> Login Items & Extensions -> Finder Extensions -> RustyRAR Finder Extension"
-echo "     (or run: pluginkit -e use -i dev.rustyrar.native.FinderSync)"
+# From the inside out, as the signature of the app covers the extension.
+codesign --force --sign - --entitlements "$MACOS_DIR/FinderSync/FinderSync.entitlements" "$APPEX"
+codesign --force --sign - "$APP"
+codesign --verify --deep --strict "$APP"
+remove_output "$WORK"
+echo "==> Done: $APP ($VERSION, ${ARCHS[*]})"

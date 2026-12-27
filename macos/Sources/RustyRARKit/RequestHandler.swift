@@ -12,15 +12,22 @@ import Security
     private let openWindow: @MainActor (FinderCommand, [URL]) -> Void
     private let showCompress: @MainActor ([URL], _ thenEmail: Bool) -> Void
     private let showError: @MainActor (String) -> Void
+    private let partTimeout: Duration
+
+    /// The parts that have arrived of large requests, by the id of the request.
+    private var parts: [String: [Int: FinderRequest]] = [:]
+    public var isWaitingForParts: Bool { !parts.isEmpty }
 
     /// - Parameters:
     ///   - token: from `finderToken(in:)`.
     ///   - emailFolder: gets a new folder for each archive that is to be emailed.
+    ///   - partTimeout: how long to wait for the next part of a large request.
     ///   - confirm: shows the command and the paths of a request from elsewhere. The paths are
     ///     strings, because not even their existence may be looked up.
     ///   - openWindow: for `.open`, and for `.extractFiles`, which asks for the destination.
     ///   - showCompress: for "Add to Archive…" and "Compress and Email…".
     public init(token: String, queue: JobQueue, emailFolder: URL = RequestHandler.emailFolder,
+                partTimeout: Duration = .seconds(30),
                 confirm: @escaping @MainActor (FinderCommand, [String]) async -> Bool,
                 openWindow: @escaping @MainActor (FinderCommand, [URL]) -> Void,
                 showCompress: @escaping @MainActor ([URL], _ thenEmail: Bool) -> Void,
@@ -28,6 +35,7 @@ import Security
         self.token = token
         self.queue = queue
         self.emailFolder = emailFolder
+        self.partTimeout = partTimeout
         self.confirm = confirm
         self.openWindow = openWindow
         self.showCompress = showCompress
@@ -40,7 +48,11 @@ import Security
 
     /// A URL that is not a request is ignored.
     public func handle(_ url: URL) async {
-        guard let request = FinderRequest(url: url) else { return }
+        guard var request = FinderRequest(url: url) else { return }
+        if let part = request.part {
+            guard let whole = collect(request, part) else { return }
+            request = whole
+        }
         if !tokensMatch(token, request.token) {
             guard await confirm(request.command, request.paths) else { return }
         }
@@ -65,6 +77,33 @@ import Security
         case .email7z: await create(files, .sevenZ, "7z", thenEmail: true)
         case .emailZip: await create(files, .zip, "zip", thenEmail: true)
         }
+    }
+
+    /// The whole request, once its last part is here. Only the Finder extension may send parts:
+    /// others could fill the memory with them.
+    private func collect(_ request: FinderRequest, _ part: FinderRequest.Part) -> FinderRequest? {
+        guard tokensMatch(token, request.token) else {
+            if part.number == 1 {
+                showError(L("These are too many items for a request that has to be confirmed. Open RustyRAR once, then try again."))
+            }
+            return nil
+        }
+        parts[part.id, default: [:]][part.number] = request
+        let arrived = parts[part.id]?.count ?? 0
+        guard arrived == part.count else {
+            Task { [weak self, partTimeout] in
+                try? await Task.sleep(for: partTimeout)
+                // Still the same number, so nothing came in the meantime.
+                guard let self, parts[part.id]?.count == arrived else { return }
+                parts[part.id] = nil
+                showError(L("Not all of the selected items arrived. Please try again."))
+            }
+            return nil
+        }
+        var whole = request
+        whole.part = nil
+        whole.paths = (parts.removeValue(forKey: part.id) ?? [:]).sorted { $0.key < $1.key }.flatMap(\.value.paths)
+        return whole
     }
 
     private func allExist(_ files: [URL]) async -> Bool {

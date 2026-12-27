@@ -7,7 +7,7 @@
 	<key>CFBundleDisplayName</key>
 	<string>RustyRAR</string>
 	<key>CFBundleExecutable</key>
-	<string>rustyrar-desktop</string>
+	<string>RustyRAR</string>
 	<key>CFBundleIconFile</key>
 	<string>RustyRAR</string>
 	<key>CFBundleIdentifier</key>
@@ -34,12 +34,25 @@
 			<key>CFBundleTypeExtensions</key>
 			<array>
 				<string>zip</string>
-				<string>rar</string>
 				<string>7z</string>
+				<string>rar</string>
 				<string>tar</string>
-				<string>gz</string>
 				<string>tgz</string>
+				<string>gz</string>
+				<string>tzst</string>
 				<string>zst</string>
+				<string>zstd</string>
+				<string>tbz2</string>
+				<string>tbz</string>
+				<string>bz2</string>
+				<string>txz</string>
+				<string>xz</string>
+				<string>iso</string>
+				<string>cab</string>
+				<string>lha</string>
+				<string>lzh</string>
+				<string>001</string>
+				<string>r00</string>
 			</array>
 		</dict>
 	</array>
@@ -58,6 +71,16 @@
 	</array>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>RustyRAR reads and writes the files that you choose in Finder.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>RustyRAR reads and writes the files that you choose in Finder.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>RustyRAR reads and writes the files that you choose in Finder.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>RustyRAR reads and writes the files that you choose in Finder.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>RustyRAR reads and writes the files that you choose in Finder.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSPrincipalClass</key>

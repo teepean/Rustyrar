@@ -9,6 +9,34 @@ public struct FinderRequest: Equatable {
     public var checksum: ChecksumKind?
     public var paths: [String]
     public var token: String?
+    /// Set if the paths are only some of those of a large request.
+    public var part: Part?
+
+    /// `part=<id>.<number>.<count>` in the URL.
+    public struct Part: Equatable {
+        /// The same in all parts of a request.
+        public var id: String
+        /// From 1 to `count`.
+        public var number: Int
+        public var count: Int
+
+        static let maxCount = 10_000
+
+        init(id: String, number: Int, count: Int) {
+            self.id = id
+            self.number = number
+            self.count = count
+        }
+
+        init?(_ text: String) {
+            let fields = text.split(separator: ".", omittingEmptySubsequences: false)
+            guard fields.count == 3, (1...64).contains(fields[0].utf8.count),
+                  let number = Int(fields[1]), let count = Int(fields[2]),
+                  (2...Self.maxCount).contains(count), (1...count).contains(number)
+            else { return nil }
+            self.init(id: String(fields[0]), number: number, count: count)
+        }
+    }
 
     public init(command: FinderCommand, checksum: ChecksumKind? = nil, paths: [String], token: String? = nil) {
         self.command = command
@@ -26,9 +54,39 @@ public struct FinderRequest: Equatable {
             let plain = CharacterSet(charactersIn: base64URLCharacters)
             query.append("token=\(token.addingPercentEncoding(withAllowedCharacters: plain) ?? "")")
         }
+        if let part {
+            query.append("part=\(part.id).\(part.number).\(part.count)")
+        }
         query += paths.map { "p=\(encodePath($0))" }
         // Only ASCII that needs no escaping, or percent escapes.
         return URL(string: "rustyrar://run?" + query.joined(separator: "&"))!
+    }
+
+    /// The bytes of paths that one URL may carry.
+    public static let partLimit = 200_000
+
+    /// The URL, or several if there are very many paths. `RequestHandler` puts them together again.
+    public func urls(limit: Int = partLimit) -> [URL] {
+        var groups: [[String]] = [[]]
+        var size = 0
+        for path in paths {
+            // Base64, and "&p=".
+            let length = path.utf8.count * 4 / 3 + 5
+            if size + length > limit, !groups[groups.count - 1].isEmpty {
+                groups.append([])
+                size = 0
+            }
+            groups[groups.count - 1].append(path)
+            size += length
+        }
+        guard groups.count > 1, groups.count <= Part.maxCount else { return [url] }
+        let id = UUID().uuidString
+        return groups.enumerated().map { index, paths in
+            var request = self
+            request.paths = paths
+            request.part = Part(id: id, number: index + 1, count: groups.count)
+            return request.url
+        }
     }
 
     public init?(url: URL) {
@@ -41,6 +99,7 @@ public struct FinderRequest: Equatable {
         var command: FinderCommand?
         var checksum: ChecksumKind?
         var token: String?
+        var part: Part?
         var paths: [String] = []
         for item in items {
             guard let value = item.value else { return nil }
@@ -53,6 +112,9 @@ public struct FinderRequest: Equatable {
                 checksum = known
             case "token" where token == nil && !value.isEmpty:
                 token = value
+            case "part" where part == nil:
+                guard let known = Part(value) else { return nil }
+                part = known
             case "p":
                 guard let path = decodePath(value) else { return nil }
                 paths.append(path)
@@ -62,6 +124,7 @@ public struct FinderRequest: Equatable {
         }
         guard let command, !paths.isEmpty, checksum == nil || command == .checksum else { return nil }
         self.init(command: command, checksum: checksum, paths: paths, token: token)
+        self.part = part
     }
 }
 

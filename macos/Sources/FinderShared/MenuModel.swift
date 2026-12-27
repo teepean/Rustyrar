@@ -60,8 +60,8 @@ private func filled(_ template: String, _ name: String) -> String {
     template.replacingOccurrences(of: "%@", with: name)
 }
 
-/// A file name as shown in a menu title: one line, and not too long.
-private func menuName(_ name: String, suffix: String = "") -> String {
+/// A file name on one line, without characters that change how the text around it looks.
+public func singleLine(_ name: String) -> String {
     var scalars = String.UnicodeScalarView()
     for scalar in name.unicodeScalars {
         switch scalar.properties.generalCategory {
@@ -73,7 +73,12 @@ private func menuName(_ name: String, suffix: String = "") -> String {
             scalars.append(reorders ? " " : scalar)
         }
     }
-    let line = String(scalars)
+    return String(scalars)
+}
+
+/// A file name as shown in a menu title: one line, and not too long.
+private func menuName(_ name: String, suffix: String = "") -> String {
+    let line = singleLine(name)
     let limit = 40
     guard line.count > limit else { return line + suffix }
     return line.prefix(limit / 2) + "…" + line.suffix(limit / 2 - 1) + suffix
