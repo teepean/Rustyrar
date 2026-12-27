@@ -1048,7 +1048,8 @@ fn a_wrong_password_that_the_old_zip_encryption_accepts_changes_nothing() {
 #[test]
 fn a_7z_password_error_comes_before_any_change() {
     let fx = Fixture::new();
-    for (a, b) in [("", "some data"), ("", "x"), ("1", "2"), ("some data", "x")] {
+    // Without 4 bytes to check, a checksum would match by chance for one wrong password in 256.
+    for (a, b) in [("", "some data"), ("", "tiny"), ("four", "five"), ("some data", "x")] {
         let inputs = [fx.write("a", a.as_bytes()), fx.write("b", b.as_bytes())];
         for (level, encrypt_names) in [
             (CompressionLevel::Store, false),
