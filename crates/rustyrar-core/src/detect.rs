@@ -1,6 +1,7 @@
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+use crate::formats::libarchive_fmt;
 use crate::formats::tar_fmt::GzReader;
 use crate::volume::{MultiVolumeReader, VolumeSet, resolve_volume_set, strip_volume_suffix};
 use crate::{ArchiveFormat, RustyRarError};
@@ -32,6 +33,12 @@ pub fn detect_by_extension(path: &Path) -> Result<ArchiveFormat, RustyRarError> 
     if name.ends_with(".tar.zst") || name.ends_with(".tzst") {
         return Ok(ArchiveFormat::TarZst);
     }
+    if is_tar_bz2_name(&name) {
+        return Ok(ArchiveFormat::TarBz2);
+    }
+    if is_tar_xz_name(&name) {
+        return Ok(ArchiveFormat::TarXz);
+    }
 
     match Path::new(&name)
         .extension()
@@ -43,10 +50,25 @@ pub fn detect_by_extension(path: &Path) -> Result<ArchiveFormat, RustyRarError> 
         Some("tar") => Ok(ArchiveFormat::Tar),
         Some("gz") => Ok(ArchiveFormat::Gz),
         Some("zst") | Some("zstd") => Ok(ArchiveFormat::Zst),
+        Some("bz2") => Ok(ArchiveFormat::Bz2),
+        Some("xz") => Ok(ArchiveFormat::Xz),
+        Some("iso") => Ok(ArchiveFormat::Iso),
+        Some("cab") => Ok(ArchiveFormat::Cab),
+        Some("lha") | Some("lzh") => Ok(ArchiveFormat::Lha),
         _ => Err(RustyRarError::UnsupportedFormat(
             path.display().to_string(),
         )),
     }
+}
+
+/// `name` is in lower case.
+fn is_tar_bz2_name(name: &str) -> bool {
+    [".tar.bz2", ".tbz2", ".tbz"].iter().any(|suffix| name.ends_with(suffix))
+}
+
+/// `name` is in lower case.
+fn is_tar_xz_name(name: &str) -> bool {
+    [".tar.xz", ".txz"].iter().any(|suffix| name.ends_with(suffix))
 }
 
 fn detect_by_magic_set(vol_set: &VolumeSet) -> Result<Option<ArchiveFormat>, RustyRarError> {
@@ -97,9 +119,39 @@ fn detect_by_magic_set(vol_set: &VolumeSet) -> Result<Option<ArchiveFormat>, Rus
         return Ok(Some(ArchiveFormat::Zst));
     }
 
+    // BZIP2: "BZh" -> check extension or inner tar header
+    if buf.starts_with(b"BZh") {
+        let is_tar = is_tar_bz2_name(&lower)
+            || libarchive_fmt::holds_tar(&vol_set.first_volume, ArchiveFormat::Bz2);
+        return Ok(Some(if is_tar { ArchiveFormat::TarBz2 } else { ArchiveFormat::Bz2 }));
+    }
+
+    // XZ: FD 37 7A 58 5A 00 -> check extension or inner tar header
+    if buf.starts_with(&[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]) {
+        let is_tar = is_tar_xz_name(&lower)
+            || libarchive_fmt::holds_tar(&vol_set.first_volume, ArchiveFormat::Xz);
+        return Ok(Some(if is_tar { ArchiveFormat::TarXz } else { ArchiveFormat::Xz }));
+    }
+
+    if buf.starts_with(b"MSCF") {
+        return Ok(Some(ArchiveFormat::Cab));
+    }
+
     // TAR: "ustar" at offset 257
     if buf.len() >= 263 && &buf[257..262] == b"ustar" {
         return Ok(Some(ArchiveFormat::Tar));
+    }
+
+    // LHA: "-lh?-" or "-lz?-" at offset 2. After TAR, which has a file name there.
+    if let Some([b'-', b'l', b'h' | b'z', _, b'-']) = buf.get(2..7) {
+        return Ok(Some(ArchiveFormat::Lha));
+    }
+
+    // ISO 9660: "CD001" at offset 32769
+    let mut id = [0u8; 5];
+    reader.seek(SeekFrom::Start(32769))?;
+    if read_exact_prefix(&mut reader, &mut id) && &id == b"CD001" {
+        return Ok(Some(ArchiveFormat::Iso));
     }
 
     Ok(None)
@@ -157,7 +209,10 @@ pub fn archive_folder_stem(path: &Path) -> String {
     let stripped = strip_volume_suffix(raw_name);
     let name = stripped.as_str();
     let lower = name.to_ascii_lowercase();
-    for suffix in [".tar.gz", ".tar.zst", ".tgz", ".tzst", ".zip", ".7z", ".rar", ".tar", ".gz", ".zst"] {
+    for suffix in [
+        ".tar.gz", ".tar.zst", ".tar.bz2", ".tar.xz", ".tgz", ".tzst", ".tbz2", ".tbz", ".txz",
+        ".zip", ".7z", ".rar", ".tar", ".gz", ".zst", ".bz2", ".xz", ".iso", ".cab", ".lha", ".lzh",
+    ] {
         if lower.ends_with(suffix) && name.len() > suffix.len() {
             return name[..name.len() - suffix.len()].to_owned();
         }

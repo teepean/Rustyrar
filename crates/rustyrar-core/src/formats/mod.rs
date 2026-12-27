@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+pub mod libarchive_fmt;
 pub mod rar_fmt;
 pub mod sevenz_fmt;
 pub mod sevenz_plan;
@@ -17,6 +19,64 @@ use crate::model::{ArchiveEntry, ArchiveFormat, ArchiveListing, SkippedEntry};
 use crate::security::normalize_archive_entry_path;
 use crate::volume::VolumeSet;
 use crate::RustyRarError;
+
+/// Other systems do not come with libarchive, so there its formats are recognised and refused.
+#[cfg(not(target_os = "macos"))]
+pub mod libarchive_fmt {
+    use super::*;
+    use crate::model::{PreviewContent, TestSummary};
+    use crate::progress::{CancelToken, ProgressTracker};
+
+    fn unsupported<T>(format: ArchiveFormat) -> Result<T, RustyRarError> {
+        let label = format.label();
+        Err(RustyRarError::UnsupportedFormat(format!("{label} is not supported on this system")))
+    }
+
+    pub(crate) fn holds_tar(_path: &Path, _format: ArchiveFormat) -> bool {
+        false
+    }
+
+    pub fn list(_path: &Path, format: ArchiveFormat) -> Result<ArchiveListing, RustyRarError> {
+        unsupported(format)
+    }
+
+    pub fn extract(
+        _path: &Path,
+        format: ArchiveFormat,
+        _selected: &[String],
+        _ex: &Extractor<'_>,
+    ) -> Result<(), RustyRarError> {
+        unsupported(format)
+    }
+
+    pub fn test(
+        _path: &Path,
+        format: ArchiveFormat,
+        _tracker: &ProgressTracker,
+        _cancel: &CancelToken,
+    ) -> Result<TestSummary, RustyRarError> {
+        unsupported(format)
+    }
+
+    pub fn preview(
+        _path: &Path,
+        format: ArchiveFormat,
+        _entry_path: &str,
+    ) -> Result<PreviewContent, RustyRarError> {
+        unsupported(format)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn recognised_and_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a.tar.xz");
+        fs::write(&path, b"\xfd7zXZ\0").unwrap();
+        assert_eq!(crate::detect_format(&path).unwrap(), ArchiveFormat::TarXz);
+        let error = crate::list_archive(&path, None).unwrap_err().to_string();
+        assert!(error.ends_with("TAR.XZ is not supported on this system"), "{error}");
+    }
+}
 
 /// Source item collected from disk for archiving.
 #[derive(Debug, Clone)]

@@ -94,6 +94,10 @@ pub struct ProgressTracker {
     files_total: AtomicU64,
     bytes_done: AtomicU64,
     bytes_total: AtomicU64,
+    /// How much of the archive was read, and its size. Used for formats that do not say how much
+    /// data they hold; 0 for the others.
+    archive_read: AtomicU64,
+    archive_size: AtomicU64,
     last_emit_ms: AtomicU64,
     /// Start of the speed window: the time and the bytes done at that time.
     speed_window: std::sync::Mutex<(Instant, u64)>,
@@ -116,6 +120,8 @@ impl ProgressTracker {
             files_total: AtomicU64::new(files_total),
             bytes_done: AtomicU64::new(0),
             bytes_total: AtomicU64::new(bytes_total),
+            archive_read: AtomicU64::new(0),
+            archive_size: AtomicU64::new(0),
             last_emit_ms: AtomicU64::new(0),
             speed_window: std::sync::Mutex::new((Instant::now(), 0)),
             paused: AtomicBool::new(false),
@@ -136,6 +142,14 @@ impl ProgressTracker {
     pub fn set_totals(&self, files_total: u64, bytes_total: u64) {
         self.files_total.store(files_total, Ordering::Relaxed);
         self.bytes_total.store(bytes_total, Ordering::Relaxed);
+    }
+
+    /// Measure the progress by the position in the archive.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn set_archive_position(&self, read: u64, size: u64) {
+        self.archive_read.store(read, Ordering::Relaxed);
+        self.archive_size.store(size, Ordering::Relaxed);
+        self.maybe_emit(false);
     }
 
     pub fn set_current_file(&self, name: impl Into<String>) {
@@ -180,7 +194,11 @@ impl ProgressTracker {
             }
             speed
         };
-        let percent = if bytes_total > 0 {
+        let archive_read = self.archive_read.load(Ordering::Relaxed);
+        let archive_size = self.archive_size.load(Ordering::Relaxed);
+        let percent = if archive_size > 0 {
+            ((archive_read as f64 / archive_size as f64) * 100.0).min(100.0)
+        } else if bytes_total > 0 {
             ((bytes_done as f64 / bytes_total as f64) * 100.0).min(100.0)
         } else if files_total > 0 {
             ((files_done as f64 / files_total as f64) * 100.0).min(100.0)
@@ -188,7 +206,10 @@ impl ProgressTracker {
             0.0
         };
         let paused = self.paused.load(Ordering::Relaxed);
-        let eta_ms = if bytes_total > bytes_done && speed_mb_s > 0.01 {
+        let eta_ms = if archive_size > 0 {
+            let left = archive_size.saturating_sub(archive_read) as f64;
+            (archive_read > 0).then(|| (elapsed_ms as f64 * left / archive_read as f64) as u64)
+        } else if bytes_total > bytes_done && speed_mb_s > 0.01 {
             let remaining = (bytes_total - bytes_done) as f64;
             let bytes_per_sec = speed_mb_s * 1024.0 * 1024.0;
             Some(((remaining / bytes_per_sec) * 1000.0).round() as u64)
