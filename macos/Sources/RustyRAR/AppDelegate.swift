@@ -16,7 +16,9 @@ import RustyRARKit
     private static var token: String {
         finderToken(in: .standard, domain: Bundle.main.bundleIdentifier ?? "dev.rustyrar.native")
     }
-    private lazy var startWindow = StartWindow()
+    private lazy var welcome = WelcomeWindow(open: { [unowned self] in chooseArchives(nil) }, drop: { [unowned self] in take($0) })
+    private lazy var archives = ArchiveWindows(queue: queue, drop: { [unowned self] in take($0) },
+                                               add: { [unowned self] in showCompress([], thenEmail: false) })
     private let notice = Notice()
 
     private var hasLaunched = false
@@ -37,6 +39,7 @@ import RustyRARKit
         _ = progress
         // Makes the token for the Finder extension, if this is the first time.
         _ = Self.token
+        archives.removeOldCopies()
         NotificationCenter.default.addObserver(
             self, selector: #selector(windowWillClose), name: NSWindow.willCloseNotification, object: nil)
     }
@@ -45,20 +48,22 @@ import RustyRARKit
         hasLaunched = true
         // False if it was started to open something. URLs and files have come already then.
         let isPlainStart = notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool ?? true
-        if isPlainStart, !startedByRequest, busy == 0 { startWindow.show() }
+        if isPlainStart, !startedByRequest, busy == 0 { welcome.show() }
         // The request may have been one that nothing is done for.
         DispatchQueue.main.async { [weak self] in self?.quitIfDone() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        if !hasVisibleWindows { startWindow.show() }
+        if !hasVisibleWindows { welcome.show() }
         return hasVisibleWindows
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
         // The user may come from System Settings.
-        startWindow.refresh()
+        welcome.refresh()
     }
+
+    func applicationWillTerminate(_ notification: Notification) { archives.removeCopies() }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
@@ -99,7 +104,7 @@ import RustyRARKit
     }
 
     private var hasWindow: Bool {
-        progress.isOpen || startWindow.isOpen || NSApp.windows.contains { $0.isVisible || $0.isMiniaturized }
+        progress.isOpen || welcome.isOpen || archives.isOpen || NSApp.windows.contains { $0.isVisible || $0.isMiniaturized }
     }
 
     private var life: AppLife {
@@ -145,21 +150,40 @@ import RustyRARKit
                 tellNotReady()
             }
         }
-        if !files.isEmpty { handle { [self] in await askWhatToDo(with: files) } }
+        if !files.isEmpty { openArchives(files) }
     }
 
-    /// Until there is a window for archives.
-    private func askWhatToDo(with archives: [URL]) async {
-        let answer = await ask(Question(
-            title: archives.count == 1
-                ? fill(L("What do you want to do with \"%@\"?"), singleLine(archives[0].lastPathComponent))
-                : fill(L("What do you want to do with these %@ archives?"), "\(archives.count)"),
-            text: L("The window that shows what is in an archive is not available yet."),
-            buttons: [L("Extract Here"), L("Test")], cancel: L("Cancel")))
-        guard let answer else { return }
-        for archive in archives {
-            queue.add(answer.button == 0 ? .extract(ExtractRequest(archivePath: archive, target: .here)) : .test(archive))
+    /// Each in its own window. The start window has done its job then.
+    func openArchives(_ files: [URL]) {
+        handle { [self] in
+            await archives.open(files)
+            welcome.close()
         }
+    }
+
+    /// For files that were dropped.
+    private func take(_ files: [URL]) {
+        handle { [self] in
+            let files = await IncomingFiles(files)
+            if !files.archives.isEmpty { openArchives(files.archives) }
+            if !files.others.isEmpty { showCompress(files.others, thenEmail: false) }
+        }
+    }
+
+    @objc func chooseArchives(_ sender: Any?) {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.delegate = archiveFilter
+        panel.begin { [weak self] in
+            if $0 == .OK { self?.openArchives(panel.urls) }
+        }
+    }
+
+    private let archiveFilter = ArchiveFilter()
+
+    /// Only archives can be chosen in the panel.
+    private final class ArchiveFilter: NSObject, NSOpenSavePanelDelegate {
+        func panel(_ sender: Any, shouldEnable url: URL) -> Bool { url.hasDirectoryPath || isArchive(url) }
     }
 
     /// For requests that did not come from the Finder extension of this app.
@@ -169,6 +193,7 @@ import RustyRARKit
         case .extractHere: action = L("extract these archives into the folders that they are in")
         case .extractToFolder: action = L("extract these archives into new folders beside them")
         case .test: action = L("test these archives")
+        case .open: action = L("show what is in these archives")
         case .add7z, .addZip: action = L("put these items into a new archive beside them")
         default: action = L("use these items")
         }

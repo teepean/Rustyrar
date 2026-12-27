@@ -47,6 +47,13 @@ struct Answer {
         }
     }
 
+    /// For what the user has just asked to see, also from Finder.
+    static func open(_ window: NSWindow) {
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+        window.makeKeyAndOrderFront(nil)
+    }
+
     /// Visible, but the keyboard stays where it is, also if RustyRAR is active.
     static func showQuietly(_ window: NSWindow) {
         window.orderFrontRegardless()
@@ -280,6 +287,25 @@ struct DetailList: View {
     }
 }
 
+/// Asks where to extract to. The panel goes away when the task is cancelled.
+@MainActor func chooseFolder(_ message: String, over host: NSWindow) async -> URL? {
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = false
+    panel.canChooseDirectories = true
+    panel.canCreateDirectories = true
+    panel.prompt = L("Choose")
+    panel.message = message
+    Front.show(host, needsAnswer: true)
+    let response = await withTaskCancellationHandler {
+        await withCheckedContinuation { continuation in
+            panel.beginSheetModal(for: host) { continuation.resume(returning: $0) }
+        }
+    } onCancel: {
+        Task { @MainActor in panel.cancel(nil) }
+    }
+    return response == .OK ? panel.url : nil
+}
+
 /// Asks the questions of jobs in sheets of the progress window.
 @MainActor final class Prompter: JobPrompter {
     private let progress: ProgressWindow
@@ -319,24 +345,9 @@ struct DetailList: View {
     }
 
     func destination(insteadOf folder: URL, reason: String) async -> URL? {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.canCreateDirectories = true
-        panel.prompt = L("Choose")
-        panel.message = fill(L("RustyRAR can't write to \"%@\". %@ Choose another folder."),
-                             singleLine(folder.lastPathComponent), reason)
-        return await progress.withSheet(forJob: true) { host in
-            Front.show(host, needsAnswer: true)
-            let response = await withTaskCancellationHandler {
-                await withCheckedContinuation { continuation in
-                    panel.beginSheetModal(for: host) { continuation.resume(returning: $0) }
-                }
-            } onCancel: {
-                Task { @MainActor in panel.cancel(nil) }
-            }
-            return response == .OK ? panel.url : nil
-        }
+        let message = fill(L("RustyRAR can't write to \"%@\". %@ Choose another folder."),
+                           singleLine(folder.lastPathComponent), reason)
+        return await progress.withSheet(forJob: true) { await chooseFolder(message, over: $0) }
     }
 
     func confirmLarge(_ warning: ExtractWarning) async -> Bool {

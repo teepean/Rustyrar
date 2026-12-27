@@ -8,16 +8,19 @@ extension FinderCommand {
     /// The others tell the user so, and nothing is read for them.
     var isAvailable: Bool {
         switch self {
-        case .extractHere, .extractToFolder, .test, .add7z, .addZip: return true
-        case .open, .extractFiles, .add, .email, .email7z, .emailZip, .checksum: return false
+        case .open, .extractHere, .extractToFolder, .test, .add7z, .addZip: return true
+        case .extractFiles, .add, .email, .email7z, .emailZip, .checksum: return false
         }
     }
 }
 
 extension AppDelegate {
     /// For Open Archive and Extract Files….
-    func openWindow(for command: FinderCommand, _ files: [URL]) { tellNotReady() }
+    func openWindow(for command: FinderCommand, _ files: [URL]) {
+        if command == .open { openArchives(files) } else { tellNotReady() }
+    }
 
-    /// For Add to Archive… and Compress and Email….
+    /// For Add to Archive… and Compress and Email…, for Add in an archive window, where there are no files yet,
+    /// and for files that were dropped.
     func showCompress(_ files: [URL], thenEmail: Bool) { tellNotReady() }
 }

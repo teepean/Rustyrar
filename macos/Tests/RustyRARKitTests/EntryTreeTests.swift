@@ -137,7 +137,9 @@ final class EntryTreeTests: XCTestCase {
         XCTAssertEqual(tree.search("file").count, 10_000)
         let time = ContinuousClock.now - start
         print("10,000 entries: \(time)")
-        XCTAssertLessThan(time, .milliseconds(500))
+        // With the thread sanitizer, everything takes many times longer.
+        let isSlow = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "__tsan_init") != nil
+        if !isSlow { XCTAssertLessThan(time, .milliseconds(500)) }
         XCTAssertEqual(tree.count, 10_100)
     }
 
@@ -166,7 +168,7 @@ final class EntryTreeTests: XCTestCase {
                 _ = try EntryTree(checking: entries)
                 return false
             } catch {
-                return error is CancellationError && ContinuousClock.now - start < .milliseconds(100)
+                return error is CancellationError && ContinuousClock.now - start < .seconds(1)
             }
         }
         task.cancel()

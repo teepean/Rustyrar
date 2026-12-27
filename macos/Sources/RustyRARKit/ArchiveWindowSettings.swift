@@ -1,3 +1,4 @@
+import CoreGraphics
 import FinderShared
 import Foundation
 
@@ -7,11 +8,19 @@ public struct ArchiveWindowSettings: Codable, Equatable, Sendable {
         public var key: SortKey
         public var width: Double
         public var isHidden: Bool
+
+        public init(key: SortKey, width: Double, isHidden: Bool) {
+            self.key = key
+            self.width = width
+            self.isHidden = isHidden
+        }
     }
 
     private static let defaultsKey = "archiveWindow"
     public var sortKey = SortKey.name
     public var ascending = true
+    /// Of the content of the window. Nil until the user changes it.
+    public var windowSize: CGSize?
     /// All columns, from left to right.
     public var columns: [Column] = [
         Column(key: .name, width: 340, isHidden: false), Column(key: .size, width: 90, isHidden: false),
@@ -28,6 +37,7 @@ public struct ArchiveWindowSettings: Codable, Equatable, Sendable {
               let saved = try? JSONDecoder().decode(Self.self, from: data) else { return }
         sortKey = saved.sortKey
         ascending = saved.ascending
+        if let size = saved.windowSize, (100...10_000).contains(size.width), (100...10_000).contains(size.height) { windowSize = size }
         var seen: Set<SortKey> = []
         var known = saved.columns.filter { seen.insert($0.key).inserted }
         known += columns.filter { !seen.contains($0.key) }

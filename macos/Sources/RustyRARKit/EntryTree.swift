@@ -158,11 +158,18 @@ public struct EntryTree: Sendable {
 
     public var roots: [EntryNode] { lists[0] }
 
+    /// A row can be from before the archive was read again. Then it has no place here.
+    public func contains(_ node: EntryNode) -> Bool { node.id < allNodes.count && allNodes[node.id] === node }
+
     /// Empty for a file. Nil means the top.
-    public func children(of node: EntryNode?) -> [EntryNode] { lists[node.map { $0.id + 1 } ?? 0] }
+    public func children(of node: EntryNode?) -> [EntryNode] {
+        guard let node else { return lists[0] }
+        return contains(node) ? lists[node.id + 1] : []
+    }
 
     /// Nil for a node at the top.
     public func parent(of node: EntryNode) -> EntryNode? {
+        guard contains(node) else { return nil }
         let parent = parents[node.id + 1]
         return parent == 0 ? nil : allNodes[Int(parent) - 1]
     }
@@ -191,7 +198,7 @@ public struct EntryTree: Sendable {
     }
 
     /// All files in it.
-    public func size(of node: EntryNode) -> TotalSize { sizes[node.id + 1] }
+    public func size(of node: EntryNode) -> TotalSize { contains(node) ? sizes[node.id + 1] : TotalSize() }
 
     /// Without those that are in a folder that is there too.
     public func topmost(_ nodes: [EntryNode]) -> [EntryNode] {

@@ -8,6 +8,7 @@ import FinderShared
         item.keyEquivalentModifierMask = modifiers
         return item
     }
+    func key(_ function: Int) -> String { String(UnicodeScalar(function)!) }
     func menu(_ title: String, _ items: [NSMenuItem]) -> NSMenu {
         let menu = NSMenu(title: title)
         menu.items = items
@@ -32,6 +33,28 @@ import FinderShared
         .separator(),
         item(L("Quit RustyRAR"), #selector(NSApplication.terminate(_:)), "q"),
     ])
+    let extract = item(L("Extract"), nil)
+    extract.submenu = menu(L("Extract"), extractItems())
+    let file = menu(L("File"), [
+        item(L("Open…"), #selector(AppDelegate.chooseArchives(_:)), "o"),
+        item(L("Close"), #selector(NSWindow.performClose(_:)), "w"),
+        .separator(),
+        item(L("Open Selected Item"), #selector(ArchiveWindowController.openSelected(_:)), key(NSDownArrowFunctionKey)),
+        item(L("Quick Look"), #selector(ArchiveWindowController.togglePreview(_:)), "y"),
+        .separator(),
+        extract,
+        item(L("Add to Archive…"), #selector(ArchiveWindowController.addToArchive(_:))),
+        item(L("Test Archive"), #selector(ArchiveWindowController.testArchive(_:)), "t"),
+        item(L("Load Again"), #selector(ArchiveWindowController.loadAgain(_:)), "r"),
+    ])
+    let columns = item(L("Columns"), nil)
+    columns.submenu = ColumnMenu(title: L("Columns"))
+    let view = menu(L("View"), [columns])
+    let go = menu(L("Go"), [
+        item(L("Back"), #selector(ArchiveWindowController.goBack(_:)), "["),
+        item(L("Forward"), #selector(ArchiveWindowController.goForward(_:)), "]"),
+        item(L("Enclosing Folder"), #selector(ArchiveWindowController.goUp(_:)), key(NSUpArrowFunctionKey)),
+    ])
     let edit = menu(L("Edit"), [
         item(L("Undo"), Selector(("undo:")), "z"),
         item(L("Redo"), Selector(("redo:")), "z", [.command, .shift]),
@@ -41,9 +64,10 @@ import FinderShared
         item(L("Paste"), #selector(NSText.paste(_:)), "v"),
         item(L("Delete"), #selector(NSText.delete(_:))),
         item(L("Select All"), #selector(NSText.selectAll(_:)), "a"),
+        .separator(),
+        item(L("Find"), #selector(ArchiveWindowController.find(_:)), "f"),
     ])
     let window = menu(L("Window"), [
-        item(L("Close"), #selector(NSWindow.performClose(_:)), "w"),
         item(L("Minimize"), #selector(NSWindow.performMiniaturize(_:)), "m"),
         item(L("Zoom"), #selector(NSWindow.performZoom(_:))),
         .separator(),
@@ -52,10 +76,17 @@ import FinderShared
     NSApp.windowsMenu = window
 
     let main = NSMenu()
-    for submenu in [app, edit, window] {
+    for submenu in [app, file, edit, view, go, window] {
         let item = NSMenuItem(title: submenu.title, action: nil, keyEquivalent: "")
         item.submenu = submenu
         main.addItem(item)
     }
     return main
+}
+
+/// Also in the toolbar. The window gives the second one the name of its archive.
+@MainActor func extractItems() -> [NSMenuItem] {
+    [NSMenuItem(title: L("Here"), action: #selector(ArchiveWindowController.extractHere(_:)), keyEquivalent: ""),
+     NSMenuItem(title: L("To New Folder"), action: #selector(ArchiveWindowController.extractToFolder(_:)), keyEquivalent: ""),
+     NSMenuItem(title: L("Choose Folder…"), action: #selector(ArchiveWindowController.extractToOther(_:)), keyEquivalent: "")]
 }

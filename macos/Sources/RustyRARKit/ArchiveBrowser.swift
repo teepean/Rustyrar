@@ -58,9 +58,15 @@ import Foundation
     public let folderName: String
     @Published public private(set) var state = State.reading
     @Published public private(set) var trouble: Trouble?
-    @Published public private(set) var rows = Rows(tree: EntryTree(entries: []), found: nil)
+    @Published public private(set) var rows = Rows(tree: EntryTree(entries: []), found: nil) {
+        didSet { version += 1 }
+    }
     /// The folder that is shown. Nil for the top.
-    @Published public private(set) var folder: EntryNode?
+    @Published public private(set) var folder: EntryNode? {
+        didSet { version += 1 }
+    }
+    /// Changes with `visible`.
+    public private(set) var version = 0
     @Published public private(set) var query = ""
     @Published public private(set) var order: RowOrder
     /// Sorting or searching.
@@ -237,7 +243,7 @@ import Foundation
     public var canGoUp: Bool { state == .open && folder != nil }
 
     public func enter(_ node: EntryNode) {
-        guard node.isFolder, state == .open else { return }
+        guard node.isFolder, state == .open, rows.tree.contains(node) else { return }
         history.leave(folder)
         go(to: node)
     }
@@ -321,9 +327,17 @@ import Foundation
 
     public var test: JobWork { .test(archive, password: Secret(wrappedValue: password)) }
 
-    public func delivery(of node: EntryNode, to destination: URL) -> JobWork {
-        .deliver(DeliverRequest(archivePath: archive, entry: rows.tree.path(of: node), destination: destination, password: password,
-                                neededBytes: rows.tree.size(of: node).known, zipBombRatio: zipBombRatio))
+    /// For an entry that is dragged somewhere.
+    public func promise(of node: EntryNode) -> EntryPromise {
+        EntryPromise(self, DeliverRequest(archivePath: archive, entry: rows.tree.path(of: node), destination: archive,
+                                          neededBytes: rows.tree.size(of: node).known, zipBombRatio: zipBombRatio))
+    }
+
+    fileprivate func filled(_ request: DeliverRequest) -> DeliverRequest? {
+        guard trouble == nil else { return nil }
+        var request = request
+        request.password = password
+        return request
     }
 
     /// "128 items, 240 MB", and what is found or selected.
@@ -350,7 +364,7 @@ import Foundation
         previewing = (activity, Task { [weak self] in
             let result = await self?.copy(node, activity)
             guard let self, let result, !Task.isCancelled else {
-                if case .success(let file)? = result { await self?.discard(file.folder) }
+                if case .success(let file)? = result { self?.discard(file.folder) }
                 return
             }
             end(activity)
@@ -384,7 +398,7 @@ import Foundation
         openings[activity] = (node, Task { [weak self] in
             let result = await self?.copy(node, activity)
             guard let self, let result, !Task.isCancelled else {
-                if case .success(let file)? = result { await self?.discard(file.folder) }
+                if case .success(let file)? = result { self?.discard(file.folder) }
                 return
             }
             end(activity)
@@ -518,6 +532,30 @@ import Foundation
         otherPasswords.insert(working, at: 0)
         // Each one that is tried costs time.
         if otherPasswords.count > 5 { otherPasswords.removeLast() }
+    }
+}
+
+/// Can live longer than its window, as the system keeps the last drag. So it does not have the password.
+@MainActor public final class EntryPromise {
+    private weak var browser: ArchiveBrowser?
+    private var request: DeliverRequest
+
+    fileprivate init(_ browser: ArchiveBrowser, _ request: DeliverRequest) {
+        self.browser = browser
+        self.request = request
+    }
+
+    /// Puts the entry at `place`, and returns when that is done or has failed.
+    public func keep(at place: URL, in queue: JobQueue) async -> Error? {
+        request.destination = place
+        var work = request
+        if let browser {
+            guard let filled = browser.filled(request) else {
+                return promiseError(for: .failed(L("The archive has changed or is not there any more.")))
+            }
+            work = filled
+        }
+        return promiseError(for: await queue.end(of: queue.add(.deliver(work))))
     }
 }
 

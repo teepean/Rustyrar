@@ -30,6 +30,7 @@ let package = Package(
 
         // `build-app.sh` puts these two into the app.
         .executableTarget(name: "RustyRAR", dependencies: ["RustyRARKit", "FinderShared"]),
+        .testTarget(name: "RustyRARTests", dependencies: ["RustyRAR", "RustyRARKit"]),
         .executableTarget(
             name: "RustyRARFinderSync",
             dependencies: ["FinderShared"],

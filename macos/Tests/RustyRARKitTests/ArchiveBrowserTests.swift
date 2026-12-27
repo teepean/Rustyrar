@@ -405,12 +405,57 @@ import XCTest
         entries.change { $0 = [entry("d/e/b.txt", 6), entry("c.txt", 7)] }
         await load()
         let (d, e) = (try node("d"), try node("d/e"))
-        guard case .extract(let request) = browser.extraction(of: [e, d], to: .toFolder),
-              case .deliver(let delivery) = browser.delivery(of: e, to: URL(exactPath: "/t/e")) else { return XCTFail() }
+        guard case .extract(let request) = browser.extraction(of: [e, d], to: .toFolder) else { return XCTFail() }
         // `d` has `e` in it.
         XCTAssertEqual(request.selectedEntries, ["d"])
-        XCTAssertEqual(delivery.entry, "d/e")
-        XCTAssertEqual(delivery.neededBytes, 6)
+    }
+
+    func testAPromise() async throws {
+        engine.onList = { path, _ in listing(path, entries: [entry("d/e/b.txt", 6)]) }
+        await load()
+        let queue = JobQueue(engine: engine, email: { _ in }, freeSpace: { _ in 5 })
+        let prompter = FakePrompter()
+        queue.prompter = prompter
+        engine.onExtract = { request, _ in
+            guard case .custom(let target) = request.target else { throw cancelled }
+            XCTAssertEqual(request.selectedEntries, ["d/e"])
+            try FileManager.default.createDirectory(atPath: target.exactPath + "/d/e", withIntermediateDirectories: true)
+            return summary(target)
+        }
+        let promise = browser.promise(of: try node("d/e")), place = folder.folder("t").appending(exactName: "e")
+        // More than there is room for, and the user says no.
+        var error = await promise.keep(at: place, in: queue)
+        XCTAssertEqual((error as? CocoaError)?.code, .userCancelled)
+        XCTAssertEqual(prompter.warnings, [.lowSpace(needed: 6, free: 5)])
+        prompter.onLarge = { true }
+        error = await promise.keep(at: place, in: queue)
+        XCTAssertNil(error)
+        XCTAssertEqual(folder.names(in: folder.url.appending(exactName: "t")), ["e"])
+
+        unlink(archive.exactPath)
+        await wait(browser.$trouble) { $0 == .missing }
+        error = await promise.keep(at: place, in: queue)
+        XCTAssertNotNil(error)
+        // And after its window has closed.
+        browser.close()
+        error = await promise.keep(at: place, in: queue)
+        XCTAssertNotNil(error)
+        XCTAssertEqual(folder.names(in: folder.url.appending(exactName: "t")), ["e"])
+    }
+
+    /// The window can still show old rows for a moment.
+    func testRowsFromBefore() async throws {
+        await load()
+        let old = browser.rows.tree.allNodes
+        engine.onList = { path, _ in listing(path, entries: []) }
+        await load()
+        for node in old {
+            _ = browser.promise(of: node)
+            _ = browser.extraction(of: [node], to: .here)
+            browser.enter(node)
+            XCTAssertNil(browser.folder)
+            XCTAssertEqual(browser.rows.tree.children(of: node), [])
+        }
     }
 }
 
@@ -461,11 +506,17 @@ private func event(percent: Double) -> ProgressEvent {
     }
 }
 
+/// Settings that are never written to the disk.
+final class MemoryDefaults: UserDefaults {
+    private var values: [String: Any] = [:]
+    override func object(forKey key: String) -> Any? { values[key] }
+    override func data(forKey key: String) -> Data? { values[key] as? Data }
+    override func set(_ value: Any?, forKey key: String) { values[key] = value }
+}
+
 final class ArchiveWindowSettingsTests: XCTestCase {
     func testAreRemembered() throws {
-        let name = "RustyRARKitTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
-        defer { defaults.removePersistentDomain(forName: name) }
+        let defaults = MemoryDefaults()
         XCTAssertEqual(ArchiveWindowSettings(from: defaults), ArchiveWindowSettings())
         var settings = ArchiveWindowSettings()
         settings.sortKey = .size
