@@ -73,8 +73,11 @@ pub fn list_rar(path: &Path, password: Option<&str>) -> Result<ArchiveListing, R
     .map_err(map_rar_error)?;
 
     let mut entries = Vec::new();
+    let locked = password.is_some() && open.has_encrypted_headers();
+    // See `walk_rar_archive`.
+    let mut is_first = true;
     let mut cursor = open;
-    while let Some(header) = cursor.read_header().map_err(map_rar_error)? {
+    while let Some(header) = cursor.read_header().map_err(|e| map_header_error(e, locked))? {
         let entry = header.entry();
         let raw_name = entry.filename.to_string_lossy().into_owned();
         if let Ok(norm) = normalize_archive_entry_path(&raw_name) {
@@ -93,6 +96,10 @@ pub fn list_rar(path: &Path, password: Option<&str>) -> Result<ArchiveListing, R
             }
         }
         cursor = header.skip().map_err(map_rar_error)?;
+        is_first = false;
+    }
+    if locked && is_first {
+        return Err(RustyRarError::InvalidPassword);
     }
 
     build_listing_from_volumes(&vol_set, ArchiveFormat::Rar, entries)
@@ -162,6 +169,7 @@ struct RarEntryMeta {
     redirect: Option<Redirect>,
     size: u64,
     encrypted: bool,
+    has_checksum: bool,
     /// The rest of an entry that starts in an earlier volume, and was given there already.
     is_rest: bool,
     /// The version of RAR that can unpack it, such as 29 for the older format and 50 for RAR 5.
@@ -345,13 +353,14 @@ fn walk_rar_archive(
     }
 
     let raw = unsafe { sys::RAROpenArchiveEx(&raw mut open) };
+    // A file that is no archive gives an error and a handle.
+    let handle = (!raw.is_null()).then(|| RarHandle(raw));
     if open.open_result != sys::ERAR_SUCCESS as u32 {
         return Err(map_code(open.open_result as c_int));
     }
-    if raw.is_null() {
+    let Some(handle) = handle else {
         return Err(RustyRarError::Rar("could not open the archive".to_owned()));
-    }
-    let handle = RarHandle(raw);
+    };
 
     let password = password.map(|pw| CString::new(pw).unwrap_or_default());
     if let Some(pw) = password.as_ref() {
@@ -362,15 +371,24 @@ fn walk_rar_archive(
 
     // Room for the longest link target that the library reads.
     let mut target = vec![0 as sys::WCHAR; 0x10000];
+    let locked = password.is_some() && open.flags & sys::ROADF_ENCHEADERS != 0;
+    let mut is_first = true;
     loop {
         let mut header: RawHeader = unsafe { std::mem::zeroed() };
         header.redir_name = target.as_mut_ptr();
         header.redir_name_size = target.len() as c_uint;
         target[0] = 0;
         let code = unsafe { sys::RARReadHeaderEx(handle.0, (&raw mut header).cast_const().cast()) };
+        // See `map_header_error`. In the older format, a wrong password can also turn the first
+        // header into one that the library accepts without a checksum. Then the archive looks empty.
+        let is_empty = code == sys::ERAR_END_ARCHIVE && is_first;
+        if locked && (code == sys::ERAR_BAD_DATA || is_empty) {
+            return Err(RustyRarError::InvalidPassword);
+        }
         if code == sys::ERAR_END_ARCHIVE {
             break;
         }
+        is_first = false;
         if code != sys::ERAR_SUCCESS {
             return Err(map_code(code));
         }
@@ -384,6 +402,7 @@ fn walk_rar_archive(
             }),
             size: u64::from(header.unp_size) | (u64::from(header.unp_size_high) << 32),
             encrypted: header.flags & sys::RHDF_ENCRYPTED != 0,
+            has_checksum: header.hash_type != sys::RAR_HASH_NONE,
             is_rest: header.flags & sys::RHDF_SPLITBEFORE != 0,
             version: header.unp_ver,
             archive_flags: open.flags,
@@ -510,6 +529,9 @@ fn check_password(
     let mut encrypted: Vec<(u64, usize)> = Vec::new();
     let mut solid = false;
     let mut index = 0;
+    // The bytes that a checksum covers, and whether there is content without one.
+    let mut verified = 0u64;
+    let mut unverified = false;
     walk_rar_archive(archive_path, password, sys::RAR_OM_LIST, |handle, meta| {
         cancel.check()?;
         // Then the password was needed to get here.
@@ -521,9 +543,14 @@ fn check_password(
             let norm = normalize_archive_entry_path(&meta.raw_name)?;
             let is_wanted = !norm.is_empty() && matches_selection(&norm, selected);
             // The library unpacks all of a solid archive, also what is skipped.
-            let is_read = solid || (is_wanted && meta.redirect.is_none());
-            if meta.encrypted && !meta.is_dir && is_read {
-                encrypted.push((meta.size, index));
+            if meta.encrypted && (solid || is_wanted) {
+                // The library never compares the content of a link, which has a size too. Such
+                // entries stay in the list, as they need a password, and RAR 5 can check it.
+                let has_content = !meta.is_dir && meta.redirect.is_none() && meta.size > 0;
+                let size = if has_content && meta.has_checksum { meta.size } else { 0 };
+                verified = verified.saturating_add(size);
+                unverified |= has_content && !meta.has_checksum;
+                encrypted.push((size, index));
             }
             index += 1;
         }
@@ -535,11 +562,19 @@ fn check_password(
     if password.is_none() {
         return Err(RustyRarError::PasswordRequired);
     }
-    test_entries(archive_path, password, &cheapest_to_check(encrypted, solid), solid, cancel)
+    test_entries(archive_path, password, &cheapest_to_check(encrypted, solid), solid, cancel)?;
+    // Without any content the password makes no difference. But here a wrong one could replace files
+    // with noise, and nothing would show it.
+    if verified == 0 && unverified {
+        return Err(RustyRarError::Rar(
+            "the password cannot be checked, as the encrypted files have no checksums".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
-/// Choose which of the encrypted entries, given as size and index, to read to be sure of the
-/// password.
+/// Choose which of the encrypted entries to read to be sure of the password. They are given as the
+/// size that a checksum covers, and the index.
 fn cheapest_to_check(mut encrypted: Vec<(u64, usize)>, solid: bool) -> Vec<usize> {
     // In a solid archive everything before an entry has to be read, so the first ones are cheapest.
     if !solid {
@@ -573,7 +608,7 @@ fn test_entries(
         }
         let is_last = Some(&index) >= last;
         // In a solid archive, skipping would unpack it too, but without a way to cancel.
-        if meta.is_dir || !(solid || chosen.contains(&index)) {
+        if !(solid || chosen.contains(&index)) {
             skip_entry(handle)?;
         } else {
             let mut sink = StreamSink {
@@ -678,8 +713,11 @@ pub fn preview_rar(
         None => Archive::new(&effective_path).open_for_processing(),
     }
     .map_err(map_rar_error)?;
+    let locked = password.is_some() && cursor.has_encrypted_headers();
+    // See `walk_rar_archive`.
+    let mut is_first = true;
 
-    while let Some(header) = cursor.read_header().map_err(map_rar_error)? {
+    while let Some(header) = cursor.read_header().map_err(|e| map_header_error(e, locked))? {
         let entry = header.entry();
         let raw_name = entry.filename.to_string_lossy().into_owned();
         let is_dir = entry.is_directory();
@@ -694,6 +732,10 @@ pub fn preview_rar(
             }
         }
         cursor = header.skip().map_err(map_rar_error)?;
+        is_first = false;
+    }
+    if locked && is_first {
+        return Err(RustyRarError::InvalidPassword);
     }
 
     Err(RustyRarError::EntryNotFound(entry_path.to_owned()))
@@ -723,6 +765,16 @@ fn map_code(code: c_int) -> RustyRarError {
         sys::ERAR_ECREATE => RustyRarError::Rar("cannot create the output file".to_owned()),
         sys::ERAR_EWRITE => RustyRarError::Rar("cannot write the output file".to_owned()),
         other => RustyRarError::Rar(format!("UnRAR error code {other}")),
+    }
+}
+
+/// Like `map_rar_error`, for reading a header. `locked` tells that the headers are encrypted and a
+/// password was given.
+fn map_header_error(err: unrar::error::UnrarError, locked: bool) -> RustyRarError {
+    match err.code {
+        // The library sees the damage first, and only then that decrypting failed.
+        unrar::error::Code::BadData if locked => RustyRarError::InvalidPassword,
+        _ => map_rar_error(err),
     }
 }
 
@@ -792,6 +844,28 @@ mod tests {
         assert!(matches!(result, Err(RustyRarError::Cancelled)), "{result:?}");
         let result = test_entries(&path, None, &[0], false, &cancel);
         assert!(matches!(result, Err(RustyRarError::Cancelled)), "{result:?}");
+    }
+
+    /// The library keeps such a file open until the handle is closed.
+    #[test]
+    #[cfg(unix)]
+    fn a_file_that_is_no_rar_is_closed_again() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("t.rar");
+        fs::write(&path, "This is not an archive, only text.").unwrap();
+        let result = walk_rar_archive(&path, None, sys::RAR_OM_LIST, |_, _| Ok(true));
+        assert!(matches!(result, Err(RustyRarError::Rar(_))), "{result:?}");
+        let is_open = || {
+            let ino = fs::metadata(&path).unwrap().ino();
+            fs::read_dir("/dev/fd").unwrap().flatten().any(|fd| {
+                fs::metadata(fd.path()).is_ok_and(|meta| meta.is_file() && meta.ino() == ino)
+            })
+        };
+        assert!(!is_open());
+        let _open = File::open(&path).unwrap();
+        assert!(is_open(), "the check itself does not work");
     }
 
     #[test]
