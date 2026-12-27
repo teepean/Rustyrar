@@ -31,7 +31,8 @@ use crate::RustyRarError;
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::sevenz_plan::physical_memory;
 use crate::formats::{
-    Cancellable, EXTRA_DATA, Listed, Names, cab_table, format_unix_timestamp, from_io, iso_table,
+    Cancellable, EXTRA_DATA, Listed, Names, cab_table, format_unix_timestamp, from_io,
+    iso_table::{self, RockRidge},
     make_entry, matches_selection, reading_error, xz_index,
 };
 use crate::model::{ArchiveFormat, ArchiveListing, LinkKind, PreviewContent, TestSummary};
@@ -127,12 +128,17 @@ const BUFFER_SIZE: usize = 128 * 1024;
 /// claims to need in memory, without a limit of its own. For a TAR it has one.
 pub(crate) const MAX_HEADER_BYTES: u64 = 256 * 1024 * 1024;
 
+/// libarchive keeps all entries of an ISO in memory.
+pub(crate) const MAX_ISO_ENTRIES: u64 = 2_000_000;
+
 const GUESSED_NAME: &str =
     "the encoding of its name is unknown, so some characters may be wrong";
 const UNREADABLE_NAME: &str = "its name cannot be read, so it got another one";
 const UNREADABLE_OWNER: &str = "its owner or access list cannot be read";
 const UDF_IGNORED: &str = "only the ISO 9660 part of this disc image was read; its UDF part may \
                            have more files, and macOS can open the whole image";
+const ROCK_RIDGE_IGNORED: &str = "its Rock Ridge data is unusual, so it was not used; names can be \
+                                  shorter, and links can be missing or empty";
 
 fn is_stream(format: ArchiveFormat) -> bool {
     matches!(format, ArchiveFormat::Bz2 | ArchiveFormat::Xz)
@@ -517,8 +523,8 @@ unsafe extern "C" fn seek_callback(
 enum Mode {
     /// Remove one layer of compression.
     Decompress,
-    /// Read the entries. `latin1` is for LHA, see `scan`.
-    Entries { latin1: bool },
+    /// Read the entries. `latin1` is for LHA, see `scan`. The option is what an ISO is read without.
+    Entries { latin1: bool, iso_option: Option<&'static CStr> },
 }
 
 /// Owns an archive of the library and its source. Both are freed when it is dropped.
@@ -576,7 +582,7 @@ impl<'a> Archive<'a> {
         let mut archive = Self { raw, source, format, block: Block::default() };
         // Safe: `raw` is a new archive, and the strings and `source` outlive it.
         archive.expect_ok(|raw| unsafe {
-            let latin1 = matches!(mode, Mode::Entries { latin1: true });
+            let latin1 = matches!(mode, Mode::Entries { latin1: true, .. });
             let steps: &[&dyn Fn() -> c_int] = &[
                 &|| match (&mode, format) {
                     (Mode::Decompress, _) => sys::archive_read_set_format(raw, sys::FORMAT_RAW),
@@ -597,6 +603,15 @@ impl<'a> Archive<'a> {
                         c"mac-ext".as_ptr(),
                         ptr::null(),
                     ),
+                    // See `iso_table`.
+                    (Mode::Entries { iso_option: Some(option), .. }, _) => {
+                        sys::archive_read_set_format_option(
+                            raw,
+                            c"iso9660".as_ptr(),
+                            option.as_ptr(),
+                            ptr::null(),
+                        )
+                    }
                     _ if latin1 => sys::archive_read_set_format_option(
                         raw,
                         c"lha".as_ptr(),
@@ -945,6 +960,8 @@ struct Reader<'a> {
     count: u64,
     /// The size of the file, for all but TAR.
     file_size: u64,
+    /// How many entries `iso_table` found.
+    iso_entries: u64,
     repetition: Repetition,
     in_entry: bool,
     /// The size of the last file. In an ISO, a hard link always leads to that one.
@@ -960,24 +977,37 @@ impl<'a> Reader<'a> {
             prepare_lha();
         }
         let mut file_size = 0;
+        let (mut iso_option, mut iso_entries) = (None, 0);
         let input: Box<dyn Input + 'a> = if is_tar(job.format) {
             Box::new(Stream::open(job)?)
         } else {
-            let file = job.file()?;
+            let mut file = job.file()?;
             file_size = file.size;
             // Even an LHA file without entries has a mark for its end.
             if file_size == 0 {
                 return Err(damaged(job.format, "the file is empty"));
             }
+            if job.format == ArchiveFormat::Iso {
+                let checked = iso_table::check(&file.file, job.cancel)?;
+                iso_entries = checked.entries;
+                iso_option = match checked.rock_ridge {
+                    RockRidge::Simple => Some(c"joliet"),
+                    RockRidge::SimpleInAll => None,
+                    RockRidge::Missing | RockRidge::Unusual => Some(c"rockridge"),
+                };
+                file.file.rewind()?;
+            }
             Box::new(file)
         };
-        let archive = Archive::open(input, job.format, Mode::Entries { latin1 }, job.cancel)?;
+        let mode = Mode::Entries { latin1, iso_option };
+        let archive = Archive::open(input, job.format, mode, job.cancel)?;
         Ok(Self {
             archive,
             job,
             latin1,
             count: 0,
             file_size,
+            iso_entries,
             repetition: Repetition::default(),
             in_entry: false,
             last_size: None,
@@ -1023,7 +1053,7 @@ impl<'a> Reader<'a> {
     fn check_count(&self) -> Result<(), RustyRarError> {
         // The size of the smallest header, and the most entries.
         let (header, most) = match self.job.format {
-            ArchiveFormat::Iso => (34, 2_000_000),
+            ArchiveFormat::Iso => (34, MAX_ISO_ENTRIES),
             ArchiveFormat::Lha => (22, 2_000_000),
             ArchiveFormat::Cab => (17, 65_535),
             // Each entry of a TAR uses up a part of it.
@@ -1033,6 +1063,11 @@ impl<'a> Reader<'a> {
             let label = self.job.format.label();
             let text = format!("{label} with more than {most} entries");
             return Err(RustyRarError::UnsupportedFormat(text));
+        }
+        // This is only a second look, in case libarchive reads something in another way.
+        if self.job.format == ArchiveFormat::Iso && self.count > self.iso_entries {
+            let message = "the file is damaged, its list of files repeats itself, or has more than one meaning";
+            return Err(damaged(self.job.format, message));
         }
         if self.count > self.file_size / header {
             let message = "the file is damaged, it is too small for its number of entries";
@@ -1206,7 +1241,7 @@ fn prepare_lha() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let cancel = CancelToken::new();
-        let mode = Mode::Entries { latin1: false };
+        let mode = Mode::Entries { latin1: false, iso_option: None };
         // Zeros are an empty archive.
         if let Ok(mut archive) = Archive::open(Box::new(Zeros), ArchiveFormat::Lha, mode, &cancel) {
             let _ = archive.next();
@@ -1334,19 +1369,27 @@ fn single_volume(path: &Path, format: ArchiveFormat) -> Result<VolumeSet, RustyR
     Ok(vol_set)
 }
 
-/// Look for what libarchive would misread. Returns whether this ISO also has a UDF part, which
-/// libarchive does not know. `with_data` is for `cab_table`.
-fn check_file(job: Job<'_>, with_data: bool) -> Result<bool, RustyRarError> {
+/// The parts of an ISO that are not read.
+#[derive(Default)]
+struct Ignored {
+    /// libarchive does not know it.
+    udf: bool,
+    /// See `iso_table`.
+    rock_ridge: bool,
+}
+
+/// Look for what libarchive would misread. `with_data` is for `cab_table`.
+fn check_file(job: Job<'_>, with_data: bool) -> Result<Ignored, RustyRarError> {
     /// The descriptors start here, and each has a sector.
     const FIRST: u64 = 16;
     const SECTOR: usize = 2048;
     match job.format {
         ArchiveFormat::Cab => {
             cab_table::check(job.path, with_data, job.cancel)?;
-            return Ok(false);
+            return Ok(Ignored::default());
         }
         ArchiveFormat::Iso => {}
-        _ => return Ok(false),
+        _ => return Ok(Ignored::default()),
     }
     let mut file = File::open(job.path)?;
     file.seek(SeekFrom::Start(FIRST * SECTOR as u64))?;
@@ -1368,8 +1411,8 @@ fn check_file(job: Job<'_>, with_data: bool) -> Result<bool, RustyRarError> {
             "ISO with only a UDF part; macOS can open this disc image".to_owned(),
         ));
     }
-    iso_table::check(&mut file, job.cancel)?;
-    Ok(has_udf)
+    let checked = iso_table::check(&file, job.cancel)?;
+    Ok(Ignored { udf: has_udf, rock_ridge: checked.rock_ridge == RockRidge::Unusual })
 }
 
 /// The name of the only file in a BZ2 or XZ archive.
@@ -1428,7 +1471,7 @@ pub fn list(
         return listed.finish(&vol_set, format);
     }
     let job = Job { path, format, cancel, progress: None };
-    let has_udf = check_file(job, false)?;
+    let ignored = check_file(job, false)?;
     if is_tar(format) {
         let mut reader = Reader::open(job, false)?;
         while let Some(item) = reader.next()? {
@@ -1440,8 +1483,11 @@ pub fn list(
         }
     }
     let mut listing = listed.finish(&vol_set, format)?;
-    if has_udf {
+    if ignored.udf {
         listing.format_label += " • without its UDF part";
+    }
+    if ignored.rock_ridge {
+        listing.format_label += " • without its Rock Ridge part";
     }
     Ok(listing)
 }
@@ -1491,8 +1537,12 @@ pub fn extract(
     single_volume(path, format)?;
     let job = Job { path, format, cancel: ex.cancel, progress: Some(ex.tracker) };
     let archive_name = path.file_name().unwrap_or_default().to_string_lossy();
-    if check_file(job, true)? {
+    let ignored = check_file(job, true)?;
+    if ignored.udf {
         ex.report(&archive_name, UDF_IGNORED);
+    }
+    if ignored.rock_ridge {
+        ex.report(&archive_name, ROCK_RIDGE_IGNORED);
     }
     let has_extra_data = if is_stream(format) {
         ex.tracker.set_totals(1, 0);
@@ -1767,7 +1817,7 @@ mod tests {
     }
 
     fn open(input: Bytes, cancel: &CancelToken) -> Result<Archive<'_>, RustyRarError> {
-        let mode = Mode::Entries { latin1: false };
+        let mode = Mode::Entries { latin1: false, iso_option: None };
         Archive::open(Box::new(input), ArchiveFormat::TarXz, mode, cancel)
     }
 

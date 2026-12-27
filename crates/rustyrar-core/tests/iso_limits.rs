@@ -11,7 +11,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const BLOCK: usize = 2048;
@@ -183,36 +183,70 @@ fn entries(data: &[u8]) -> Vec<ArchiveEntry> {
 }
 
 const REPEATS: &str = "repeats itself";
+const LABEL: &str = "without its Rock Ridge part";
+
+/// Everything works with this image, but only with the plain names, and it says so.
+fn assert_plain(case: &str, data: &[u8], count: usize) {
+    let tmp = TempDir::new().unwrap();
+    let archive = write(&tmp, data);
+    let path = archive.clone();
+    let listing = soon(&format!("{case}: list"), move || list_archive(&path, None)).unwrap();
+    assert!(listing.format_label.contains(LABEL), "{case}: {}", listing.format_label);
+    assert_eq!(listing.entries.len(), count, "{case}");
+    assert!(listing.entries.iter().all(|entry| entry.link_kind != Some(LinkKind::Symbolic)), "{case}");
+    let path = archive.clone();
+    soon(&format!("{case}: test"), move || test(&path)).unwrap();
+    let dest = tmp.path().join("dest");
+    soon(&format!("{case}: extract"), move || extract(&archive, &dest)).unwrap();
+}
+
+/// A record that libarchive steps over by its length, although it is too short.
+fn short_record() -> Vec<u8> {
+    let mut record = vec![0; 34];
+    (record[0], record[32], record[33]) = (33, 1, 1);
+    record
+}
+
+/// A link whose additions go on at `block`.
+fn link(name: &str, block: u32, len: usize) -> Vec<u8> {
+    record(0, 0, 0, name.as_bytes(), &[mode(LINK), more(block, 0, len)].concat())
+}
 
 #[test]
-fn an_iso_whose_entries_share_a_long_chain_is_refused() {
+fn entries_that_share_a_long_chain_lose_their_additions() {
     let short = b"SL\x0f\x01\0\0\x08xxxxxxxx";
     // The text of all links together would take 600 MB.
     let long = [&b"SL\xfa\x01\x01\x01\xf3"[..], &[b'x'; 243]].concat();
     for (case, text) in [("time", &short[..]), ("memory", &long)] {
         let links = |chain_at| {
-            let entry = |i: u32| {
-                let extra = [mode(LINK), more(chain_at, 0, BLOCK)].concat();
-                record(0, 0, 0, format!("F{i:06}").as_bytes(), &extra)
-            };
-            folder(ROOT, &(0..1000).map(entry).collect::<Vec<_>>())
+            let links: Vec<_> = (0..1000).map(|i| link(&format!("F{i:06}"), chain_at, BLOCK)).collect();
+            folder(ROOT, &links)
         };
         let chain_at = ROOT + (links(0).len() / BLOCK) as u32;
-        let data = image(&links(chain_at), &chain(chain_at, 300, text));
-        assert_refused(case, &data, REPEATS);
+        assert_plain(case, &image(&links(chain_at), &chain(chain_at, 300, text)), 1000);
     }
+    // Also if it is only a little.
+    let root = folder(ROOT, &[link("A", ROOT + 1, 9), link("B", ROOT + 1, 9)]);
+    let mut block = b"SL\x09\x01\0\0\x02to".to_vec();
+    block.resize(BLOCK, 0);
+    assert_plain("little", &image(&root, &block), 2);
+}
+
+/// A block whose additions go on in the same block.
+fn endless(at: u32) -> Vec<u8> {
+    let mut block = more(at, 0, 28);
+    block.resize(BLOCK, 0);
+    block
 }
 
 #[test]
-fn an_iso_whose_chain_does_not_end_is_refused() {
+fn a_chain_that_does_not_end_is_not_followed() {
     let at = ROOT + 1;
-    let to_itself = folder(ROOT, &[record(0, 0, 0, b"L", &[mode(LINK), more(at, 0, 28)].concat())]);
-    let mut block = more(at, 0, 28);
-    block.resize(BLOCK, 0);
-    assert_refused("itself", &image(&to_itself, &block), REPEATS);
+    let to_itself = folder(ROOT, &[link("L", at, 28)]);
+    assert_plain("itself", &image(&to_itself, &endless(at)), 1);
 
     // Two ways in each block make 2 ^ 40 in all.
-    let root = folder(ROOT, &[record(0, 0, 0, b"L", &[mode(LINK), more(at, 0, 56)].concat())]);
+    let root = folder(ROOT, &[link("L", at, 56)]);
     let mut two = Vec::new();
     for i in 0..40 {
         two.extend(more(at + i + 1, 0, 56).repeat(2));
@@ -220,24 +254,122 @@ fn an_iso_whose_chain_does_not_end_is_refused() {
     }
     two.extend(mode(LINK));
     two.resize(41 * BLOCK, 0);
-    assert_refused("two ways", &image(&root, &two), "damaged");
+    assert_plain("two ways", &image(&root, &two), 1);
 }
 
+/// libarchive goes on after such a record, so an endless chain could hide there.
 #[test]
-fn an_iso_whose_folders_share_their_data_is_refused() {
+fn a_record_that_is_too_short_is_refused() {
+    let at = ROOT + 1;
+    for hidden in [link("L", at, 28), record(0, 0, 0, b"A", &mode(FILE))] {
+        let root = folder(ROOT, &[short_record(), hidden]);
+        assert_refused("short", &image(&root, &endless(at)), "wrong length");
+    }
+}
+
+/// With Rock Ridge, a folder is what its mode says. Without, it is what its flag says.
+#[test]
+fn folders_that_share_their_data_are_refused() {
     // The data of the file is before the folders, so libarchive goes back between them.
     let mut kids = vec![record(ROOT - 1, 4, 0, b"A", &mode(FILE))];
     kids.extend((0..5000).map(|i| record(0, 0, 0, format!("{i:06}").as_bytes(), &mode(FILE))));
-    // With the second flag, whether it is a folder is only known from Rock Ridge.
-    for flags in [2, 0] {
+    let build = |flags, kind, first: &[Vec<u8>]| {
         let root = |at| {
             let len = folder(at, &kids).len();
-            let entry = |i: u32| record(at, len, flags, format!("D{i:05}").as_bytes(), &mode(DIR));
-            folder(ROOT, &(0..60).map(entry).collect::<Vec<_>>())
+            let entry = |i: u32| record(at, len, flags, format!("D{i:05}").as_bytes(), &mode(kind));
+            folder(ROOT, &[first, &(0..60).map(entry).collect::<Vec<_>>()].concat())
         };
         let at = ROOT + (root(0).len() / BLOCK) as u32;
-        assert_refused("folders", &image(&root(at), &folder(at, &kids)), REPEATS);
+        image(&root(at), &folder(at, &kids))
+    };
+    // After the end of the additions, libarchive would ignore those of all other entries.
+    let end = record(0, 0, 0, b"0", &[&mode(FILE)[..], b"ST\x04\x01"].concat());
+    assert_refused("both", &build(2, DIR, &[]), REPEATS);
+    assert_refused("only the flag", &build(2, FILE, &[]), REPEATS);
+    assert_refused("the flag, after an end", &build(2, FILE, std::slice::from_ref(&end)), REPEATS);
+    // These are files then.
+    assert_plain("only the mode", &build(0, DIR, &[]), 60);
+    assert_plain("only the mode, after an end", &build(0, DIR, &[end]), 61);
+}
+
+/// The other volume has names in UTF-16, and only its root folder has the start of Rock Ridge.
+#[test]
+fn additions_that_start_in_the_second_volume_are_not_used() {
+    let at = ROOT + 1;
+    let main = blocks(&[record(ROOT, BLOCK, 2, b"\0", &[]), record(ROOT, BLOCK, 2, b"\x01", &[])]);
+    let build = |flags, kind, extra: Vec<u8>, kids: &[u8]| {
+        let own = [
+            record(at, BLOCK, 2, b"\0", &[&START[..], &mode(DIR)].concat()),
+            record(at, BLOCK, 2, b"\x01", &mode(DIR)),
+        ];
+        let extra = [mode(kind), extra].concat();
+        let entries = (0..15u8).map(|i| record(at + 1, kids.len(), flags, &[0, b'A' + i], &extra));
+        let second = blocks(&own.into_iter().chain(entries).collect::<Vec<_>>());
+        let mut image = image(&main, &[&second, kids].concat());
+        // The end of the list of volumes moves by one block, to where the first path table was.
+        let end = image[17 * BLOCK..18 * BLOCK].to_vec();
+        let mut volume = image[16 * BLOCK..17 * BLOCK].to_vec();
+        volume[0] = 2;
+        volume[88..91].copy_from_slice(b"%/E");
+        volume[158..166].copy_from_slice(&both(at));
+        image[17 * BLOCK..18 * BLOCK].copy_from_slice(&volume);
+        image[18 * BLOCK..19 * BLOCK].copy_from_slice(&end);
+        image
+    };
+    let kids = blocks(&(0..40_000).map(|i| record(0, 0, 0, &u32::to_be_bytes(i), &[])).collect::<Vec<_>>());
+    assert_refused("folders", &build(2, FILE, Vec::new(), &kids[..400 * BLOCK]), REPEATS);
+    // They are never followed, and without a start in the main volume nothing is missing.
+    let data = build(0, LINK, more(at + 1, 0, 28), &endless(at + 1));
+    let names: Vec<_> = entries(&data).into_iter().map(|entry| entry.path).collect();
+    assert_eq!(names.concat(), "ABCDEFGHIJKLMNO");
+}
+
+/// Each of these makes libarchive read the rest in another way than the simple form.
+#[test]
+fn unusual_additions_are_not_used() {
+    let file = |extra: &[u8]| vec![record(0, 0, 0, b"A", extra)];
+    let with_mode = |extra: &[u8]| file(&[&mode(FILE)[..], extra].concat());
+    let at = ROOT + 1;
+    for (case, entries) in [
+        ("none", file(&[])),
+        ("end", with_mode(b"ST\x04\x01")),
+        ("second start", with_mode(&START)),
+        ("rest", with_mode(b"xxxx")),
+        ("too long", with_mode(b"NM\x40\x01\0abc")),
+        ("wrong mode", file(&mode(DIR))),
+        ("over the end of a block", with_mode(&more(at, 2040, 28))),
+        ("empty", with_mode(&more(at, 0, 0))),
+        ("behind the file", with_mode(&more(1 << 20, 0, 28))),
+        ("behind any file", with_mode(&more(u32::MAX, 0, BLOCK))),
+        ("overlap", [with_mode(&more(at, 0, 28)), vec![record(0, 0, 0, b"B", &more(at, 9, 9))]].concat()),
+    ] {
+        let count = entries.len();
+        let block = b"NM\x09\x01\0long".repeat(BLOCK / 9 + 1);
+        assert_plain(case, &image(&folder(ROOT, &entries), &block[..BLOCK]), count);
     }
+}
+
+/// libarchive goes through all folders above each entry.
+#[test]
+fn folders_that_are_too_deep_are_refused() {
+    let build = |count: u32| {
+        let kids = |at: u32| match at - ROOT {
+            i if i < count => vec![record(at + 1, BLOCK, 2, b"D", &mode(DIR))],
+            _ => Vec::new(),
+        };
+        let mut all = (ROOT..=ROOT + count).map(|at| folder(at, &kids(at)));
+        image(&all.next().unwrap(), &all.collect::<Vec<_>>().concat())
+    };
+    assert_eq!(entries(&build(400)).len(), 400);
+    assert_refused("deep", &build(450), "too deep");
+}
+
+#[test]
+fn volumes_with_different_blocks_are_refused() {
+    let mut data = image(&folder(ROOT, &[]), &[]);
+    data.copy_within(16 * BLOCK..18 * BLOCK, 17 * BLOCK);
+    data[17 * BLOCK + 128..17 * BLOCK + 132].copy_from_slice(&both_short(512));
+    assert_refused("sizes", &data, "different sizes");
 }
 
 #[test]
@@ -256,21 +388,184 @@ fn an_iso_with_a_very_long_name_for_many_files_is_refused() {
     }
 }
 
-/// A shared chain is no problem as long as it is not used too often.
-#[test]
-fn an_iso_can_share_a_little() {
-    let text = b"SL\x09\x01\0\0\x02to";
-    let entry = |i: u32| {
-        let extra = [mode(LINK), more(ROOT + 2, 0, text.len())].concat();
-        record(0, 0, 0, format!("F{i:02}").as_bytes(), &extra)
+/// Simple random numbers, always the same ones.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, end: u32) -> u32 {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 33) % u64::from(end)) as u32
+    }
+
+    fn pick<T: Clone>(&mut self, from: &[T]) -> T {
+        from[self.below(from.len() as u32) as usize].clone()
+    }
+
+    /// Whether something with this chance, of 1000, happens.
+    fn chance(&mut self, of_1000: u32) -> bool {
+        self.below(1000) < of_1000
+    }
+}
+
+const FOLDERS: u32 = 8;
+const AREAS: u32 = 8;
+
+/// An image with all kinds of entries and additions, of which `odd` in 1000 are unusual.
+fn random_image(random: &mut Random, odd: u32) -> Vec<u8> {
+    let first_area = ROOT + FOLDERS;
+    let mut next_area = 0;
+    let mut place = |random: &mut Random| {
+        if random.chance(odd) {
+            let start = random.pick(&[0, 9, 28, 56, 2020, 2040, 5000]);
+            let len = random.pick(&[0, 9, 28, 64, 256, BLOCK]);
+            return more(ROOT + random.below(FOLDERS + AREAS + 2), start, len);
+        }
+        // Each has its own part.
+        next_area += 1;
+        let at = next_area % (AREAS * 8);
+        more(first_area + at / 8, at % 8 * 256, 256)
     };
-    let root = folder(ROOT, &(0..20).map(entry).collect::<Vec<_>>());
-    assert_eq!(root.len(), 2 * BLOCK);
-    let mut block = text.to_vec();
-    block.resize(BLOCK, 0);
-    let entries = entries(&image(&root, &block));
-    let links = entries.iter().filter(|entry| entry.link_target.as_deref() == Some("to")).count();
-    assert_eq!((entries.len(), links), (20, 20));
+    let mut additions = |random: &mut Random, is_dir: bool| {
+        let is_dir = is_dir != random.chance(odd);
+        let mut all = mode(if is_dir { DIR } else { random.pick(&[FILE, LINK]) });
+        for _ in 0..random.below(3) {
+            all.extend(match random.below(4) {
+                0 => b"SL\x09\x01\0\0\x02to".to_vec(),
+                1 => b"TF\x05\x01\0".to_vec(),
+                _ => format!("NM\x09\x01\0{:04}", random.below(10_000)).into_bytes(),
+            });
+        }
+        if random.chance(odd) {
+            let number = both(ROOT + random.below(FOLDERS));
+            all.extend(match random.below(9) {
+                0 => b"ST\x04\x01".to_vec(),
+                1 => START.to_vec(),
+                2 => [&b"CL\x0c\x01"[..], &number].concat(),
+                3 => b"RE\x04\x01".to_vec(),
+                4 => [&b"PL\x0c\x01"[..], &number].concat(),
+                5 => b"NM\x05\x01\x02".to_vec(),
+                6 => b"\0\0".to_vec(),
+                7 => b"NM\xf0\x01\0a".to_vec(),
+                _ => mode(random.pick(&[DIR, FILE, LINK, 0])),
+            });
+        }
+        if random.chance(200) {
+            all.extend(place(random));
+        }
+        all
+    };
+    let mut parts = Vec::new();
+    let mut next_folder = 1;
+    for i in 0..FOLDERS {
+        // Otherwise nothing would lead to it.
+        next_folder = next_folder.max(i + 1);
+        let mut entries = Vec::new();
+        for j in 0..random.below(12) {
+            if random.chance(odd / 30) {
+                entries.push(short_record());
+            }
+            let is_shared = random.chance(odd / 2);
+            let leads_on = is_shared || next_folder < FOLDERS && random.chance(300);
+            let to = match leads_on {
+                true if is_shared => ROOT + random.below(FOLDERS),
+                true => {
+                    next_folder += 1;
+                    ROOT + next_folder - 1
+                }
+                false => ROOT - 1,
+            };
+            let flags = match random.chance(odd / 4) {
+                true => random.pick(&[0, 0, 2, 2, 2, 0x80, 0x82]),
+                false => u8::from(leads_on) * 2,
+            };
+            let size = if leads_on { BLOCK * (1 + usize::from(random.chance(odd))) } else { 0 };
+            let name = match random.chance(odd) {
+                true => random.pick(&[&b"\0"[..], b"\x01", b"RR_MOVED", b"\0A\0B", b"x;1"]).to_vec(),
+                false => format!("N{j}").into_bytes(),
+            };
+            let mut entry = record(to, size, flags, &name, &additions(random, leads_on));
+            if random.chance(odd / 30) {
+                entry[0] = entry[0].wrapping_add(random.pick(&[1, 2, 250, 255]));
+            }
+            if random.chance(odd / 30) {
+                entry[32] = random.pick(&[0, 1, 5, 200]);
+            }
+            entries.push(entry);
+        }
+        let mut data = folder(ROOT + i, &entries);
+        if i == 0 && random.chance(odd / 2) {
+            // Without the start.
+            data[34] = b'X';
+        }
+        if i == 0 && random.chance(300) {
+            // Without its mode, so that libarchive prefers the second volume.
+            data[41..43].copy_from_slice(b"ER");
+        }
+        data.resize(BLOCK, 0);
+        parts.push(data);
+    }
+    for i in 0..AREAS {
+        let mut block = Vec::new();
+        for j in 0..8 {
+            let mut area = format!("NM\x09\x01\0{i}{j:03}").into_bytes();
+            if random.chance(odd) {
+                area.extend(more(first_area + random.below(AREAS), random.below(8) * 256, 256));
+            }
+            if random.chance(odd) {
+                area.extend(random.pick(&[&b"ST\x04\x01"[..], &START, &mode(DIR), &mode(FILE), b"??"]));
+            }
+            area.resize(256, 0);
+            assert_eq!(block.len(), j * 256, "{i}");
+            block.extend(area);
+        }
+        parts.push(block);
+    }
+    let mut data = image(&parts[0], &parts[1..].concat());
+    if random.chance(300) {
+        let end = data[17 * BLOCK..18 * BLOCK].to_vec();
+        let mut volume = data[16 * BLOCK..17 * BLOCK].to_vec();
+        volume[0] = 2;
+        volume[88..91].copy_from_slice(b"%/E");
+        volume[158..166].copy_from_slice(&both(ROOT + random.below(3)));
+        data[17 * BLOCK..18 * BLOCK].copy_from_slice(&volume);
+        data[18 * BLOCK..19 * BLOCK].copy_from_slice(&end);
+    }
+    data
+}
+
+/// libarchive never finds more than the check before it, and never takes long. `ISO_ROUNDS` sets
+/// another number of images.
+#[test]
+fn libarchive_reads_random_images_like_the_check() {
+    let rounds = std::env::var("ISO_ROUNDS").map_or(1000, |rounds| rounds.parse().unwrap());
+    let work = move || {
+        let tmp = TempDir::new().unwrap();
+        // With Rock Ridge, without it, refused by the check, and by libarchive.
+        let mut counts = [0; 4];
+        for round in 0..rounds {
+            let mut random = Random(round);
+            let odd = random.pick(&[0, 2, 10, 50, 300]);
+            let archive = write(&tmp, &random_image(&mut random, odd));
+            let start = Instant::now();
+            let result = list_archive(&archive, None);
+            assert!(start.elapsed() < Duration::from_secs(2), "round {round} takes too long");
+            let kind = match result {
+                Ok(listing) => usize::from(listing.format_label.contains(LABEL)),
+                Err(error) => {
+                    let error = error.to_string();
+                    assert!(!error.contains("more than one meaning"), "round {round}");
+                    2 + usize::from(!["repeats", "wrong length", "several parts"].iter().any(|text| error.contains(text)))
+                }
+            };
+            counts[kind] += 1;
+        }
+        counts
+    };
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || sender.send(work()));
+    let counts = receiver.recv_timeout(Duration::from_secs(120)).expect("one round does not end");
+    println!("{counts:?}");
+    assert!(counts.iter().all(|count| *count > rounds / 50), "{counts:?}");
 }
 
 /// Images of common programs, with long names, many links and deep folders.
@@ -308,9 +603,15 @@ fn ordinary_iso_files_are_not_refused() {
         }
         let output = command.output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        let entries = list_archive(&archive, None).unwrap_or_else(|e| panic!("{options:?}: {e}")).entries;
+        let listing = list_archive(&archive, None).unwrap_or_else(|e| panic!("{options:?}: {e}"));
+        assert!(!listing.format_label.contains(LABEL), "{options:?}");
+        let entries = listing.entries;
         let links = entries.iter().filter(|e| e.link_kind == Some(LinkKind::Symbolic));
         assert_eq!((entries.len(), links.count()), (12 + 1 + 1 + 3000, 1500), "{options:?}");
+        // Without `-joliet`, `hdiutil` writes no long names.
+        let has_names = is_tar || options.contains(&"-joliet");
+        let is_long = |e: &ArchiveEntry| e.path.starts_with("folder 0/") || e.path.contains(" a long name");
+        assert_eq!(entries.iter().filter(|e| is_long(e)).count() > 3000, has_names, "{options:?}");
         if is_tar {
             let target = format!("{long}/{long}/7");
             assert!(entries.iter().any(|e| e.link_target.as_ref() == Some(&target)));
