@@ -134,7 +134,7 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
     func testCommandsAndMenus() async throws {
         let holiday = holiday, listing = listing(holiday)
         try await open { listing }
-        let menu = makeMainMenu()
+        let menu = makeMainMenu(recent: RecentMenu { [] })
         func all(_ menu: NSMenu) -> [NSMenuItem] { menu.items.flatMap { [$0] + ($0.submenu.map(all) ?? []) } }
         func item(_ action: Selector) throws -> NSMenuItem { try XCTUnwrap(all(menu).first { $0.action == action }, "\(action)") }
         // Everything in the toolbar is in the menu bar too.
@@ -145,7 +145,7 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
                        #selector(ArchiveWindowController.find(_:))] {
             XCTAssertTrue(controller.validateMenuItem(try item(action)))
         }
-        XCTAssertEqual(try item(#selector(ArchiveWindowController.extractToFolder(_:))).title, "To \"holiday/\"")
+        XCTAssertEqual(try item(#selector(ArchiveWindowController.extractToFolder(_:))).title, "Extract to \"holiday/\"")
         XCTAssertFalse(controller.validateMenuItem(try item(#selector(ArchiveWindowController.goBack(_:)))))
         XCTAssertFalse(controller.validateMenuItem(try item(#selector(ArchiveWindowController.openSelected(_:)))))
         let keys = all(menu).filter { !$0.keyEquivalent.isEmpty }
@@ -157,6 +157,80 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
         try await settle()
         XCTAssertFalse(controller.validateMenuItem(try item(#selector(ArchiveWindowController.extractHere(_:)))))
         XCTAssertEqual(toolbar.items.first { $0.itemIdentifier.rawValue == "test" }?.isEnabled, false)
+    }
+
+    /// The menu bar asks the archive window also while its sheet is in front.
+    func testNothingCanBeDoneBehindASheet() async throws {
+        let holiday = holiday, listing = listing(holiday)
+        try await open { listing }
+        list.selectRowIndexes([try XCTUnwrap(rows.firstIndex(of: "notes.txt"))], byExtendingSelection: false)
+        try await settle()
+        let actions = [#selector(ArchiveWindowController.extractHere(_:)), #selector(ArchiveWindowController.extractToOther(_:)),
+                       #selector(ArchiveWindowController.testArchive(_:)), #selector(ArchiveWindowController.addToArchive(_:)),
+                       #selector(ArchiveWindowController.find(_:)), #selector(ArchiveWindowController.loadAgain(_:)),
+                       #selector(ArchiveWindowController.openSelected(_:)), #selector(ArchiveWindowController.toggleColumn(_:))]
+        func buttons() -> [Bool] { (controller.window?.toolbar?.items ?? []).filter { ["extract", "add", "test"].contains($0.itemIdentifier.rawValue) }.map(\.isEnabled) }
+        for action in actions { XCTAssertTrue(controller.canDo(action), "\(action)") }
+        XCTAssertEqual(buttons(), [true, true, true])
+        controller.windowWillBeginSheet(Notification(name: NSWindow.willBeginSheetNotification))
+        for action in actions { XCTAssertFalse(controller.canDo(action), "\(action)") }
+        XCTAssertEqual(buttons(), [false, false, false])
+        controller.windowDidEndSheet(Notification(name: NSWindow.didEndSheetNotification))
+        for action in actions { XCTAssertTrue(controller.canDo(action), "\(action)") }
+        XCTAssertEqual(buttons(), [true, true, true])
+    }
+
+    func testTheContextMenuOnlyHasWhatCanBeDone() async throws {
+        let holiday = holiday, listing = listing(holiday)
+        try await open { listing }
+        let menu = try XCTUnwrap(list.menu)
+        func titles() -> [String] {
+            menu.delegate?.menuNeedsUpdate?(menu)
+            menu.items.forEach { if !$0.isSeparatorItem { _ = controller.validateMenuItem($0) } }
+            return menu.items.filter { !$0.isHidden }.map { $0.isSeparatorItem ? "-" : $0.title }
+        }
+        let extract = ["Extract Here", "Extract to \"holiday/\"", "Extract Files…"]
+        list.selectRowIndexes([try XCTUnwrap(rows.firstIndex(of: "notes.txt"))], byExtendingSelection: false)
+        XCTAssertEqual(titles(), ["Open", "Quick Look", "-"] + extract)
+        list.selectRowIndexes([0], byExtendingSelection: false)
+        XCTAssertEqual(titles(), ["Open", "-"] + extract)
+        list.selectRowIndexes([0, 1], byExtendingSelection: false)
+        XCTAssertEqual(titles(), extract)
+        // Folders can still be looked into when the archive is gone.
+        unlink(archive.exactPath)
+        while controller.browser.trouble == nil { try await Task.sleep(for: .milliseconds(5)) }
+        list.selectRowIndexes([0], byExtendingSelection: false)
+        XCTAssertEqual(titles(), ["Open"])
+    }
+
+    /// With the keyboard alone, and also for a message that came later.
+    func testTabReachesTheButtonsOfAMessage() async throws {
+        let holiday = holiday, listing = listing(holiday)
+        try await open { listing }
+        let window = try XCTUnwrap(controller.window)
+        XCTAssertTrue(window.initialFirstResponder === list)
+        XCTAssertTrue(window.autorecalculatesKeyViewLoop)
+        controller.browser.message = "short"
+        try await settle()
+        window.recalculateKeyViewLoop()
+        XCTAssertNotNil(list.nextKeyView)
+    }
+
+    func testEachControlHasALabel() async throws {
+        let holiday = holiday, listing = listing(holiday)
+        try await open { listing }
+        controller.browser.message = "short"
+        controller.browser.showsCopyNote = true
+        try await settle()
+        let window = try XCTUnwrap(controller.window)
+        _ = try checkedControls(in: window, atLeast: 2)
+        // The buttons of the toolbar are not in the content.
+        for item in window.toolbar?.items ?? [] where item.itemIdentifier != .flexibleSpace { XCTAssertFalse(item.label.isEmpty) }
+        XCTAssertEqual(list.accessibilityLabel(), "Contents of the archive")
+        let welcome = WelcomeWindow(open: {}, drop: { _ in }).makeWindow()
+        welcome.setContentSize(welcome.contentView!.fittingSize)
+        welcome.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertEqual(try checkedControls(in: welcome, atLeast: 1).first?.label, "Open…")
     }
 
     func testColumnsAreRemembered() async throws {
@@ -362,7 +436,7 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
     func testExtractFilesNeedsAnArchive() async throws {
         let holiday = holiday, listing = listing(holiday)
         try await open { listing }
-        XCTAssertEqual(extractItems().map(\.title), ["Here", "To New Folder", "Extract Files…"])
+        XCTAssertEqual(extractItems().map(\.title), ["Extract Here", "Extract to New Folder", "Extract Files…"])
         controller.window?.close()
         controller.extractToOther(nil)
         try await settle()
@@ -373,23 +447,8 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
 
     /// Only with RUSTYRAR_PICTURES, the folder for them. Nothing gets on the screen.
     func testPictures() async throws {
-        guard let target = ProcessInfo.processInfo.environment["RUSTYRAR_PICTURES"] else { throw XCTSkip("no folder for pictures") }
-        func save(_ window: NSWindow, _ name: String, dark: Bool = false) throws {
-            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-            window.layoutIfNeeded()
-            let view = try XCTUnwrap(window.contentView?.superview ?? window.contentView)
-            view.layoutSubtreeIfNeeded()
-            let image = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-            view.effectiveAppearance.performAsCurrentDrawingAppearance {
-                NSGraphicsContext.saveGraphicsState()
-                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: image)
-                NSColor.windowBackgroundColor.setFill()
-                view.bounds.fill()
-                NSGraphicsContext.restoreGraphicsState()
-            }
-            view.cacheDisplay(in: view.bounds, to: image)
-            try XCTUnwrap(image.representation(using: .png, properties: [:])).write(to: URL(exactPath: target).appending(exactName: name + ".png"))
-        }
+        _ = try pictureFolder()
+        func save(_ window: NSWindow, _ name: String) async throws { try await savePictures(of: window, name) { for _ in 1...10 { try await Task.sleep(for: .milliseconds(20)); window.displayIfNeeded() } } }
         var listing = listing(holiday)
         listing.unsafeEntries = ["../../x"]
         let long = "Photos/A folder with a long name/Another folder with a long name/"
@@ -402,27 +461,55 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
         list.expandItem(list.item(atRow: 0))
         list.selectRowIndexes([3], byExtendingSelection: false)
         try await settle()
-        try save(window, "list-light")
-        try save(window, "list-dark", dark: true)
+        try await save(window, "list")
         controller.browser.search("o")
         try await settle()
         list.tableColumn(withIdentifier: .init("name"))?.width = 200
-        try save(window, "narrow")
+        try await save(window, "narrow")
         list.tableColumn(withIdentifier: .init("name"))?.width = 340
         controller.browser.message = "\"notes.txt\" could not be extracted.\nThe archive is damaged."
         controller.browser.showsCopyNote = true
         unlink(archive.exactPath)
         while controller.browser.trouble == nil { try await Task.sleep(for: .milliseconds(5)) }
         try await settle()
-        try save(window, "search-and-notices")
+        try await save(window, "search-and-notices")
         window.close()
         try await open { throw EngineError(code: "damaged", message: "zip archive error: invalid Zip archive") }
-        try save(try XCTUnwrap(controller.window), "failed")
+        try await save(try XCTUnwrap(controller.window), "failed")
         controller.window?.close()
-        try await open { throw EngineError(code: "damaged", message: "") }
+        try Data().write(to: archive)
+        let empty = self.listing([]), full = self.listing(holiday)
+        try await open { empty }
+        try await save(try XCTUnwrap(controller.window), "empty")
+        controller.window?.close()
+        try await open { full }
+        let other = try XCTUnwrap(controller.window)
+        controller.browser.search("nowhere")
+        try await settle()
+        try await save(other, "nothing-found")
+        controller.browser.search("")
+        try await settle()
+        try XCTUnwrap(other.contentView?.subviews.last).isHidden = false
+        try await save(other, "drop")
+
+        // Without a window of the app, as it would ask for the password on the screen.
+        for (name, code) in [("reading", ""), ("locked", "password_required")] {
+            let browser = ArchiveBrowser(archive: archive, engine: ListEngine { throw EngineError(code: code, message: "") }, temporary: TemporaryFolders(in: folder),
+                                         order: .init(), askPassword: { _ in nil }, confirmLarge: { _ in false }, openFile: { _ in false })
+            if name == "locked" {
+                browser.load()
+                while browser.state == .reading { try await Task.sleep(for: .milliseconds(5)) }
+                XCTAssertEqual(browser.state, .locked)
+            }
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 200), styleMask: [.titled], backing: .buffered, defer: true)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: ArchiveStateView(browser: browser).frame(width: 500, height: 200))
+            try await save(window, name)
+            window.close()
+        }
+
         let welcome = WelcomeWindow(open: {}, drop: { _ in }).makeWindow()
         welcome.setContentSize(welcome.contentView!.fittingSize)
-        try save(welcome, "welcome")
-        try save(welcome, "welcome-dark", dark: true)
+        try await save(welcome, "welcome")
     }
 }

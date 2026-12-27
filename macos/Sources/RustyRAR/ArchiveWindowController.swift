@@ -9,14 +9,17 @@ import SwiftUI
     private let queue: JobQueue
     private let drop: ([URL], NSWindow) -> Void
     private let add: (NSWindow) -> Void
+    /// For Open Recent.
+    private let remember: (URL) -> Void
     private let engine = RustEngine()
     private let temporary = TemporaryFolders()
     private var controllers: [String: ArchiveWindowController] = [:]
 
-    init(queue: JobQueue, drop: @escaping ([URL], NSWindow) -> Void, add: @escaping (NSWindow) -> Void) {
+    init(queue: JobQueue, drop: @escaping ([URL], NSWindow) -> Void, add: @escaping (NSWindow) -> Void, remember: @escaping (URL) -> Void) {
         self.queue = queue
         self.drop = drop
         self.add = add
+        self.remember = remember
         for name in [NSWorkspace.didUnmountNotification, NSWorkspace.didMountNotification] {
             NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(disksChanged), name: name, object: nil)
         }
@@ -28,6 +31,7 @@ import SwiftUI
     func open(_ archives: [URL]) async {
         for archive in archives {
             let identity = await fileIdentity(archive)
+            if await RecentArchives.isKept(archive) { remember(archive) }
             if let known = controllers[identity] {
                 if let window = known.window { Front.open(window) }
                 known.browser.look()
@@ -71,6 +75,9 @@ import SwiftUI
     private let selected = SelectedCount()
     private var watching: AnyCancellable?
     private var hasNews = false
+    /// Also an open panel.
+    private var hasSheet = false
+    private lazy var contextMenu = makeContextMenu()
     private lazy var navigation = makeNavigation()
     private lazy var extract = makeExtract()
     private lazy var search = makeSearch()
@@ -109,14 +116,16 @@ import SwiftUI
         toolbar.delegate = self
         toolbar.displayMode = .iconOnly
         window.toolbar = toolbar
-        window.contentView = FileDropView(makeContent()) { [unowned window] in drop($0, window) }
+        window.contentView = FileDropView(makeContent(), showsTarget: true) { [unowned window] in drop($0, window) }
         window.initialFirstResponder = list.view
+        // So that Tab also reaches the buttons of messages that come later.
+        window.autorecalculatesKeyViewLoop = true
 
         list.view.target = self
         list.view.doubleAction = #selector(doubleClicked)
         list.view.onOpen = { [weak self] in self?.openSelected(nil) }
         list.view.onPreview = { [weak self] in self?.togglePreview(nil) }
-        list.view.menu = makeContextMenu()
+        list.view.menu = contextMenu
         list.onSelect = { [weak self] in
             guard let self else { return }
             selected.value = list.selectedCount
@@ -208,6 +217,16 @@ import SwiftUI
 
     func windowDidBecomeKey(_ notification: Notification) { browser.look() }
 
+    func windowWillBeginSheet(_ notification: Notification) {
+        hasSheet = true
+        updateButtons()
+    }
+
+    func windowDidEndSheet(_ notification: Notification) {
+        hasSheet = false
+        updateButtons()
+    }
+
     func windowDidEndLiveResize(_ notification: Notification) {
         guard let size = window?.contentView?.frame.size else { return }
         list.save { $0.windowSize = size }
@@ -248,6 +267,8 @@ import SwiftUI
 
     /// The one place that knows what can be done now, for the menu bar, the toolbar and the context menu.
     func canDo(_ action: Selector?) -> Bool {
+        // A sheet is about what the window shows now, so it comes first.
+        if hasSheet { return false }
         switch action {
         case #selector(goBack(_:)): return browser.canGoBack
         case #selector(goForward(_:)): return browser.canGoForward
@@ -257,8 +278,7 @@ import SwiftUI
         case #selector(extractHere(_:)), #selector(extractToFolder(_:)), #selector(extractToOther(_:)), #selector(testArchive(_:)):
             return browser.isUsable
         case #selector(find(_:)): return browser.state == .open
-        // A sheet is about what the list shows.
-        case #selector(loadAgain(_:)): return browser.state != .reading && window?.attachedSheet == nil
+        case #selector(loadAgain(_:)): return browser.state != .reading
         case #selector(toggleColumn(_:)), #selector(addToArchive(_:)): return true
         default: return true
         }
@@ -266,7 +286,7 @@ import SwiftUI
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(extractToFolder(_:)) {
-            item.title = fill(L("To \"%@/\""), displayName(browser.folderName))
+            item.title = fill(L("Extract to \"%@/\""), displayName(browser.folderName))
         } else if item.action == #selector(togglePreview(_:)) {
             item.title = isPreviewOpen ? L("Close Quick Look") : L("Quick Look")
         } else if item.action == #selector(toggleColumn(_:)), let key = (item.representedObject as? String).flatMap(SortKey.init) {
@@ -384,8 +404,8 @@ import SwiftUI
         case "navigation": return navigation
         case "extract": return extract
         case "search": return search
-        case "add": return button(id, L("Add"), "plus", L("Start a new archive"), #selector(addToArchive(_:)))
-        case "test": return button(id, L("Test"), "checkmark.seal", L("Test the archive"), #selector(testArchive(_:)))
+        case "add": return button(id, L("New Archive"), "plus", L("Choose files and put them into a new archive"), #selector(addToArchive(_:)))
+        case "test": return button(id, L("Test"), "checkmark.seal", L("Check the archive for damage"), #selector(testArchive(_:)))
         default: return nil
         }
     }
@@ -415,8 +435,8 @@ import SwiftUI
         group.controlRepresentation = .expanded
         group.autovalidates = false
         group.subitems.forEach { $0.autovalidates = false }
-        group.subitems[0].toolTip = L("Back")
-        group.subitems[1].toolTip = L("Forward")
+        group.subitems[0].toolTip = L("Show the folder before")
+        group.subitems[1].toolTip = L("Show the next folder")
         return group
     }
 
@@ -447,6 +467,13 @@ import SwiftUI
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === contextMenu {
+            // It only has what can be done with the row, and the separator only between two groups.
+            for item in menu.items where !item.isSeparatorItem { item.isHidden = !canDo(item.action) }
+            let groups = menu.items.split(whereSeparator: \.isSeparatorItem).filter { $0.contains { !$0.isHidden } }
+            menu.items.filter(\.isSeparatorItem).forEach { $0.isHidden = groups.count < 2 }
+            return
+        }
         let count = list.selectedCount
         menu.item(withTag: 1)?.title = count == 0 ? L("Everything") : count == 1 ? L("1 Selected Item") : fill(L("%@ Selected Items"), count.formatted())
     }
@@ -472,11 +499,9 @@ import SwiftUI
     private func makeContextMenu() -> NSMenu {
         let menu = NSMenu()
         menu.items = [NSMenuItem(title: L("Open"), action: #selector(openSelected(_:)), keyEquivalent: ""),
-                      NSMenuItem(title: L("Quick Look"), action: #selector(togglePreview(_:)), keyEquivalent: "")]
-        menu.items.forEach { $0.target = self }
-        let extract = NSMenuItem(title: L("Extract"), action: nil, keyEquivalent: "")
-        extract.submenu = makeExtractMenu()
-        menu.items += [.separator(), extract]
+                      NSMenuItem(title: L("Quick Look"), action: #selector(togglePreview(_:)), keyEquivalent: ""), .separator()] + extractItems()
+        menu.items.forEach { if $0.action != nil { $0.target = self } }
+        menu.delegate = self
         return menu
     }
 }
@@ -537,10 +562,11 @@ struct ArchiveNotices: View {
     private func notice(_ symbol: String, _ text: String, @ViewBuilder button: () -> some View) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Image(systemName: symbol).foregroundColor(.secondary).accessibilityHidden(true)
+                Image(systemName: symbol).foregroundColor(.secondary).frame(width: 16).accessibilityHidden(true)
                 Text(verbatim: text).font(.callout).lineLimit(4).truncationMode(.middle).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
-                button().controlSize(.small)
+                // There can be several with the same title.
+                button().controlSize(.small).accessibilityHint(text)
             }
             .padding(.horizontal, 12).padding(.vertical, 6)
             Divider()
@@ -603,8 +629,7 @@ struct ArchiveStatus: View {
                 if let activity = browser.activities.last {
                     Text(verbatim: fill(L("Extracting \"%@\""), activity.name)).lineLimit(1).truncationMode(.middle).frame(maxWidth: 220, alignment: .trailing)
                     bar(activity).frame(width: 90).accessibilityLabel(fill(L("Extracting \"%@\""), activity.name))
-                    Button { browser.stopCopies() } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.borderless).help(L("Cancel")).accessibilityLabel(L("Cancel"))
+                    CancelButton(label: L("Cancel")) { browser.stopCopies() }
                 }
             }
             .font(.callout).foregroundColor(.secondary)

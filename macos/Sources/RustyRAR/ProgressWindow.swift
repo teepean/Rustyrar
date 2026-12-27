@@ -33,7 +33,7 @@ import SwiftUI
 
     private func makeWindow() -> NSWindow {
         let window = EscapeWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: true)
-        window.title = "RustyRAR"
+        window.title = L("Progress")
         window.isReleasedWhenClosed = false
         window.contentViewController = NSHostingController(rootView: ProgressContent(model: model) { [weak self] in
             self?.window.performClose(nil)
@@ -47,11 +47,12 @@ import SwiftUI
     private func update() {
         hasNews = false
         let wasEmpty = model.session.isEmpty
-        let before = model.session.ending
+        let needsTime = NSWorkspace.shared.isVoiceOverEnabled || NSWorkspace.shared.isSwitchControlEnabled
+        let before = model.session.ending?.slowly(needsTime)
         model.update(queue.jobs)
         guard !model.session.isEmpty else { return }
 
-        let ending = model.session.ending
+        let ending = model.session.ending?.slowly(needsTime)
         window.standardWindowButton(.closeButton)?.isEnabled = ending != nil
         if let stopping, ending != nil || model.session.current?.id != stopping.job { stopping.task.cancel() }
         if wasEmpty { Front.show(window, needsAnswer: false) }
@@ -123,7 +124,7 @@ private final class EscapeWindow: NSWindow {
     override func cancelOperation(_ sender: Any?) { onEscape() }
 }
 
-@MainActor private final class ProgressModel: ObservableObject {
+@MainActor final class ProgressModel: ObservableObject {
     @Published private(set) var session = ProgressSession()
     @Published private var cancelling: Job.ID?
     private(set) var rate = ProgressRate()
@@ -194,7 +195,7 @@ private final class EscapeWindow: NSWindow {
     if !files.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(files) }
 }
 
-private struct ProgressContent: View {
+struct ProgressContent: View {
     @ObservedObject var model: ProgressModel
     let close: () -> Void
 
@@ -270,10 +271,7 @@ private struct ProgressContent: View {
                     HStack {
                         Text(verbatim: job.work.title).lineLimit(1).truncationMode(.middle)
                         Spacer()
-                        Button { model.cancel(job) } label: { Image(systemName: "xmark.circle.fill") }
-                            .buttonStyle(.borderless)
-                            .help(L("Cancel"))
-                            .accessibilityLabel(fill(L("Cancel \"%@\""), job.work.name))
+                        CancelButton(label: fill(L("Cancel \"%@\""), job.work.name)) { model.cancel(job) }
                     }
                 }
             }

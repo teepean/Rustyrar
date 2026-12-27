@@ -87,11 +87,22 @@ combine RustyRARFinderSync "$APPEX/Contents/MacOS/RustyRARFinderSync"
 sed "s/__VERSION__/$VERSION/g" "$MACOS_DIR/App/Info.plist" > "$APP/Contents/Info.plist"
 sed "s/__VERSION__/$VERSION/g" "$MACOS_DIR/FinderSync/Info.plist" > "$APPEX/Contents/Info.plist"
 
-ICONS="$REPO_ROOT/desktop/src-tauri/icons"
-mkdir "$WORK/RustyRAR.iconset"
-cp "$ICONS/128x128.png" "$WORK/RustyRAR.iconset/icon_128x128.png"
-iconutil -c icns "$WORK/RustyRAR.iconset" -o "$APP/Contents/Resources/RustyRAR.icns"
-cp "$ICONS/32x32.png" "$APPEX/Contents/Resources/MenuIcon.png"
+if [[ -f "$MACOS_DIR/App/RustyRAR.icns" ]]; then
+  cp "$MACOS_DIR/App/RustyRAR.icns" "$APP/Contents/Resources/RustyRAR.icns"
+else
+  # The old logo, in the only size that suits.
+  mkdir "$WORK/RustyRAR.iconset"
+  cp "$REPO_ROOT/desktop/src-tauri/icons/128x128.png" "$WORK/RustyRAR.iconset/icon_128x128.png"
+  iconutil -c icns "$WORK/RustyRAR.iconset" -o "$APP/Contents/Resources/RustyRAR.icns"
+fi
+cp "$MACOS_DIR/FinderSync/MenuIcon.png" "$APPEX/Contents/Resources/MenuIcon.png"
+
+# The app and its extension each look for texts in their own Resources.
+/usr/bin/python3 -I "$REPO_ROOT/scripts/export-strings.py" --check > "$WORK/languages" || { cat "$WORK/languages" >&2; exit 1; }
+for language in "$MACOS_DIR/Resources/"*.lproj; do
+  cp -R "$language" "$APP/Contents/Resources/"
+  cp -R "$language" "$APPEX/Contents/Resources/"
+done
 
 # From the inside out, as the signature of the app covers the extension.
 codesign --force --sign - --entitlements "$MACOS_DIR/FinderSync/FinderSync.entitlements" "$APPEX"

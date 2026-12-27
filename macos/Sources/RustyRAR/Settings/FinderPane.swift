@@ -25,7 +25,7 @@ struct FinderPane: View {
             } buttons: {
                 Button(L("Select All")) { model.selectAll() }.disabled(model.menu.enabled.count == items.count)
                 Button(L("Restore Defaults")) { model.restoreMenuDefaults() }.disabled(model.menu == FinderMenuSettings())
-                    .help(L("Turns on all items, the submenu and the icons."))
+                    .help(L("Turn on all items, the submenu and the icons"))
             }
             HStack(alignment: .top, spacing: 20) {
                 column(L("For Archives"), items.filter { Self.forArchives.contains($0.command) })

@@ -34,7 +34,7 @@ import SwiftUI
 
     func makeWindow() -> NSWindow {
         let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: true)
-        window.title = "RustyRAR"
+        window.title = L("Welcome to RustyRAR")
         window.isReleasedWhenClosed = false
         window.delegate = self
         let content = FileDropView(NSHostingView(rootView: WelcomeView(model: model, open: openPanel)), onDrop: drop)
@@ -82,18 +82,27 @@ struct WelcomeView: View {
 /// Takes files that are dropped anywhere in it.
 final class FileDropView: NSView {
     private let onDrop: ([URL]) -> Void
+    private let frameView: TargetFrame?
     /// While files are held over it.
     var onTarget: (Bool) -> Void = { _ in }
 
-    init(_ content: NSView, onDrop: @escaping ([URL]) -> Void) {
+    /// - Parameter showsTarget: draws a frame around everything while files are held over it.
+    init(_ content: NSView, showsTarget: Bool = false, onDrop: @escaping ([URL]) -> Void) {
         self.onDrop = onDrop
+        frameView = showsTarget ? TargetFrame() : nil
         super.init(frame: .zero)
-        content.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(content)
-        NSLayoutConstraint.activate([
-            content.leadingAnchor.constraint(equalTo: leadingAnchor), content.trailingAnchor.constraint(equalTo: trailingAnchor),
-            content.topAnchor.constraint(equalTo: topAnchor), content.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
+        for view in [content, frameView].compactMap({ $0 }) {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(view)
+            NSLayoutConstraint.activate([
+                view.leadingAnchor.constraint(equalTo: leadingAnchor), view.trailingAnchor.constraint(equalTo: trailingAnchor),
+                view.bottomAnchor.constraint(equalTo: bottomAnchor),
+            ])
+        }
+        content.topAnchor.constraint(equalTo: topAnchor).isActive = true
+        // Not below the toolbar.
+        frameView?.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor).isActive = true
+        frameView?.isHidden = true
         registerForDraggedTypes([.fileURL])
     }
 
@@ -101,12 +110,28 @@ final class FileDropView: NSView {
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         guard sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) else { return [] }
-        onTarget(true)
+        setTarget(true)
         return .copy
     }
 
-    override func draggingExited(_ sender: NSDraggingInfo?) { onTarget(false) }
-    override func draggingEnded(_ sender: NSDraggingInfo) { onTarget(false) }
+    override func draggingExited(_ sender: NSDraggingInfo?) { setTarget(false) }
+    override func draggingEnded(_ sender: NSDraggingInfo) { setTarget(false) }
+
+    private func setTarget(_ isTarget: Bool) {
+        frameView?.isHidden = !isTarget
+        onTarget(isTarget)
+    }
+
+    /// Lets all clicks through.
+    private final class TargetFrame: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func draw(_ dirtyRect: NSRect) {
+            NSColor.controlAccentColor.setStroke()
+            let line = NSBezierPath(roundedRect: bounds.insetBy(dx: 3, dy: 3), xRadius: 8, yRadius: 8)
+            line.lineWidth = 3
+            line.stroke()
+        }
+    }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let files = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [NSURL] ?? []

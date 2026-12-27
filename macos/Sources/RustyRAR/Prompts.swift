@@ -142,7 +142,7 @@ private final class PromptWindow: NSWindow {
 }
 
 /// A question that can change while it is open.
-@MainActor private final class LiveQuestion: ObservableObject {
+@MainActor final class LiveQuestion: ObservableObject {
     @Published var value: Question
     init(_ value: Question) { self.value = value }
 }
@@ -213,7 +213,7 @@ private final class PromptWindow: NSWindow {
     }
 }
 
-private struct QuestionView: View {
+struct QuestionView: View {
     @ObservedObject var live: LiveQuestion
     let finish: (Answer?) -> Void
 
@@ -239,6 +239,8 @@ private struct QuestionView: View {
                     if question.asksForPassword {
                         SecureField(L("Password"), text: $password)
                             .textFieldStyle(.roundedBorder)
+                            // The text in the empty field is none for VoiceOver.
+                            .accessibilityLabel(L("Password"))
                             .focused($isPasswordFocused)
                     }
                     if let checkbox = question.checkbox { Toggle(checkbox, isOn: $isChecked) }

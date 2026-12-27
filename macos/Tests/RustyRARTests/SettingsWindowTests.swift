@@ -123,6 +123,15 @@ import XCTest
         XCTAssertFalse(settings.model.isExtensionOn)
     }
 
+    func testEachControlHasALabel() async throws {
+        for (page, count) in [(SettingsPage.general, 8), (.finder, 17), (.fileTypes, 20)] {
+            settings.select(page)
+            try await settle()
+            // Both the title of a picker and a label of its own would be read.
+            for control in try checkedControls(in: settings.window, atLeast: count) where page == .general { XCTAssertFalse(control.label.contains(","), control.label) }
+        }
+    }
+
     /// A line appears. The page grows downwards.
     func testTheTopStaysWhenThePageGrows() async throws {
         settings.select(.fileTypes)
@@ -209,39 +218,20 @@ import XCTest
 
     /// Only with RUSTYRAR_PICTURES, the folder for them. Nothing gets on the screen.
     func testPictures() async throws {
-        guard let target = ProcessInfo.processInfo.environment["RUSTYRAR_PICTURES"] else { throw XCTSkip("no folder for pictures") }
-        func save(_ name: String, dark: Bool = false) async throws {
-            let window = settings.window
-            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-            try await settle()
-            let view = try XCTUnwrap(window.contentView?.superview)
-            let image = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-            view.effectiveAppearance.performAsCurrentDrawingAppearance {
-                NSGraphicsContext.saveGraphicsState()
-                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: image)
-                NSColor.windowBackgroundColor.setFill()
-                view.bounds.fill()
-                NSGraphicsContext.restoreGraphicsState()
-            }
-            view.cacheDisplay(in: view.bounds, to: image)
-            try XCTUnwrap(image.representation(using: .png, properties: [:])).write(to: URL(exactPath: target).appending(exactName: name + ".png"))
-        }
-        func both(_ name: String) async throws {
-            try await save(name + "-light")
-            try await save(name + "-dark", dark: true)
-        }
-        try await both("general")
+        _ = try pictureFolder()
+        func save(_ name: String) async throws { try await savePictures(of: settings.window, name) { try await settle() } }
+        try await save("general")
         settings.model.general.format = .tar
         settings.model.general.afterExtracting = .showInFinder
         try await save("general-tar")
         settings.select(.finder)
-        try await both("finder")
+        try await save("finder")
         isExtensionOn = false
         settings.refresh()
         settings.model.menu = FinderMenuSettings(enabled: [], useSubmenu: false)
         try await save("finder-off-and-empty")
         settings.select(.fileTypes)
-        try await both("file-types")
+        try await save("file-types")
         let rows = settings.apps.rows
         await settings.apps.use(rows[0])
         settings.apps.explain(rows[0])

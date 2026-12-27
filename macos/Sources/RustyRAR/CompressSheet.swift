@@ -109,7 +109,7 @@ struct CompressSheet: View {
     private var passwordRow: some View {
         FormRow(label: L("Password")) {
             PasswordField(label: L("Password"), text: $form.password, isShown: showsPassword)
-            PasswordField(label: L("Repeat the password"), text: $form.passwordAgain, isShown: showsPassword)
+            PasswordField(label: L("Repeat the password"), text: $form.passwordAgain, isShown: showsPassword, prompt: L("Repeat the password"))
                 .disabled(form.password.isEmpty && form.passwordAgain.isEmpty)
             Toggle(L("Show Password"), isOn: $showsPassword)
             if form.namesStayReadable { Caption(text: L("The names of the files can be read without the password."), symbol: "eye") }
@@ -178,7 +178,7 @@ struct CompressSheet: View {
 
 /// Returns whether the user agreed.
 @MainActor func runCompressSheet(_ form: CompressForm, over host: NSWindow?) async -> Bool {
-    await FormWindow.make(form.isForEmail ? L("Compress and Email") : L("Add to Archive")) { window, finish in
+    await FormWindow.make(form.isForEmail ? L("Compress and Email") : L("New Archive")) { window, finish in
         CompressSheet(form: form, chooseFolder: { [weak window] in
             guard let window else { return nil }
             return await chooseFolder(L("Choose where to save the archive."), over: window, startingAt: form.folder)

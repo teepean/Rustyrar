@@ -17,6 +17,8 @@ final class FinderSync: FIFinderSync {
               let image = NSImage(contentsOf: url)
         else { return nil }
         image.size = NSSize(width: 16, height: 16)
+        // In the colour of the text, also in a dark menu and in the selected line.
+        image.isTemplate = true
         return image
     }()
 

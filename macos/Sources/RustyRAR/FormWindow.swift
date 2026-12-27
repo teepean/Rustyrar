@@ -103,6 +103,20 @@ struct Caption: View {
     }
 }
 
+/// A small cross that is easy to hit.
+struct CancelButton: View {
+    /// For VoiceOver. It says what is cancelled if there are several.
+    let label: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark.circle.fill").frame(width: 20, height: 20).contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless).help(L("Cancel")).accessibilityLabel(label)
+    }
+}
+
 /// Why it can't go on.
 struct Problem: View {
     let text: String
@@ -119,10 +133,13 @@ struct PasswordField: View {
     let label: String
     @Binding var text: String
     let isShown: Bool
+    /// In the empty field, if nothing beside it says what it is for.
+    var prompt: String?
 
     var body: some View {
         Group {
-            if isShown { TextField(label, text: $text).autocorrectionDisabled() } else { SecureField(label, text: $text) }
+            let prompt = prompt.map { Text(verbatim: $0) }
+            if isShown { TextField(label, text: $text, prompt: prompt).autocorrectionDisabled() } else { SecureField(label, text: $text, prompt: prompt) }
         }
         .textFieldStyle(.roundedBorder).labelsHidden().accessibilityLabel(label)
     }

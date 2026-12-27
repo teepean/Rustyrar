@@ -13,7 +13,7 @@ struct GeneralPane: View {
                     Picker(L("Format"), selection: $model.general.format) {
                         ForEach(model.formats, id: \.self) { Text(verbatim: $0.label).tag($0) }
                     }
-                    .labelsHidden().fixedSize().accessibilityLabel(L("Format of new archives"))
+                    .labelsHidden().fixedSize()
                 }
                 FormRow(label: L("Level")) {
                     if model.levels.isEmpty {
@@ -27,7 +27,7 @@ struct GeneralPane: View {
                     }
                 }
             }
-            Caption(text: L("\"Add to Archive…\" starts with these. The items in Finder that name a 7Z or ZIP file always use the Normal level."), lines: nil)
+            Caption(text: L("The window for a new archive starts with these. The items in Finder that name a 7Z or ZIP file always use the Normal level."), lines: nil)
             Divider()
             SectionTitle(text: L("After Extracting"))
             Picker(L("After Extracting"), selection: $model.general.afterExtracting) {
@@ -43,6 +43,6 @@ struct GeneralPane: View {
         Picker(L("Level"), selection: $model.general.level) {
             ForEach(model.levels, id: \.self) { Text($0.label).tag($0) }
         }
-        .labelsHidden().accessibilityLabel(L("Level of new archives"))
+        .labelsHidden()
     }
 }

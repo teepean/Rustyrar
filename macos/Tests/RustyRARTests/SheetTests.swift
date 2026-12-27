@@ -48,7 +48,7 @@ final class MemoryDefaults: UserDefaults {
     }
 
     private func window(_ form: CompressForm, showsAdvanced: Bool = false) -> NSWindow {
-        keep(FormWindow.make("Add to Archive") { _, _ in
+        keep(FormWindow.make("New Archive") { _, _ in
             CompressSheet(form: form, chooseFolder: { nil }, finish: { [unowned self] in ends.append($0) }, showsAdvanced: showsAdvanced)
         })
     }
@@ -183,38 +183,44 @@ final class MemoryDefaults: UserDefaults {
         print("LAP window with 100,000 checksums: \(ContinuousClock.now - start)")
     }
 
+    func testEachControlHasALabel() async throws {
+        let form = await compressForm([file("a.txt")]), compress = window(form, showsAdvanced: true)
+        let extract = await window(ExtractForm.make(for: [file("a.zip")], engine: RustEngine(), defaults: MemoryDefaults()))
+        for window in [compress, extract] {
+            try await settle(window)
+            let controls = try checkedControls(in: window, atLeast: 6)
+            // Cancel and the button that does it come last.
+            XCTAssertEqual(controls.suffix(2).map(\.label), ["Cancel", window === compress ? "Compress" : "Extract"])
+        }
+    }
+
+    func testEachControlOfTheChecksumsHasALabel() throws {
+        let list = ChecksumWindow(report(["a", "b"], [.crc32, .md5]))
+        _ = keep(list.window)
+        list.window.layoutIfNeeded()
+        // Those of the rows are in `testCopyingChecksums`.
+        XCTAssertEqual(try checkedControls(in: list.window, atLeast: 1).last?.label, "Copy All")
+        XCTAssertEqual(list.table.tableColumn(withIdentifier: .init("copy"))?.headerCell.accessibilityLabel(), "Copy")
+        XCTAssertTrue(list.window.autorecalculatesKeyViewLoop)
+    }
+
     // ---- Pictures to look at ----
 
     /// Only with RUSTYRAR_PICTURES, the folder for them. Nothing gets on the screen.
     func testPictures() async throws {
-        guard let target = ProcessInfo.processInfo.environment["RUSTYRAR_PICTURES"] else { throw XCTSkip("no folder for pictures") }
-        func save(_ window: NSWindow, _ name: String, dark: Bool = false, fits: Bool = true) async throws {
-            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-            if fits { try await settle(window) }
-            let view = try XCTUnwrap(window.contentView?.superview ?? window.contentView)
-            view.layoutSubtreeIfNeeded()
-            let image = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-            view.effectiveAppearance.performAsCurrentDrawingAppearance {
-                NSGraphicsContext.saveGraphicsState()
-                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: image)
-                NSColor.windowBackgroundColor.setFill()
-                view.bounds.fill()
-                NSGraphicsContext.restoreGraphicsState()
-            }
-            view.cacheDisplay(in: view.bounds, to: image)
-            try XCTUnwrap(image.representation(using: .png, properties: [:])).write(to: URL(exactPath: target).appending(exactName: name + ".png"))
+        _ = try pictureFolder()
+        func save(_ window: NSWindow, _ name: String, fits: Bool = true) async throws {
+            try await savePictures(of: window, name) { if fits { try await settle(window) } }
         }
         let big = file("holiday film.mov", 300 << 20)
         var form = await compressForm([big])
-        try await save(window(form), "compress-light")
-        try await save(window(form), "compress-dark", dark: true)
+        try await save(window(form), "compress")
         form.level = .ultra
         form.password = "secret"
         form.passwordAgain = "secret"
         form.split = "100 MB"
         await form.settle()
-        try await save(window(form, showsAdvanced: true), "ultra-advanced-light")
-        try await save(window(form, showsAdvanced: true), "ultra-advanced-dark", dark: true)
+        try await save(window(form, showsAdvanced: true), "ultra-advanced")
         form.passwordAgain = "x"
         form.split = "lots"
         _ = file("taken.7z")
@@ -239,16 +245,15 @@ final class MemoryDefaults: UserDefaults {
         try await save(window(await compressForm([big], email: true)), "email")
 
         var extract = await ExtractForm.make(for: [file("a.zip")], engine: RustEngine(), defaults: MemoryDefaults())
-        try await save(window(extract), "extract-light")
+        try await save(window(extract), "extract")
         _ = await extract.canStart { "This archive has changed since it was opened." }
         try await save(window(extract), "extract-problem")
         extract = await ExtractForm.make(for: [file("b.zip"), file("c.zip")], engine: RustEngine(), defaults: MemoryDefaults())
         extract.existing = .replace
-        try await save(window(extract, "Extract 2 Archives"), "extract-replace-dark", dark: true)
+        try await save(window(extract, "Extract 2 Archives"), "extract-replace")
 
         let sums = ChecksumWindow(report(["holiday.zip", "notes/secret.txt", "a long name that does not fit into the column at all.txt"], ChecksumKind.allCases, broken: [1]))
         _ = keep(sums.window)
-        try await save(sums.window, "checksums-light", fits: false)
-        try await save(sums.window, "checksums-dark", dark: true, fits: false)
+        try await save(sums.window, "checksums", fits: false)
     }
 }

@@ -29,7 +29,9 @@ final class EntryOutlineView: NSOutlineView {
         guard row >= 0 else { return nil }
         // As in Finder, the menu is about the row under the pointer.
         if !isRowSelected(row) { selectRowIndexes([row], byExtendingSelection: false) }
-        return super.menu(for: event)
+        guard let menu = super.menu(for: event) else { return nil }
+        menu.delegate?.menuNeedsUpdate?(menu)
+        return menu.items.contains { !$0.isHidden } ? menu : nil
     }
 }
 

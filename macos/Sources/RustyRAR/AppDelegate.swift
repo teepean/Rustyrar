@@ -28,7 +28,8 @@ import RustyRARKit
     }
     private lazy var welcome = WelcomeWindow(open: { [unowned self] in chooseArchives(nil) }, drop: { [unowned self] in take($0) })
     private lazy var archives = ArchiveWindows(queue: queue, drop: { [unowned self] in take($0, over: $1) },
-                                               add: { [unowned self] in showCompress([], thenEmail: false, over: $0) })
+                                               add: { [unowned self] in showCompress([], thenEmail: false, over: $0) },
+                                               remember: { NSDocumentController.shared.noteNewRecentDocumentURL($0) })
     /// Nil until it is opened.
     private var settings: SettingsWindow?
     private let notice = Notice()
@@ -46,7 +47,7 @@ import RustyRARKit
     // ---- Starting and ending ----
 
     func applicationWillFinishLaunching(_ notification: Notification) {
-        NSApp.mainMenu = makeMainMenu()
+        NSApp.mainMenu = makeMainMenu(recent: RecentMenu { NSDocumentController.shared.recentDocumentURLs })
         queue.prompter = prompter
         _ = progress
         // Makes the token for the Finder extension, if this is the first time.
@@ -221,6 +222,19 @@ import RustyRARKit
         }
     }
 
+    @objc func openRecent(_ sender: NSMenuItem) {
+        if let archive = sender.representedObject as? URL { openArchives([archive]) }
+    }
+
+    @objc func clearRecent(_ sender: Any?) { NSDocumentController.shared.clearRecentDocuments(sender) }
+
+    /// All that have a close button that works. The progress window has none while a job runs.
+    @objc func closeAll(_ sender: Any?) {
+        for window in NSApp.windows where (window.isVisible || window.isMiniaturized) && window.standardWindowButton(.closeButton)?.isEnabled ?? false {
+            window.performClose(sender)
+        }
+    }
+
     private let archiveFilter = ArchiveFilter()
 
     /// Only archives can be chosen in the panel.
@@ -244,13 +258,18 @@ import RustyRARKit
         handle { [self] in await notice.show(text, isTrusted: isTrusted) }
     }
 
-    @objc func showSettings(_ sender: Any?) {
+    @objc func showSettings(_ sender: Any?) { showSettings(page: nil) }
+    @objc func showFinderSettings(_ sender: Any?) { showSettings(page: .finder) }
+
+    /// The page that was open last if there is no `page`.
+    private func showSettings(page: SettingsPage?) {
         let settings = settings ?? SettingsWindow(
             model: SettingsModel(defaults: .standard, isExtensionOn: { FIFinderSyncController.isExtensionEnabled }),
             apps: DefaultApps(suffixes: DefaultApps.declaredSuffixes(in: Bundle.main.infoDictionary),
                               identifier: Bundle.main.bundleIdentifier ?? "dev.rustyrar.native", system: SystemDefaultApps()),
             defaults: .standard, openExtensionSettings: { FIFinderSyncController.showExtensionManagementInterface() })
         self.settings = settings
+        if let page { settings.select(page) }
         settings.show()
     }
 }

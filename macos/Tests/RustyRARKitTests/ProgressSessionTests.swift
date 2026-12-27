@@ -97,4 +97,12 @@ final class ProgressSessionTests: XCTestCase {
         XCTAssertEqual(inOneWindow([inside("/x"), inside("/x"), inside("/y")]), [inside("/x")])
         XCTAssertEqual(inOneWindow([item("/x/a"), inside("/y")]), [item("/x/a")])
     }
+
+    func testVoiceOverGetsTime() {
+        XCTAssertEqual(ProgressSession.Ending.closeSoon.slowly(true), .stay)
+        XCTAssertEqual(ProgressSession.Ending.closeSoon.slowly(false), .closeSoon)
+        // There is nothing to read.
+        XCTAssertEqual(ProgressSession.Ending.closeNow.slowly(true), .closeNow)
+        XCTAssertEqual(ProgressSession.Ending.stay.slowly(false), .stay)
+    }
 }

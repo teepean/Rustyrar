@@ -10,6 +10,9 @@ public struct ProgressSession {
         case closeNow
         /// Something failed or was skipped, or an archive was tested, and the user has to see it.
         case stay
+
+        /// For a user with VoiceOver or Switch Control, who could not find and read the message in a short time.
+        public func slowly(_ needsTime: Bool) -> Ending { self == .closeSoon && needsTime ? .stay : self }
     }
 
     /// The job that runs, or else the last one that ended.

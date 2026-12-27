@@ -39,6 +39,7 @@ import RustyRARKit
         table.delegate = self
         table.dataSource = self
         window.initialFirstResponder = table
+        window.autorecalculatesKeyViewLoop = true
         table.onCopy = { [weak self] in self?.copySelected() }
     }
 
@@ -63,6 +64,8 @@ import RustyRARKit
         column("file", L("File"), 220)
         if rows.report.kinds.count > 1 { column("kind", L("Type"), 70) }
         column("copy", "", 30)
+        // It has no title that VoiceOver could read.
+        table.tableColumns.last?.headerCell.setAccessibilityLabel(L("Copy"))
         // As wide as the values, so that none is cut.
         let widest = rows.report.kinds.map(\.digits).max() ?? 0
         column("value", L("Value"), max(CGFloat(widest) * ("0" as NSString).size(withAttributes: [.font: Self.valueFont]).width + 24, 300))
@@ -83,7 +86,7 @@ import RustyRARKit
         summary.isSelectable = false
         summary.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let copyAll = NSButton(title: L("Copy All"), target: self, action: #selector(copyAll(_:)))
-        copyAll.toolTip = L("Copies all lines in a form that the command shasum -c can check")
+        copyAll.toolTip = L("Copy all lines in the form that shasum -c reads")
         copyAll.setContentCompressionResistancePriority(.required, for: .horizontal)
         copyAll.isEnabled = rows.report.failures < rows.report.files.count
         let content = NSView()
