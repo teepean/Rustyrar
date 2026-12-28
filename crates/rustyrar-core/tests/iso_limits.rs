@@ -639,6 +639,142 @@ fn a_compressed_file_is_not_written_as_it_is_stored() {
     assert!(preview.is_err_and(|error| error.to_string().contains("compressed")));
 }
 
+/// libarchive uses what stands in the entry when it takes the entry from its queue, and what
+/// stands elsewhere only later, or never. So nothing that decides about the tree may be there twice.
+#[test]
+fn additions_that_are_there_twice_are_not_used() {
+    // The first places make a ring, the second ones a tree.
+    let (a, in_a, b, c, top, areas) = (ROOT + 2, ROOT + 3, ROOT + 4, ROOT + 5, ROOT + 6, ROOT + 7);
+    let twice = |first: u32, part: u32| {
+        let extra = [mode(DIR), place(first), more(areas, part * 12, 12)].concat();
+        record(0, 0, 0, b"c", &extra)
+    };
+    let ring = folders(&[
+        vec![holder(ROOT + 1, BLOCK), dir("S", top, &[])],
+        vec![dir("A", a, MOVED), dir("B", b, MOVED), dir("C", c, MOVED)],
+        vec![dir("s", in_a, &[])],
+        vec![twice(b, 0)],
+        vec![twice(a, 1)],
+        vec![],
+        vec![twice(c, 2)],
+    ]);
+    let mut later = [place(b), place(c), place(a)].concat();
+    later.resize(BLOCK, 0);
+    assert_plain("places", &[&ring[..ring.len() - 16 * BLOCK], &later, &[0; 15 * BLOCK]].concat(), 9);
+
+    // A file by its flag and by the mode that is read later, but a folder by the first mode.
+    let inner = folder(ROOT + 1, &[record(0, 0, 0, b"F", &mode(FILE))]);
+    let hidden = record(ROOT + 1, BLOCK, 0, b"X", &[mode(DIR), more(ROOT + 2, 0, 36)].concat());
+    let mut later = mode(FILE);
+    later.resize(BLOCK, 0);
+    assert_plain("modes", &image(&folder(ROOT, &[hidden]), &[inner, later].concat()), 1);
+
+    let file = |extra: &[u8]| vec![record(0, 0, 0, b"A", &[&mode(FILE)[..], extra].concat())];
+    let other = [&b"PL\x0c\x01"[..], &both(ROOT)].concat();
+    let note = [&b"ER\x08\x01\x00\x00\x00\x01"[..]].concat();
+    for (case, entries) in [
+        ("two modes", file(&mode(FILE))),
+        ("two parents", file(&other.repeat(2))),
+        ("two notes", file(&note.repeat(2))),
+    ] {
+        assert_plain(case, &image(&folder(ROOT, &entries), &[0; BLOCK]), 1);
+    }
+}
+
+/// A place or a moved folder that is told outside of the entry comes too late for libarchive.
+#[test]
+fn moved_folders_that_are_told_elsewhere_are_not_used() {
+    let at = ROOT + 1;
+    let build = |moved: &[u8], placed: &[u8], area: &[u8]| {
+        let mut later = area.to_vec();
+        later.resize(BLOCK, 0);
+        let all = folders(&[
+            vec![holder(at, BLOCK), dir("D", at + 1, &[])],
+            vec![dir("M", at + 2, moved)],
+            vec![record(0, 0, 0, b"P", &[&mode(DIR)[..], placed].concat())],
+            vec![record(0, 0, 0, b"F", &mode(FILE))],
+        ]);
+        [&all[..all.len() - 16 * BLOCK], &later, &[0; 15 * BLOCK]].concat()
+    };
+    let area = at + 3;
+    let names: Vec<_> = entries(&build(MOVED, &place(at + 2), &[])).into_iter().map(|e| e.path).collect();
+    assert_eq!(names, ["D", "D/M", "D/M/F"]);
+    assert_plain("place", &build(MOVED, &more(area, 0, 12), &place(at + 2)), 5);
+    assert_plain("moved", &build(&more(area, 0, 4), &place(at + 2), MOVED), 5);
+    assert_plain("moved twice", &build(&MOVED.repeat(2), &place(at + 2), &[]), 5);
+    assert_plain("two places", &build(MOVED, &place(at + 2).repeat(2), &[]), 5);
+}
+
+/// What does not decide about the tree can be told elsewhere, as programs do for long names.
+#[test]
+fn a_mode_and_a_long_name_can_be_told_elsewhere() {
+    let name = "a long name ".repeat(15);
+    let first = [&b"NM\x64\x01\x01"[..], &name.as_bytes()[..95]].concat();
+    let rest = [&b"NM\x5a\x01\x00"[..], &name.as_bytes()[95..]].concat();
+    let area = [&rest[..], &mode(LINK), b"SL\x08\x01\x01\x01\x01t", b"SL\x08\x01\x00\x00\x01o"].concat();
+    let entry = record(0, 0, 0, b"L", &[first, more(ROOT + 1, 0, area.len())].concat());
+    let mut later = area;
+    later.resize(BLOCK, 0);
+    let tmp = TempDir::new().unwrap();
+    let archive = write(&tmp, &image(&folder(ROOT, &[entry]), &later));
+    let listing = list_archive(&archive, None).unwrap();
+    assert!(!listing.format_label.contains(LABEL), "{}", listing.format_label);
+    let entry = &listing.entries[0];
+    assert_eq!((entry.path.as_str(), entry.link_target.as_deref()), (name.as_str(), Some("to")));
+}
+
+/// libarchive knows the folder with the moved ones by its name, and refuses any other.
+#[test]
+fn moved_folders_in_a_folder_with_another_name_are_not_used() {
+    let at = ROOT + 1;
+    for (case, name) in [("other", &b"NM\x0c\x01\0moved"[..]), ("none", &[]), ("later", &more(at + 3, 0, 13))] {
+        let mut later = b"NM\x0d\x01\0rr_moved".to_vec();
+        later.resize(BLOCK, 0);
+        let all = folders(&[
+            vec![record(at, BLOCK, 2, b"RR_MOVED", &[&mode(DIR)[..], name].concat()), dir("D", at + 1, &[])],
+            vec![dir("M", at + 2, MOVED)],
+            vec![placed("P", at + 2)],
+            vec![],
+        ]);
+        assert_plain(case, &[&all[..all.len() - 16 * BLOCK], &later, &[0; 15 * BLOCK]].concat(), 4);
+    }
+    // A place in a moved folder itself: libarchive would show the other one at a wrong place.
+    let all = folders(&[
+        vec![holder(at, BLOCK), dir("D", at + 1, &[])],
+        vec![dir("M", at + 2, MOVED), dir("N", at + 3, MOVED)],
+        vec![placed("P", at + 2)],
+        vec![placed("Q", at + 3)],
+        vec![],
+    ]);
+    assert_plain("in a moved folder", &all, 6);
+}
+
+/// libarchive needs most of the time for a listing, after the check of the image.
+#[test]
+fn a_listing_stops_between_two_entries() {
+    let files: Vec<_> = (0..60_000).map(|i| record(0, 0, 0, format!("{i:05}").as_bytes(), &[])).collect();
+    let own = [record(ROOT, 0, 2, b"\0", &[]), record(ROOT, 0, 2, b"\x01", &[])];
+    let mut root = blocks(&[&own[..], &files].concat());
+    let len = both(root.len() as u32);
+    root[10..18].copy_from_slice(&len);
+    let tmp = TempDir::new().unwrap();
+    let archive = write(&tmp, &image(&root, &[]));
+    let start = Instant::now();
+    assert_eq!(list_archive(&archive, None).unwrap().entries.len(), 60_000);
+    let whole = start.elapsed();
+
+    let cancel = CancelToken::new();
+    let (stop, path) = (cancel.clone(), archive.clone());
+    let start = Instant::now();
+    let listing = std::thread::spawn(move || rustyrar_core::list_archive_with(&path, None, &stop));
+    std::thread::sleep(whole / 4);
+    cancel.cancel();
+    let result = listing.join().unwrap();
+    assert!(matches!(result, Err(RustyRarError::Cancelled)), "{:?}", result.map(|l| l.entries.len()));
+    // Without a look at the cancel, it would go on to the end.
+    assert!(start.elapsed() < whole * 7 / 10, "{:?} of {whole:?}", start.elapsed());
+}
+
 /// Simple random numbers, always the same ones.
 struct Random(u64);
 
@@ -820,8 +956,9 @@ fn libarchive_reads_random_images_like_the_check() {
 }
 
 /// Moved folders with places anywhere: in other folders, in each other, in themselves, twice or not
-/// at all. Each has a folder `s` in it. Whatever the check says, libarchive never takes long.
-/// `ISO_ROUNDS` sets another number of images.
+/// at all. Each has a folder `s` in it. Additions are there twice, or in a block before or after the
+/// folders, and the entries are in any order. Whatever the check says, libarchive never takes long
+/// and never finds more than the check. `ISO_ROUNDS` sets another number of images.
 #[test]
 fn libarchive_puts_random_moved_folders_back_quickly() {
     let rounds = std::env::var("ISO_ROUNDS").map_or(1000, |rounds| rounds.parse().unwrap());
@@ -832,30 +969,99 @@ fn libarchive_puts_random_moved_folders_back_quickly() {
         for round in 0..rounds {
             let mut random = Random(round ^ 0x5eed);
             let moved = 1 + random.below(7);
-            // The root folder, the holder, two plain folders, and two for each moved one.
+            // The root folder, the holder, two plain folders, a block for additions, two folders for
+            // each moved one, and two more blocks for additions.
             let block = |index: u32| ROOT + index;
-            let (plain, first) = ([2, 3], 4);
-            let mut all = vec![Vec::new(); (first + 2 * moved) as usize];
-            all[0] = vec![holder(block(1), BLOCK), dir("D", block(2), &[])];
+            let (plain, early, first) = ([2, 3], 4, 5);
+            let late = first + 2 * moved;
+            let count = late + 2;
+            let odd = random.pick(&[0, 0, 60, 300]);
+            let mut areas: Vec<Vec<u8>> = vec![Vec::new(); count as usize];
+            // Put additions into a block, and return what leads there.
+            let mut elsewhere = |random: &mut Random, additions: &[u8]| {
+                let at = random.pick(&[early, late, late, late + 1]) as usize;
+                let start = areas[at].len();
+                if start + additions.len() > BLOCK {
+                    return additions.to_vec();
+                }
+                areas[at].extend(additions);
+                more(block(at as u32), start as u32, additions.len())
+            };
+            // What an entry gets: now and then twice, or elsewhere. The second of two is `other`.
+            let mut told = |random: &mut Random, parts: &[(Vec<u8>, Vec<u8>)]| {
+                let mut all = Vec::new();
+                let mut later = Vec::new();
+                for (part, other) in parts {
+                    match random.below(1000) {
+                        chance if chance < odd / 3 => all.extend([&part[..], other].concat()),
+                        chance if chance < odd => later.extend(part),
+                        // The one in the entry is what libarchive uses first.
+                        chance if chance < odd + odd / 4 => {
+                            all.extend(part);
+                            later.extend(other);
+                        }
+                        chance if chance < odd + odd => {
+                            all.extend(other);
+                            later.extend(part);
+                        }
+                        _ => all.extend(part),
+                    }
+                }
+                if !later.is_empty() {
+                    all.extend(elsewhere(random, &later));
+                }
+                all
+            };
+            let mut all = vec![Vec::new(); count as usize];
+            let name = match random.chance(odd / 3) {
+                true => random.pick(&[&b""[..], b"NM\x0c\x01\0moved", b"NM\x0e\x01\0.rr_moved"]).to_vec(),
+                false => b"NM\x0d\x01\0rr_moved".to_vec(),
+            };
+            let extra = told(&mut random, &[(mode(DIR), mode(FILE)), (name.clone(), name)]);
+            all[0] = vec![record(block(1), BLOCK, 2, b"RR_MOVED", &extra), dir("D", block(2), &[])];
             all[2] = vec![dir("E", block(3), &[])];
-            let odd = random.pick(&[0, 100, 400]);
             for i in 0..moved {
                 let own = first + 2 * i;
-                all[1].push(dir(&format!("M{i}"), block(own), MOVED));
+                let extra = told(&mut random, &[(mode(DIR), mode(DIR)), (MOVED.to_vec(), MOVED.to_vec())]);
+                all[1].push(record(block(own), BLOCK, 2, format!("M{i}").as_bytes(), &extra));
                 all[own as usize].push(dir("s", block(own + 1), &[]));
                 // Where it belongs: mostly in a plain folder or in a moved one before it.
                 for _ in 0..random.pick(&[1, 1, 1, 1, 1, 1, 0, 2]) {
                     let inside = match random.chance(odd) {
-                        true => random.below(first + 2 * moved),
-                        false if i > 0 && random.chance(600) => first + random.below(2 * i),
+                        true => {
+                            let other = first + random.below(2 * moved);
+                            random.pick(&[0, 1, 2, 3, other])
+                        }
+                        false if random.chance(600) => first + 1 + 2 * random.below(moved),
                         false => random.pick(&plain),
                     };
-                    let target = if random.chance(odd / 4) { random.below(first + 2 * moved) } else { own };
+                    let target = if random.chance(odd / 4) { first + random.below(2 * moved) } else { own };
                     let name = format!("P{}", all[inside as usize].len());
-                    all[inside as usize].push(placed(&name, block(target)));
+                    let kind = random.pick(&[DIR, DIR, FILE]);
+                    let other = place(block(first + 2 * random.below(moved)));
+                    let parts = [(mode(kind), mode(FILE)), (place(block(target)), other)];
+                    let extra = told(&mut random, &parts);
+                    let entry = record(0, 0, 0, name.as_bytes(), &extra);
+                    // Before or after the other entries.
+                    let at = random.below(all[inside as usize].len() as u32 + 1) as usize;
+                    all[inside as usize].insert(at, entry);
                 }
             }
-            let archive = write(&tmp, &folders(&all));
+            let parts: Vec<Vec<u8>> = (0..count)
+                .map(|index| match [early, late, late + 1].contains(&index) {
+                    true => {
+                        let mut area = areas[index as usize].clone();
+                        area.resize(BLOCK, 0);
+                        area
+                    }
+                    false => {
+                        let data = folder(block(index), &all[index as usize]);
+                        assert_eq!(data.len(), BLOCK, "round {round}");
+                        data
+                    }
+                })
+                .collect();
+            let archive = write(&tmp, &image(&parts[0], &parts[1..].concat()));
             let start = Instant::now();
             let result = list_archive(&archive, None);
             assert!(start.elapsed() < Duration::from_secs(2), "round {round} takes too long");

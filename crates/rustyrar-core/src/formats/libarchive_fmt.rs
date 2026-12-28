@@ -1031,6 +1031,8 @@ impl<'a> Reader<'a> {
     /// The next entry, without the one for the folder that was packed.
     fn next(&mut self) -> Result<Option<Item>, RustyRarError> {
         loop {
+            // libarchive asks for input only now and then, and for an ISO it has much to do between.
+            self.job.cancel.check()?;
             if self.in_entry {
                 self.in_entry = false;
                 self.archive.expect_ok(|raw| unsafe { sys::archive_read_data_skip(raw) })?;
