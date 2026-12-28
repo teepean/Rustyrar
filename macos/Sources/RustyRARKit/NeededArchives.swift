@@ -589,6 +589,9 @@ final class Gate: @unchecked Sendable {
         } onCancel: {
             lock.withLock { waiting.removeValue(forKey: id) }?.resume(throwing: CancellationError())
         }
+        // What was written before `open` can be read after this. The lock says so itself, and the Thread Sanitizer sees it too:
+        // not all of what the continuation does is visible to it.
+        lock.withLock {}
     }
 
     /// False if it does not happen in time.
