@@ -34,7 +34,11 @@ const MAX_DEPTH: usize = 400;
 /// entries: 0.5 s for all of them.
 const MAX_MOVED: usize = 20_000;
 /// How many steps libarchive may take through the folders above folders, and above other entries:
-/// see `Steps`. The first kind is slow if the folders are far from each other in memory.
+/// see `Steps`. A step of the first kind takes 1 ns if the folders are close to each other in
+/// memory, and 64 ns and more if they are not. Images of about 120 MB just below these limits took
+/// up to 7.6 s to list and 13.5 s to test, with a cancel seen within 0.7 s; the number of folders
+/// that are read adds to that, whatever the steps are. Ordinary images are far below: a million
+/// folders that are 20 levels deep count 40 million of the first kind.
 const MAX_STEPS: Steps = Steps { folders: FOLDER_STEPS, others: OTHER_STEPS };
 const FOLDER_STEPS: u64 = 48_000_000;
 const OTHER_STEPS: u64 = 96_000_000;
@@ -274,11 +278,12 @@ struct Found {
     counts: [u8; ONCE.len()],
 }
 
-/// The additions that decide where an entry is in the tree or what kind it is, and those that the
-/// standard allows only once. The first two come too late for libarchive if they are not in the
-/// entry itself: it has looked at the entry by then (`parse_file_info`), and reads what `CE` leads
-/// to only after a folder that ends where that starts (`read_CE`), which can be never.
-const ONCE: [&[u8; 2]; 5] = [b"CL", b"RE", b"PX", b"PL", b"ER"];
+/// The additions that decide where an entry is in the tree or what kind it is. The first two come
+/// too late for libarchive if they are not in the entry itself: it has looked at the entry by then
+/// (`parse_file_info`), and reads what `CE` leads to only after a folder that ends where that starts
+/// (`read_CE`), which can be never. `PL` and `ER` are not here: `parse_rockridge` has no use for
+/// them, and xorriso writes two `ER` for a root folder with access lists or attributes.
+const ONCE: [&[u8; 2]; 3] = [b"CL", b"RE", b"PX"];
 /// The names of the folder with the moved ones (`parse_file_info`).
 const HOLDER_NAMES: [&[u8]; 2] = [b"rr_moved", b".rr_moved"];
 

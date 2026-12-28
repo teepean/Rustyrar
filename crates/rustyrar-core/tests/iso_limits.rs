@@ -670,15 +670,31 @@ fn additions_that_are_there_twice_are_not_used() {
     assert_plain("modes", &image(&folder(ROOT, &[hidden]), &[inner, later].concat()), 1);
 
     let file = |extra: &[u8]| vec![record(0, 0, 0, b"A", &[&mode(FILE)[..], extra].concat())];
-    let other = [&b"PL\x0c\x01"[..], &both(ROOT)].concat();
-    let note = [&b"ER\x08\x01\x00\x00\x00\x01"[..]].concat();
-    for (case, entries) in [
-        ("two modes", file(&mode(FILE))),
-        ("two parents", file(&other.repeat(2))),
-        ("two notes", file(&note.repeat(2))),
-    ] {
-        assert_plain(case, &image(&folder(ROOT, &entries), &[0; BLOCK]), 1);
-    }
+    assert_plain("two modes", &image(&folder(ROOT, &file(&mode(FILE))), &[0; BLOCK]), 1);
+}
+
+/// libarchive has no use for `ER` and `PL`, wherever and however often they are. xorriso writes
+/// two `ER` for the root folder if it stores access lists or attributes.
+#[test]
+fn additions_that_libarchive_ignores_can_be_there_twice() {
+    let note = |name: &[u8]| [&[b'E', b'R', 8 + name.len() as u8, 1, name.len() as u8, 0, 0, 1][..], name].concat();
+    let mut area = [note(b"RRIP_1991A"), note(b"AAIP_0200")].concat();
+    let own = |len| {
+        let extra = [&START[..], &mode(DIR), &more(ROOT + 1, 0, len)].concat();
+        record(ROOT, BLOCK, 2, b"\0", &extra)
+    };
+    let name = "a long name ".repeat(10);
+    let other = [&b"PL\x0c\x01"[..], &both(ROOT)].concat().repeat(2);
+    let named = [&[b'N', b'M', 5 + name.len() as u8, 1, 0][..], name.as_bytes()].concat();
+    let link = [mode(LINK), other, named, b"SL\x09\x01\0\0\x02to".to_vec()].concat();
+    let root = blocks(&[own(area.len()), record(ROOT, BLOCK, 2, b"\x01", &mode(DIR)), record(0, 0, 0, b"L", &link)]);
+    area.resize(BLOCK, 0);
+    let tmp = TempDir::new().unwrap();
+    let archive = write(&tmp, &image(&root, &area));
+    let listing = list_archive(&archive, None).unwrap();
+    assert!(!listing.format_label.contains(LABEL), "{}", listing.format_label);
+    let entry = &listing.entries[0];
+    assert_eq!((entry.path.as_str(), entry.link_target.as_deref()), (name.as_str(), Some("to")));
 }
 
 /// A place or a moved folder that is told outside of the entry comes too late for libarchive.
