@@ -8,6 +8,9 @@
 //! list, one by one, so 300,000 of them take half a minute within one call. So it never sees that
 //! form: the list of parts is read here, and the crate gets the header of a plain file with what is
 //! stored. `tar_sparse` puts the holes in, as for the newer forms.
+//!
+//! A long PAX header is read here too, into one buffer that is used again, and the crate gets it
+//! without the long attributes that nothing reads. `tar` of macOS stores a resource fork there, twice.
 
 use std::cell::RefCell;
 use std::io::{self, Read};
@@ -22,16 +25,20 @@ use crate::model::ArchiveFormat;
 
 const BLOCK: u64 = 512;
 /// A PAX header can also have the attributes of a file and a list of the parts that are not holes.
-/// This is enough for as many as `tar_sparse` accepts.
+/// This is enough for as many as `tar_sparse` accepts. It is the limit for what is read from a
+/// header: the crate and `tar_sparse` read that into memory.
 const MAX_PAX: u64 = 32 << 20;
+/// How long a PAX header may be as it is stored, with attributes that are left out. It is in memory
+/// once. Enough for a resource fork of 50 MB, as `tar` of macOS stores it.
+const MAX_STORED_PAX: u64 = 128 << 20;
 /// How many parts a block has that goes on with the list of an old sparse file.
 const PARTS_IN_BLOCK: u64 = 21;
 /// A header or list of parts that is longer than this is long. What is read into memory in pieces
 /// stays there after it is freed if it has 4 MB or more: macOS keeps 64 of each size.
 const LONG: u64 = 2 << 20;
-/// How much all long headers and lists of one run may have. So they take about as much memory, where
-/// 40 headers of 31 MB took 1.3 GB. Enough for some million parts of sparse files in the forms that
-/// have their lists in a header; short ones do not count.
+/// How much all long headers and lists of one run may have, counted as the crate gets them. So they
+/// take about as much memory, where 40 headers of 31 MB took 1.3 GB. Enough for some million parts
+/// of sparse files in the forms that have their lists in a header; short ones do not count.
 const MAX_LONG: u64 = 128 << 20;
 
 /// Finds the headers in what the crate reads.
@@ -52,6 +59,10 @@ struct Headers {
     listed: Option<OldSparse>,
     /// How much of `MAX_LONG` is used.
     long: u64,
+    /// The header block of a long PAX header whose content is read into `content`, and its size.
+    attributes: Option<(Vec<u8>, u64)>,
+    /// Used again for each of them, so that it is one piece of memory.
+    content: Vec<u8>,
 }
 
 /// A sparse file of the old form.
@@ -103,7 +114,7 @@ impl Headers {
     /// How many bytes at `position` the crate may get without a look at them.
     fn plain(&self, wanted: usize) -> Option<usize> {
         match self.next {
-            _ if self.listing.is_some() => None,
+            _ if self.listing.is_some() || self.attributes.is_some() => None,
             Some(next) if next == self.position => None,
             // Up to the next header.
             Some(next) if next > self.position => {
@@ -113,8 +124,25 @@ impl Headers {
         }
     }
 
-    /// Look at `block`, which is complete, or shorter if the file ends in it.
+    /// What is read next without the crate, and how much of it: a block, or the content of a long
+    /// header.
+    fn wanted(&mut self) -> (&mut Vec<u8>, usize) {
+        match &self.attributes {
+            Some((_, size)) => (&mut self.content, size.next_multiple_of(BLOCK) as usize),
+            None => (&mut self.block, BLOCK as usize),
+        }
+    }
+
+    /// Look at what `wanted` asked for, which is complete, or shorter if the file ends in it.
     fn check(&mut self) -> Result<(), RustyRarError> {
+        if let Some((header, size)) = self.attributes.take() {
+            let content = std::mem::take(&mut self.content);
+            let result = self.shorten(header, &content, size as usize);
+            // The room is kept.
+            self.content = content;
+            self.content.clear();
+            return result;
+        }
         let block = std::mem::take(&mut self.block);
         if (block.len() as u64) < BLOCK {
             // The crate tells what is wrong with that.
@@ -135,14 +163,19 @@ impl Headers {
         }
         self.next = self.after(self.position, &block)?;
         let header = Header::from_byte_slice(&block);
-        // The crate refuses any other header of this kind, or one with a wrong checksum.
+        // The crate refuses a header with a wrong checksum, and takes one of another form for a file.
         let sum: u32 = block.iter().enumerate().map(|(at, byte)| match at {
             148..156 => u32::from(b' '),
             _ => u32::from(*byte),
         }).sum();
-        let gnu = header.as_gnu().filter(|_| {
-            header.entry_type().is_gnu_sparse() && header.cksum().is_ok_and(|stated| stated == sum)
-        });
+        let is_right = header.cksum().is_ok_and(|stated| stated == sum);
+        let is_known = header.as_gnu().is_some() || header.as_ustar().is_some();
+        let size = header.entry_size().unwrap_or(0);
+        if header.entry_type() == EntryType::XHeader && size > LONG && is_right && is_known {
+            (self.next, self.attributes) = (None, Some((block, size)));
+            return Ok(());
+        }
+        let gnu = header.as_gnu().filter(|_| header.entry_type().is_gnu_sparse() && is_right);
         let Some(gnu) = gnu else {
             self.give(block);
             return Ok(());
@@ -212,14 +245,40 @@ impl Headers {
         if is_name && size > MAX_NAME as u64 + BLOCK {
             return Err(Names::too_long(ArchiveFormat::Tar));
         }
-        if size > MAX_PAX {
+        // One for the whole archive is an entry for the crate, and its content is skipped.
+        let most = if kind == EntryType::XHeader { MAX_STORED_PAX } else { MAX_PAX };
+        if size > most {
             return Err(too_large(size));
         }
-        // One for the whole archive is an entry for the crate, and its content is skipped.
-        if kind == EntryType::XHeader {
-            self.count_long(size)?;
-        }
         Ok(Some(content + size.next_multiple_of(BLOCK)))
+    }
+
+    /// A long PAX header was read, with `size` bytes of `content` and what fills up its last block.
+    /// The crate gets it without the long attributes that nothing reads.
+    fn shorten(&mut self, header: Vec<u8>, content: &[u8], size: usize) -> Result<(), RustyRarError> {
+        let Some(stored) = content.get(..size).filter(|_| content.len() as u64 % BLOCK == 0) else {
+            // The file ends in it. The crate tells what is wrong with that.
+            self.next = None;
+            self.give([&header[..], content].concat());
+            return Ok(());
+        };
+        let kept = kept_records(stored);
+        let len = kept.iter().map(|(start, end)| (end - start) as u64).sum();
+        if len > MAX_PAX {
+            return Err(too_large(len));
+        }
+        self.count_long(len)?;
+        let mut shorter = Header::from_byte_slice(&header).clone();
+        shorter.set_size(len);
+        shorter.set_cksum();
+        let whole = BLOCK + len.next_multiple_of(BLOCK);
+        let mut ready = Vec::with_capacity(whole as usize);
+        ready.extend(shorter.as_bytes());
+        kept.iter().for_each(|(start, end)| ready.extend(&stored[*start..*end]));
+        ready.resize(whole as usize, 0);
+        self.next = Some(self.position + whole);
+        self.give(ready);
+        Ok(())
     }
 
     /// The crate has returned an entry with `size` bytes of data, which start here. Returns how it
@@ -228,6 +287,39 @@ impl Headers {
         self.next = size.checked_next_multiple_of(BLOCK).and_then(|len| self.position.checked_add(len));
         self.listed.take()
     }
+}
+
+/// The records of a PAX header that the crate gets: where each one starts and ends. Each is its
+/// length in digits, a space, a name, `=`, a value and a line end. One with a value of more than
+/// 64 KB is left out, if it is not a path or about a sparse file: nothing reads the other ones, and
+/// no path may be that long. If the header has another form, all of it is kept.
+fn kept_records(stored: &[u8]) -> Vec<(usize, usize)> {
+    let mut kept: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    while at < stored.len() {
+        let rest = &stored[at..];
+        let digits = rest.iter().take(20).take_while(|byte| byte.is_ascii_digit()).count();
+        let len = std::str::from_utf8(&rest[..digits]).ok().and_then(|len| len.parse::<usize>().ok());
+        let record = len.and_then(|len| rest.get(digits..len)).and_then(|record| record.strip_prefix(b" "));
+        let record = record.and_then(|record| record.strip_suffix(b"\n"));
+        let pair = record.and_then(|record| {
+            let split = record.iter().position(|byte| *byte == b'=')?;
+            Some((&record[..split], record.len() - split - 1))
+        });
+        let (Some(len), Some((name, value_len))) = (len, pair) else {
+            return vec![(0, stored.len())];
+        };
+        let is_read = matches!(name, b"path" | b"linkpath") || name.starts_with(b"GNU.sparse.");
+        if is_read || value_len <= MAX_NAME {
+            // Next to the one before, they are one piece.
+            match kept.last_mut() {
+                Some((_, end)) if *end == at => *end = at + len,
+                _ => kept.push((at, at + len)),
+            }
+        }
+        at += len;
+    }
+    kept
 }
 
 fn too_large(size: u64) -> RustyRarError {
@@ -258,15 +350,16 @@ impl<R: Read> Read for Checked<R> {
                 headers.position += count as u64;
                 return Ok(count);
             }
-            let mut part = [0; BLOCK as usize];
-            while (headers.block.len() as u64) < BLOCK {
-                let count = self.inner.read(&mut part[..BLOCK as usize - headers.block.len()])?;
-                if count == 0 {
-                    break;
-                }
-                headers.block.extend(&part[..count]);
+            let is_block = headers.attributes.is_none();
+            let (into, wanted) = headers.wanted();
+            if into.capacity() < wanted {
+                // Room for all of it at once, and more than twice of what there was. What grows
+                // in small steps stays in memory after it is freed.
+                *into = Vec::with_capacity(wanted.max(2 * into.capacity()));
             }
-            let ends = headers.block.is_empty();
+            let left = (wanted - into.len()) as u64;
+            (&mut self.inner).take(left).read_to_end(into)?;
+            let ends = is_block && into.is_empty();
             headers.check().map_err(io::Error::other)?;
             if ends || buf.is_empty() {
                 return Ok(0);

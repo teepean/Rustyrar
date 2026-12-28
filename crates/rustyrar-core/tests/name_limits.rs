@@ -301,11 +301,71 @@ fn one_name_in_a_7z_has_a_limit() {
     assert_refused("7z", &tmp, &archive, "more than 64 KB");
 }
 
-/// A header of 3 MB that says nothing, for the next entry or for the whole archive.
+/// A record of a PAX header.
+fn pax_record(key: &str, value: &[u8]) -> Vec<u8> {
+    let rest = key.len() + value.len() + 3;
+    let len = (rest + 1..).find(|len| len.to_string().len() + rest == *len).unwrap();
+    [format!("{len} {key}=").as_bytes(), value, b"\n"].concat()
+}
+
+/// A header of 3 MB, for the next entry or for the whole archive: a file with nothing but a hole,
+/// which has very many parts.
 fn long_header(kind: EntryType) -> Vec<u8> {
-    let record = format!("3145728 a={}\n", "b".repeat((3 << 20) - 11));
-    assert_eq!(record.len(), 3 << 20);
-    entry(b"PaxHeader/x", kind, record.as_bytes())
+    let parts = 3 << 18;
+    let map = "0,0,".repeat(parts);
+    let records = [
+        pax_record("GNU.sparse.size", b"0"),
+        pax_record("GNU.sparse.numblocks", parts.to_string().as_bytes()),
+        pax_record("GNU.sparse.map", &map.as_bytes()[..map.len() - 1]),
+    ];
+    entry(b"PaxHeader/x", kind, &records.concat())
+}
+
+/// `tar` of macOS stores a resource fork twice in the header of its file, once as text. Nothing
+/// here reads it, so it does not count, and it is not kept.
+#[test]
+fn long_attributes_in_headers_have_no_limit_together() {
+    let fork: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+    let text = "QUJD".repeat(fork.len() / 3);
+    let tmp = TempDir::new().unwrap();
+    let archive = tmp.path().join("t.tar.zst");
+    let mut packer = zstd::Encoder::new(fs::File::create(&archive).unwrap(), 1).unwrap();
+    for i in 0..80 {
+        let records = [
+            pax_record("mtime", b"1700000000.5"),
+            pax_record("LIBARCHIVE.xattr.com.apple.ResourceFork", text.as_bytes()),
+            pax_record("path", format!("fonts/a long name for the font {i}").as_bytes()),
+            pax_record("SCHILY.xattr.com.apple.ResourceFork", &fork),
+        ];
+        packer.write_all(&entry(b"PaxHeader/font", EntryType::XHeader, &records.concat())).unwrap();
+        packer.write_all(&entry(b"font", EntryType::Regular, b"data")).unwrap();
+    }
+    packer.write_all(&entry(b"last", EntryType::Regular, b"last")).unwrap();
+    packer.write_all(&[0; 1024]).unwrap();
+    packer.finish().unwrap();
+    let listing = list(&archive).unwrap();
+    assert_eq!(listing.entries.len(), 81);
+    assert_eq!(listing.entries[79].path, "fonts/a long name for the font 79");
+    for (way, result) in results(&tmp, &archive) {
+        result.unwrap_or_else(|e| panic!("{way}: {e}"));
+    }
+    assert_eq!(fs::read(tmp.path().join("dest/last")).unwrap(), b"last");
+}
+
+/// One header alone still has a limit: 128 MB as it is stored, and 32 MB of what is read from it.
+#[test]
+fn one_header_of_a_tar_has_a_limit() {
+    for (key, len, text) in [("a", 129usize << 20, "header of 129 MB"), ("GNU.sparse.map", 33 << 20, "header of 33 MB")] {
+        let tmp = TempDir::new().unwrap();
+        let archive = tmp.path().join("t.tar.zst");
+        let mut packer = zstd::Encoder::new(fs::File::create(&archive).unwrap(), 1).unwrap();
+        packer.write_all(&entry(b"PaxHeader/x", EntryType::XHeader, &pax_record(key, &vec![b'0'; len]))).unwrap();
+        packer.write_all(&entry(b"file", EntryType::Regular, b"data")).unwrap();
+        last(&mut |part| packer.write_all(part).unwrap());
+        packer.write_all(&[0; 1024]).unwrap();
+        packer.finish().unwrap();
+        assert_refused(key, &tmp, &archive, text);
+    }
 }
 
 /// What is read into memory piece by piece stays there after it is freed, on macOS. So all long
@@ -319,7 +379,7 @@ fn all_long_headers_of_a_tar_have_a_limit() {
         let mut packer = zstd::Encoder::new(fs::File::create(&archive).unwrap(), 1).unwrap();
         for i in 0..count {
             packer.write_all(&header).unwrap();
-            packer.write_all(&entry(format!("file {i}").as_bytes(), EntryType::Regular, b"data")).unwrap();
+            packer.write_all(&entry(format!("file {i}").as_bytes(), EntryType::Regular, b"")).unwrap();
         }
         packer.write_all(&entry(b"last", EntryType::Regular, b"last")).unwrap();
         packer.write_all(&[0; 1024]).unwrap();
