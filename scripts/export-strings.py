@@ -3,14 +3,13 @@
 
     export-strings.py                 writes the files, and shows how much each language covers
     export-strings.py --check         changes nothing; fails if a file is not as it would be written
-    export-strings.py --include de    also writes these languages, whatever they cover
 
 The keys are the English texts in L("...") in macos/Sources. Translations come from
 crates/rustyrar-native/src/i18n.rs, only where the English text is exactly the same. What is missing
 shows in English.
 
 A window that is half translated looks broken. So a language is written only if it has the whole Finder menu,
-or most of the commands in the menu bar.
+or most of the commands in the menu bar, or is in INCLUDED below.
 """
 import argparse
 import re
@@ -22,6 +21,8 @@ FINDER_MENU = "FinderShared/MenuModel.swift"
 MENU_BAR = "RustyRAR/MainMenu.swift"
 # Of the commands in the menu bar.
 LIMIT = 0.8
+# Languages to write whatever they cover, such as ("de",). It is kept here, as the build checks the files too.
+INCLUDED = ()
 
 LITERAL = r'"((?:[^"\\]|\\.)*)"'
 
@@ -88,8 +89,9 @@ def strings_file(texts):
     return "/* Written by scripts/export-strings.py. Do not edit. */\n" + "\n".join(lines) + "\n"
 
 
-def export(root, include=(), check=False, out=print):
+def export(root, include=None, check=False, out=print):
     """Returns the exit status."""
+    include = INCLUDED if include is None else include
     by_file = app_keys(root / "macos/Sources")
     keys = set().union(*by_file.values())
     finder, commands = by_file[FINDER_MENU], by_file[MENU_BAR]
@@ -130,10 +132,9 @@ def export(root, include=(), check=False, out=print):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--check", action="store_true")
-    parser.add_argument("--include", nargs="+", default=[], metavar="LANGUAGE")
     arguments = parser.parse_args()
     try:
-        return export(ROOT, arguments.include, arguments.check)
+        return export(ROOT, check=arguments.check)
     except Problem as problem:
         print(f"export-strings.py: {problem}", file=sys.stderr)
         return 1

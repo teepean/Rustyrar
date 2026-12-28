@@ -2,8 +2,8 @@
 
 <h1 align="center">RustyRAR</h1>
 
-<p align="center"><b>A fast, memory-safe archive manager for Windows and Linux.</b><br>
-Written in Rust. <a href="#linux">Build the native Linux app</a>.</p>
+<p align="center"><b>A fast, memory-safe archive manager for Windows, macOS and Linux.</b><br>
+Written in Rust. Build the <a href="#mac-app">native Mac app</a> or the <a href="#linux">native Linux app</a>.</p>
 
 <p align="center">
   <a href="https://github.com/Sujalx77/Rustyrar/releases/latest"><img src="https://img.shields.io/github/v/release/Sujalx77/Rustyrar?label=version&color=c2410c" alt="Latest release"></a>
@@ -88,6 +88,71 @@ Right-click any archive in Windows Explorer and choose **Extract Here**, **Extra
 <sub>*RAR creation uses a proprietary format; use `.7z` or `.zip` when creating archives.</sub><br>
 <sub>†Read-only, and on macOS only.</sub>
 
+## Mac App
+
+The Mac app opens an archive in a window of its own. There you can look at files with Quick Look, search, test the archive, and drag files out to Finder. It extracts all the formats above. It makes ZIP, 7Z, TAR, TAR.GZ and TAR.ZST archives, and GZ and ZST for a single file.
+
+It also adds a menu to Finder, much like the one that 7-Zip has on Windows. Right-click files or archives, choose **RustyRAR** and then what to do: extract, test, compress or email. Checksums are in a menu of their own, **CRC SHA**.
+
+### What You Need
+
+- To use the app: macOS 13 or later, on a Mac with Apple silicon or an Intel processor.
+- To build it: [Rust](https://rustup.rs/), and Xcode 16 or later or its Command Line Tools. Xcode 16 needs macOS 14.5 or later, so for an older Mac, build the app on a newer one.
+
+### Build and Install
+
+In Terminal, go to the folder with the source code of RustyRAR and run:
+
+```sh
+macos/install.sh
+```
+
+The script builds the app, puts it in the Applications folder and turns on the Finder menu. If RustyRAR is there already, the script says so, asks it to quit, and replaces it. Other apps are not touched. To update, get the new source code and run the script again. The app does not look for updates.
+
+`macos/install.sh uninstall` removes the app. Your settings stay.
+
+### Install from a Release
+
+Some [releases](https://github.com/Sujalx77/Rustyrar/releases) have a file for the Mac, with a name that ends in `-macos-universal.dmg`. The files up to version 0.3.16 hold an older app that works differently from the one described here. For later versions:
+
+1. Open the file and drag RustyRAR to Applications. If macOS asks whether to replace an older RustyRAR, quit that one first.
+2. Open RustyRAR from the Applications folder. macOS will probably refuse, see [If macOS Refuses to Open the App](#if-macos-refuses-to-open-the-app).
+3. Turn on the Finder menu yourself, as described next.
+
+### Turn On the Finder Menu
+
+`macos/install.sh` normally does this for you. After an installation from a release, or if the menu is missing:
+
+1. Open RustyRAR and choose **Help > Set Up the Finder Menu…**. The page shows whether the menu is on.
+2. Click **Open System Settings…** and turn on RustyRAR in the list.
+
+You can also go there yourself. On macOS 15 and later, open **System Settings > General > Login Items & Extensions**. RustyRAR can be under **File Providers** or **Finder**, depending on the version of macOS. On macOS 13 and 14, open **System Settings > Privacy & Security > Extensions**.
+
+To choose what the menu shows, open **RustyRAR > Settings…** and click **Finder Menu**. Changes count from the next time you open the menu.
+
+### Open Archives with a Double-Click
+
+Open **RustyRAR > Settings…**, click **File Types**, and select the types that RustyRAR should open. macOS may ask you to confirm.
+
+To give a type back to another app, select such a file in Finder and choose **File > Get Info**. Choose the app under **Open with** and click **Change All**.
+
+### If macOS Refuses to Open the App
+
+This happens with an app from a release, or one that was built on another Mac. The app has no signature from a developer known to Apple, and Apple has not checked it (it is not "notarized").
+
+Apple warns that apps like this can be harmful. Go on only if you trust the place you got the app from, or build it yourself.
+
+1. Put RustyRAR in the Applications folder and try to open it once. Close the warning.
+2. Open **System Settings > Privacy & Security** and scroll down to **Security**.
+3. Click **Open Anyway**. The button is there for about an hour after you tried to open the app.
+4. Confirm, and enter your login password if macOS asks for it.
+
+A new version can need this again. Apple describes it in [Open a Mac app from an unknown developer](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac). The security settings of your Mac can stay as they are.
+
+### Known Limits
+
+See [Known limits of the Mac app](docs/mac-known-limits.md), for example if the menu is missing in iCloud Drive or your disks have the wrong icon.
+
 ## Desktop vs CLI
 
 Both executables share the same Rust engine (`rustyrar-core`):
@@ -122,6 +187,8 @@ rustyrar.exe create small.7z .\folder --dictionary 128M --word 128 --solid-block
 ```text
 crates/rustyrar-core   Standalone Rust archive, encryption & security engine
 crates/rustyrar-cli    Standalone command-line tool (rustyrar.exe)
+crates/rustyrar-ffi    C interface to the engine, for the Mac app
+macos/                 Native Mac app and Finder menu, in Swift
 desktop/               Tauri v2 + React + TypeScript + Tailwind + shadcn/ui + GSAP GUI
 scripts/               NSIS Windows installer & HKCU context menu scripts
 scripts/bench-7z.sh    Compare Ultra 7Z sizes with 7-Zip's best (needs 7z)
@@ -131,6 +198,20 @@ docs/                  Brand guidelines
 ```
 
 ## Building from Source
+
+### macOS
+
+`macos/install.sh` builds and installs the app, see [Mac App](#mac-app). To only build it, run
+`macos/build-app.sh`, or `macos/build-app.sh --universal` for both Apple silicon and Intel. The
+result is `macos/build/RustyRAR.app`. The tests need Xcode:
+
+```sh
+MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release -p rustyrar-ffi
+swift test --package-path macos
+```
+
+Some tests compare with 7-Zip. They need the `7z` command from Homebrew's `p7zip` and are skipped
+without it.
 
 ### Linux
 
@@ -205,7 +286,7 @@ makensis "/DWINPTHREAD_DLL=C:\msys64\ucrt64\bin\libwinpthread-1.dll" scripts\ins
 
 ## Privacy
 
-RustyRAR runs 100% offline with zero accounts, analytics, or telemetry. It connects online only to check `github.com/Sujalx77/Rustyrar/releases/latest` for updates (and to download the official installer when you click **Update now**).
+RustyRAR runs 100% offline with zero accounts, analytics, or telemetry. It connects online only to check `github.com/Sujalx77/Rustyrar/releases/latest` for updates (and to download the official installer when you click **Update now**). The Mac app does not check for updates and makes no connections.
 
 ## Acknowledgements
 

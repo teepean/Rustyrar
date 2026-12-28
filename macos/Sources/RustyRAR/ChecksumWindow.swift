@@ -82,7 +82,7 @@ import RustyRARKit
         scroll.autohidesScrollers = true
 
         let summary = NSTextField(wrappingLabelWithString: rows.report.summary)
-        summary.textColor = .secondaryLabelColor
+        summary.textColor = .labelColor
         summary.isSelectable = false
         summary.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let copyAll = NSButton(title: L("Copy All"), target: self, action: #selector(copyAll(_:)))
@@ -132,7 +132,6 @@ import RustyRARKit
         case "kind": label.stringValue = item.kind?.label ?? ""
         default:
             label.stringValue = item.value
-            label.textColor = item.kind == nil ? .secondaryLabelColor : .labelColor
             label.font = item.kind == nil ? .systemFont(ofSize: NSFont.systemFontSize) : Self.valueFont
             label.toolTip = item.kind == nil ? item.value : nil
             // The name comes with it, as VoiceOver can read a value on its own.

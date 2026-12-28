@@ -25,7 +25,7 @@ struct CompressSheet: View {
                         if form.canSplit { splitRow }
                     }
                     if form.ignoresPassword {
-                        Caption(text: fill(L("%@ archives can't have a password, so this one will not be encrypted."), form.format.label), symbol: "lock.open")
+                        Caption(text: fill(L("%@ archives can't have a password, so this one will not be encrypted."), form.format.label), symbol: "lock.open", isImportant: true)
                     }
                     if form.hasCompressionSettings || form.canEncryptNames { advanced }
                 }
@@ -55,7 +55,7 @@ struct CompressSheet: View {
                 }
             }
             .font(.callout).foregroundColor(.secondary)
-            if let unreadable = form.count?.unreadableText { Caption(text: unreadable, symbol: "exclamationmark.triangle") }
+            if let unreadable = form.count?.unreadableText { Caption(text: unreadable, symbol: "exclamationmark.triangle", isImportant: true) }
         }
     }
 
@@ -65,7 +65,7 @@ struct CompressSheet: View {
         FormRow(label: L("Name")) {
             TextField(L("Name"), text: $form.name).textFieldStyle(.roundedBorder).labelsHidden().focused($isNameFocused)
                 .accessibilityLabel(L("Name of the archive"))
-            if let note = form.nameNote { Caption(text: note, symbol: form.isNameTaken ? "info.circle" : nil) }
+            if let note = form.nameNote { Caption(text: note, symbol: form.isNameTaken ? "info.circle" : nil, isImportant: true) }
         }
     }
 
@@ -99,7 +99,7 @@ struct CompressSheet: View {
             }
             .pickerStyle(.segmented).labelsHidden()
             if form.level == .ultra {
-                Caption(text: L("Smallest file. Slower, and uses more memory."))
+                Caption(text: L("Smallest file. Slower, and uses more memory."), isImportant: true)
             } else if form.format != .sevenZ, form.level == .maximum {
                 Caption(text: L("For the smallest file, choose 7Z and Ultra."))
             }
@@ -112,7 +112,7 @@ struct CompressSheet: View {
             PasswordField(label: L("Repeat the password"), text: $form.passwordAgain, isShown: showsPassword, prompt: L("Repeat the password"))
                 .disabled(form.password.isEmpty && form.passwordAgain.isEmpty)
             Toggle(L("Show Password"), isOn: $showsPassword)
-            if form.namesStayReadable { Caption(text: L("The names of the files can be read without the password."), symbol: "eye") }
+            if form.namesStayReadable { Caption(text: L("The names of the files can be read without the password."), symbol: "eye", isImportant: true) }
         }
     }
 
@@ -132,7 +132,7 @@ struct CompressSheet: View {
                 }
                 .fixedSize().accessibilityLabel(L("Usual sizes"))
             }
-            if let note = form.splitNote { Caption(text: note) }
+            if let note = form.splitNote { Caption(text: note, isImportant: true) }
         }
     }
 

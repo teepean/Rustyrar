@@ -31,7 +31,7 @@ struct ExtractSheet: View {
                             .labelsHidden().fixedSize()
                             if form.replaces {
                                 Caption(text: L("Files with the same names are replaced without a question. Press Command-Return or click Extract."),
-                                        symbol: "exclamationmark.triangle")
+                                        symbol: "exclamationmark.triangle", isImportant: true)
                             }
                         }
                         FormRow(label: L("Password")) {

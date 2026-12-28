@@ -32,7 +32,7 @@ struct FinderPane: View {
                 column(L("For All Files and Folders"), items.filter { !Self.forArchives.contains($0.command) })
             }
             if model.isMenuEmpty {
-                Caption(text: L("Without any items, RustyRAR shows nothing in Finder's menu."), symbol: "info.circle", lines: nil)
+                Caption(text: L("Without any items, RustyRAR shows nothing in Finder's menu."), symbol: "info.circle", lines: nil, isImportant: true)
             }
             Caption(text: L("Changes apply the next time the menu opens."), lines: nil)
         }
@@ -51,7 +51,7 @@ struct FinderPane: View {
             } buttons: {
                 Button(L("Open System Settings…"), action: openSystemSettings)
             }
-            if !model.isExtensionOn { Caption(text: L("Turn on RustyRAR in the list of Finder extensions in System Settings. Only macOS can do this. If RustyRAR is not in the list, open it once from the Applications folder, or install it again."), lines: nil) }
+            if !model.isExtensionOn { Caption(text: L("Turn on RustyRAR in the list of Finder extensions in System Settings. Only macOS can do this. If RustyRAR is not in the list, open it once from the Applications folder, or install it again."), lines: nil, isImportant: true) }
         }
     }
 
