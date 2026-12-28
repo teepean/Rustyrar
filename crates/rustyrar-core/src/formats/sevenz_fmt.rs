@@ -501,14 +501,16 @@ pub fn list_7z(
     let source = Cancellable::new(MultiVolumeReader::open(&vol_set)?, cancel);
     let mut reader = Reader::new(source, password, physical_memory() / 4)?;
     let mut targets = reader.link_targets(cancel)?;
-    let archive = reader.archive;
+    let mut archive = reader.archive;
     let archive_encrypted = archive.blocks.iter().any(is_encrypted);
     let methods: Vec<String> = archive.blocks.iter().map(method_names).collect();
     let mut listed = Listed::default();
 
-    for (i, (f, block)) in
-        archive.files.iter().zip(&archive.stream_map.file_block_index).enumerate()
-    {
+    // Each entry of the library is given free when it is in the listing, so that its name is not
+    // there twice for longer.
+    let files = std::mem::take(&mut archive.files);
+    for (i, (f, block)) in files.into_iter().zip(&archive.stream_map.file_block_index).enumerate() {
+        let f = &f;
         cancel.check()?;
         let Some(norm) = listed.path(f.name()) else {
             continue;
