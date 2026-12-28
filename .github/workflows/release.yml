@@ -6,20 +6,43 @@ on:
       - "v*"
   workflow_dispatch:
 
+# Only the last job may write.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # The app shows the version from this file, and the release files have that of the tag.
+      - name: Compare the tag with the version of the app
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/rustyrar-native/Cargo.toml | head -n 1)"
+          if [[ "$TAG" != "v$VERSION" ]]; then
+            echo "::error::The tag is $TAG, but the version in crates/rustyrar-native/Cargo.toml is $VERSION. Change the version, or use the tag v$VERSION."
+            exit 1
+          fi
+
   tests:
-    permissions:
-      contents: read
+    needs: version
     uses: ./.github/workflows/ci.yml
 
   build-windows:
+    needs: version
     runs-on: windows-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -34,9 +57,12 @@ jobs:
       - name: Resolve version
         id: version
         shell: pwsh
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
         run: |
-          if ("${{ github.ref_type }}" -eq "tag") {
-            $ver = "${{ github.ref_name }}".TrimStart("v")
+          if ($env:REF_TYPE -eq "tag") {
+            $ver = $env:TAG.TrimStart("v")
           } else {
             $match = Select-String -Path "crates/rustyrar-native/Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"'
             $ver = $match.Matches[0].Groups[1].Value
@@ -71,8 +97,10 @@ jobs:
 
       - name: Build Windows installer (NSIS)
         shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $ver = "${{ steps.version.outputs.version }}"
+          $ver = $env:VERSION
           makensis "/DAPP_VERSION=$ver" "/DOUT_FILE=..\target\release\RustyRAR-v$ver-windows-x64-setup.exe" "scripts\installer.nsi"
 
       - name: Upload Windows installer artifact
@@ -83,10 +111,13 @@ jobs:
           if-no-files-found: error
 
   build-macos:
+    needs: version
     runs-on: macos-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -98,9 +129,12 @@ jobs:
 
       - name: Resolve version
         id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
         run: |
-          if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            VER="${GITHUB_REF_NAME#v}"
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            VER="${TAG#v}"
           else
             VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/rustyrar-native/Cargo.toml | head -n 1)"
           fi
@@ -121,17 +155,21 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$APP"
 
       - name: Package DMG
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          VER="${{ steps.version.outputs.version }}"
+          DMG="target/release/RustyRAR-v${VERSION}-macos-universal.dmg"
           STAGING="$(mktemp -d)"
           cp -R "macos/build/RustyRAR.app" "$STAGING/RustyRAR.app"
+          codesign --verify --deep --strict --verbose=2 "$STAGING/RustyRAR.app"
           ln -s /Applications "$STAGING/Applications"
           mkdir -p "target/release"
           hdiutil create \
             -volname "RustyRAR" \
             -srcfolder "$STAGING" \
             -ov -format UDZO \
-            "target/release/RustyRAR-v${VER}-macos-universal.dmg"
+            "$DMG"
+          hdiutil verify "$DMG"
           rm -rf "$STAGING"
 
       - name: Upload macOS DMG artifact
@@ -145,6 +183,8 @@ jobs:
     needs: [tests, build-windows, build-macos]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download build artifacts
         uses: actions/download-artifact@v8
