@@ -47,6 +47,8 @@ import Foundation
     private var retries: [Job.ID: Retry] = [:]
     /// Jobs that left a file of the user somewhere else, until the user has seen it.
     private var untold: Set<Job.ID> = []
+    /// Finished jobs with something to read, until the progress window has taken them.
+    private var unseen: Set<Job.ID> = []
     /// The extractions that have not all ended, by their request.
     private var extractions: [UUID: Extractions] = [:]
     /// Those who wait for the end of a job.
@@ -159,6 +161,7 @@ import Foundation
     public func tryAgain(_ ids: [Job.ID]) {
         let ids = ids.filter { retries[$0] != nil }
         let again = ids.compactMap { retries.removeValue(forKey: $0) }
+        unseen.subtract(ids)
         jobs.removeAll { ids.contains($0.id) }
         let request = UUID(), count = again.filter { if case .extract = $0.work { return true } else { return false } }.count
         again.forEach { add($0.work, $0.known, $0.existing, request: request, of: count) }
@@ -170,6 +173,9 @@ import Foundation
         ids.forEach { retries[$0] = nil }
         untold.subtract(ids)
     }
+
+    /// The progress window has its own copies of these now, so they can be forgotten.
+    public func wasTaken(_ jobs: [Job]) { unseen.subtract(jobs.lazy.filter(\.state.isFinished).map(\.id)) }
 
     /// False if a job left a file of the user somewhere else, and the user may not have seen that.
     public var isAllTold: Bool { untold.isEmpty }
@@ -298,6 +304,7 @@ import Foundation
             job.result = result
             job.skipped = result?.summary?.skipped ?? []
             job.state = state
+            if job.mustBeRead { unseen.insert(id) }
         }
         tellWatchers(of: id, state)
         noteExtraction(id)
@@ -319,8 +326,10 @@ import Foundation
     private func forgetOld() {
         var extra = jobs.filter(\.state.isFinished).count - Self.finishedLimit
         guard extra > 0 else { return }
+        // Not what the user still has to be told, or can try again.
+        let needed = unseen.union(untold).union(retries.keys)
         jobs.removeAll { job in
-            guard extra > 0, job.state.isFinished else { return false }
+            guard extra > 0, job.state.isFinished, !needed.contains(job.id) else { return false }
             extra -= 1
             return true
         }

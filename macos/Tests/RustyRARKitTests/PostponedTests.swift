@@ -645,6 +645,71 @@ final class ReplacementNotesTests: XCTestCase {
         XCTAssertTrue(queue.isAllTold)
     }
 
+    /// The queue forgets old jobs. With so many that were waiting behind it, that would be the one that matters.
+    func testManyWaitingJobsHideNothing() async throws {
+        let archive = try folder.file("x.zip"), left = LeftFile(path: URL(exactPath: "/x/a"), now: nil, reason: "")
+        for quits in [false, true] {
+            for (work, error) in [(JobWork.extract(ExtractRequest(archivePath: archive, target: .here)), EngineError(code: "cancelled", message: "", leftFiles: [left])),
+                                  (.test(archive), EngineError(code: "damaged", message: "")), (.test(archive), nil)] as [(JobWork, EngineError?)] {
+                queue = JobQueue(engine: engine, email: { _ in }, freeSpace: { _ in nil })
+                let started = Signal(), goOn = Stop()
+                engine.onExtract = { _, _ in started.set(); goOn.wait(); throw error! }
+                engine.onTest = { path, _, _ in
+                    started.set()
+                    goOn.wait()
+                    if let error { throw error }
+                    return tested(path)
+                }
+                var session = ProgressSession()
+                let id = queue.add(work)
+                await started.wait()
+                for _ in 1...150 { queue.add(.test(archive)) }
+                session.update(queue.jobs)
+                if quits {
+                    async let isAllTold = queue.cancelToQuit()
+                    while queue.jobs.contains(where: { $0.state == .waiting }) { await Task.yield() }
+                    goOn.signal()
+                    let mayQuit = await isAllTold
+                    XCTAssertEqual(mayQuit, error?.leftFiles.isEmpty ?? true)
+                } else {
+                    async let end: Void = queue.cancelAll()
+                    while queue.jobs.contains(where: { $0.state == .waiting }) { await Task.yield() }
+                    goOn.signal()
+                    await end
+                }
+                // The window looks only now.
+                session.update(queue.jobs)
+                XCTAssertEqual(session.problems.map(\.id), error?.leftFiles.isEmpty == false ? [id] : [])
+                // It was too late to cancel, and the archive is fine.
+                XCTAssertEqual(session.tested.map(\.id), error == nil ? [id] : [])
+                XCTAssertEqual(session.ending, error?.leftFiles.isEmpty == true ? .closeNow : .stay)
+                XCTAssertLessThanOrEqual(queue.jobs.count, 101)
+                // Then it can go like the others.
+                queue.wasTaken(queue.jobs)
+                queue.wasSeen([id])
+                engine.onTest = { path, _, _ in tested(path) }
+                queue.add(.test(archive))
+                await queue.waitUntilFinished()
+                XCTAssertFalse(queue.jobs.contains { $0.id == id })
+            }
+        }
+    }
+
+    /// Not cancelled: many jobs end before the window looks again.
+    func testManyJobsThatEndQuicklyHideNothing() async throws {
+        let archive = try folder.file("x.zip"), bad = try folder.file("bad.zip")
+        engine.onTest = { path, _, _ in
+            if path == bad { throw EngineError(code: "damaged", message: "") }
+            return tested(path)
+        }
+        let id = queue.add(.test(bad))
+        for _ in 1...150 { queue.add(.checksum([archive], [.md5])) }
+        await queue.waitUntilFinished()
+        var session = ProgressSession()
+        session.update(queue.jobs)
+        XCTAssertEqual(session.problems.map(\.id), [id])
+    }
+
     // ---- A disk that does not answer ----
 
     /// `isStuck` tells for which files. They are let go at the end.

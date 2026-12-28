@@ -392,6 +392,7 @@ public final class Arrival: @unchecked Sendable {
     /// that better. Can wait for a disk, and only after `untilFree`.
     func changed() -> Change? {
         if let known = known.first(where: isOther) { return Change(file: known.file, archive: known.archive) }
+        let names = met.isEmpty ? [] : Set(volumes.flatMap { $0.1.files.map { folded($0.file.lastPathComponent) } })
         for (archive, set) in volumes {
             for (file, ids) in set.files {
                 let place = met.isEmpty ? nil : Place(file)
@@ -399,7 +400,7 @@ public final class Arrival: @unchecked Sendable {
                 if isOther(volume) { return Change(file: file, archive: archive) }
             }
             // It was just moved aside when the folder was read.
-            let set = met.isEmpty ? nil : Place(setOf: set.files.first?.file ?? archive), names = Set(volumes.flatMap { $0.1.files.map { folded($0.file.lastPathComponent) } })
+            let set = met.isEmpty ? nil : Place(setOf: set.files.first?.file ?? archive)
             if let note = met.first(where: { $0.set != nil && $0.set == set && !names.contains(folded($0.file.lastPathComponent)) && $0.isReplaced }) {
                 return Change(file: note.file, archive: archive)
             }

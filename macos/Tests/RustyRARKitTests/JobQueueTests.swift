@@ -229,7 +229,11 @@ final class JobQueueTests: XCTestCase {
     func testFinishedJobsDoNotPileUp() async throws {
         let archive = try folder.file("a")
         (0..<(JobQueue.finishedLimit + 20)).forEach { _ in queue.add(.test(archive)) }
-        let last = queue.jobs.last?.id
+        await queue.waitUntilFinished()
+        // The window has not looked yet.
+        XCTAssertEqual(queue.jobs.count, JobQueue.finishedLimit + 20)
+        queue.wasTaken(queue.jobs)
+        let last = queue.add(.test(archive))
         await queue.waitUntilFinished()
         XCTAssertEqual(queue.jobs.count, JobQueue.finishedLimit)
         XCTAssertEqual(queue.jobs.last?.id, last)

@@ -623,6 +623,28 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
         XCTAssertEqual(rows.first, "Photos")
     }
 
+    /// The model has its own copies of finished jobs. Without a window, as that would open.
+    func testTheQueueForgetsWhatTheModelHas() async throws {
+        let queue = JobQueue(engine: RustEngine()), model = ProgressModel(queue: queue), call = UUID()
+        let bad = folder.appending(exactName: "bad.zip")
+        XCTAssertTrue(FileManager.default.createFile(atPath: bad.exactPath, contents: Data("bad".utf8)))
+        XCTAssertTrue(queue.needed.mayReplace(archive, call: call))
+        let changed = queue.add(.test(archive)), failed = queue.add(.test(bad))
+        XCTAssertEqual(rename(archive.exactPath, archive.exactPath + ".old"), 0)
+        XCTAssertTrue(FileManager.default.createFile(atPath: archive.exactPath, contents: Data()))
+        queue.needed.endReplacement(call: call)
+        try await waitHere(while: !queue.jobs.allSatisfy(\.state.isFinished))
+        model.update(queue.jobs)
+        for _ in 1...150 { queue.add(.test(bad)) }
+        await queue.cancelAll()
+        // The one that can be tried again stays until the window closes.
+        XCTAssertTrue(queue.jobs.contains { $0.id == changed })
+        XCTAssertFalse(queue.jobs.contains { $0.id == failed })
+        model.update(queue.jobs)
+        XCTAssertTrue(Set(model.session.problems.map(\.id)).isSuperset(of: [changed, failed]))
+        XCTAssertTrue(model.canTryAgain)
+    }
+
     /// Nothing is shown here: the window is made only when there is news.
     func testClosingTheProgressWindowForgetsThePassword() async throws {
         let queue = JobQueue(engine: RustEngine()), call = UUID()

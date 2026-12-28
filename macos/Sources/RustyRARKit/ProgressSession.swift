@@ -88,6 +88,13 @@ extension Job {
         if case .failed = state { return true }
         return !skipped.isEmpty || !leftFiles.isEmpty
     }
+
+    /// The window stays open for it.
+    var mustBeRead: Bool {
+        if isProblem { return true }
+        if case .tested = result { return true }
+        return false
+    }
 }
 
 extension Job {

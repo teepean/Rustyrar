@@ -146,6 +146,7 @@ private final class EscapeWindow: NSWindow {
     func update(_ jobs: [Job]) {
         var next = session
         next.update(jobs)
+        queue.wasTaken(jobs)
         if next.current?.id != session.current?.id { rate = ProgressRate() }
         if let job = next.current, let progress = job.progress {
             rate.update(progress, isWorking: job.state == .running && !progress.paused && !isJobWaiting,
