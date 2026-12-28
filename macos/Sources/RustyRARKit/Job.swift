@@ -140,8 +140,8 @@ public enum RefusedPasswords: Sendable {
 @MainActor public protocol JobPrompter: AnyObject {
     /// Nil cancels the job.
     func password(for archive: URL, _ refused: RefusedPasswords) async -> String?
-    /// `isNeeded` if it is an archive that a job or a window still needs. Then `.replace` counts as `.keepBoth`.
-    func conflict(_ file: URL, isNeeded: Bool) async -> (ConflictChoice, applyToAll: Bool)
+    /// `refusal` tells why it can't be replaced, for example because a job or a window still needs it. Then `.replace` counts as `.keepBoth`.
+    func conflict(_ file: URL, refusal: NeededArchives.Refusal?) async -> (ConflictChoice, applyToAll: Bool)
     /// Another folder, because `insteadOf` can't be used. Nil cancels the job.
     func destination(insteadOf: URL, reason: String) async -> URL?
     /// False cancels the job.

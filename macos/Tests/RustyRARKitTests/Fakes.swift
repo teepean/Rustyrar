@@ -6,7 +6,7 @@ import XCTest
 final class FakeEngine: ArchiveEngine, @unchecked Sendable {
     struct Call {
         /// Signalled when the call is cancelled.
-        let cancelled = DispatchSemaphore(value: 0)
+        let cancelled = Stop()
         var progress: @Sendable (ProgressEvent) -> Void = { _ in }
         var conflict: @Sendable (URL) -> ConflictChoice = { _ in .skip }
         var replace: (@Sendable (URL) -> Bool)?
@@ -121,9 +121,9 @@ let cancelled = EngineError(code: "cancelled", message: "")
         return await onPassword(wrong)
     }
 
-    func conflict(_ file: URL, isNeeded: Bool) async -> (ConflictChoice, applyToAll: Bool) {
+    func conflict(_ file: URL, refusal: NeededArchives.Refusal?) async -> (ConflictChoice, applyToAll: Bool) {
         asked.append("conflict \(file.lastPathComponent)")
-        if isNeeded { needed.append(file.lastPathComponent) }
+        if refusal != nil { needed.append(file.lastPathComponent) }
         return await onConflict(file)
     }
 

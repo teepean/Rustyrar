@@ -16,12 +16,16 @@ import XCTest
         XCTAssertFalse(opened.quitsByItself)
     }
 
-    func testAsksOnlyWhenWorkWouldBeLost() {
+    func testWhatQuittingDoes() {
         var life = AppLife(startedByRequest: false, isWorking: false, isBusy: true, hasWindow: true, isQuitting: false)
         // An open message is no reason to ask.
-        XCTAssertFalse(life.asksBeforeQuitting)
+        XCTAssertEqual(life.quitting, .now)
+        life.hasUntold = true
+        XCTAssertEqual(life.quitting, .tell)
         life.isWorking = true
-        XCTAssertTrue(life.asksBeforeQuitting)
+        XCTAssertEqual(life.quitting, .ask)
+        life.isQuitting = true
+        XCTAssertEqual(life.quitting, .isAsking)
     }
 
     // ---- What arrives while the app quits ----

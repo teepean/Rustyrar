@@ -1,6 +1,7 @@
 /* Written by scripts/export-strings.py. Do not edit. */
 "\"%@\" already exists." = "\"%@\" already exists.";
 "\"%@\" and other items can't be read." = "\"%@\" and other items can't be read.";
+"\"%@\" can be a part of \"%@\", and was replaced by another file in the meantime. So nothing was done. Try again to use the new file." = "\"%@\" can be a part of \"%@\", and was replaced by another file in the meantime. So nothing was done. Try again to use the new file.";
 "\"%@\" can't be extracted on its own, because the archive has both a file and a folder with this name." = "\"%@\" can't be extracted on its own, because the archive has both a file and a folder with this name.";
 "\"%@\" can't be read." = "\"%@\" can't be read.";
 "\"%@\" could not be extracted." = "\"%@\" could not be extracted.";
@@ -157,6 +158,7 @@
 "Hide Others" = "Hide Others";
 "Hide RustyRAR" = "Hide RustyRAR";
 "It can have another password than the other items." = "It can have another password than the other items.";
+"It can't be replaced now, because RustyRAR could not check whether it is still needed." = "It can't be replaced now, because RustyRAR could not check whether it is still needed.";
 "It can't be replaced now, because RustyRAR still needs this archive for a window or for other work." = "It can't be replaced now, because RustyRAR still needs this archive for a window or for other work.";
 "Items in the Menu" = "Items in the Menu";
 "Its contents are %@ times larger than the archive. It could be made to fill your disk." = "Its contents are %@ times larger than the archive. It could be made to fill your disk.";
@@ -342,6 +344,7 @@
 "put these items into a new archive beside them" = "put these items into a new archive beside them";
 "replaced by a later item" = "replaced by a later item";
 "same name twice" = "same name twice";
+"saved with a number, because it could not be checked whether the file with this name is still needed" = "saved with a number, because it could not be checked whether the file with this name is still needed";
 "saved with a number, because the archive with this name is still needed" = "saved with a number, because the archive with this name is still needed";
 "show what is in these archives" = "show what is in these archives";
 "test these archives" = "test these archives";

@@ -7,6 +7,7 @@ final class TestFolder {
     let url: URL
 
     init() throws {
+        _ = Watchdog.shared
         let parent = ProcessInfo.processInfo.environment["TMPDIR"] ?? NSTemporaryDirectory()
         // Resolved, because the engine and `lstat` see through /tmp and /var.
         let path = try XCTUnwrap(realpath(parent, nil))
@@ -59,30 +60,71 @@ func noise(_ count: Int) -> Data {
     return data.prefix(count)
 }
 
-/// Something that happens once, and that others can wait for.
+/// So long a test waits for what should come in a moment, also when the Thread Sanitizer makes all of it slow.
+private let patience = 30.0
+
+/// Something that happens once, and that others can wait for. A mistake fails the test, and does not stop all of them.
 final class Signal: @unchecked Sendable {
-    private let lock = NSLock()
-    private var isSet = false
-    private var waiting: [CheckedContinuation<Void, Never>] = []
+    /// For what must be cancelled, as it does not end on its own.
+    static var never: Signal { Signal(patience: nil) }
+
+    private let gate = Gate(), done = Shared(false), limit: Double?
+
+    init() { limit = patience }
+    private init(patience: Double?) { limit = patience }
+
+    var isDone: Bool { done.value }
 
     func set() {
-        let waiting = lock.withLock {
-            isSet = true
-            defer { self.waiting = [] }
-            return self.waiting
-        }
-        waiting.forEach { $0.resume() }
+        done.change { $0 = true }
+        gate.open()
     }
 
-    func wait() async {
-        await withCheckedContinuation { continuation in
-            let now = lock.withLock {
-                if !isSet { waiting.append(continuation) }
-                return isSet
-            }
-            if now { continuation.resume() }
+    func wait(file: StaticString = #filePath, line: UInt = #line) async {
+        // Not cancelled with the task, like the work of others that it stands for.
+        await Task.detached { [gate, limit] in
+            guard let limit else { return _ = try? await gate.wait() }
+            let isDone = await gate.wait(atMost: .seconds(limit))
+            if !isDone { XCTFail("It did not happen.", file: file, line: line) }
+        }.value
+    }
+}
+
+/// Holds a thread until somebody lets it go on.
+final class Stop: @unchecked Sendable {
+    private let semaphore = DispatchSemaphore(value: 0)
+
+    func signal() { semaphore.signal() }
+
+    /// For who does something else when nobody does.
+    func wait(timeout: DispatchTime) -> DispatchTimeoutResult { semaphore.wait(timeout: timeout) }
+
+    func wait(file: StaticString = #filePath, line: UInt = #line) {
+        if semaphore.wait(timeout: .now() + patience) == .timedOut { XCTFail("Nobody let it go on.", file: file, line: line) }
+    }
+}
+
+/// Ends all tests when one of them hangs, and tells which one.
+final class Watchdog: NSObject, XCTestObservation, @unchecked Sendable {
+    /// Begins to watch when it is first used.
+    static let shared: Watchdog = {
+        let new = Watchdog()
+        DispatchQueue.main.async { XCTestObservationCenter.shared.addTestObserver(new) }
+        return new
+    }()
+
+    private let current = Shared(0)
+
+    func testCaseWillStart(_ test: XCTestCase) {
+        let number = current.change { $0 += 1; return $0 }, name = test.name
+        DispatchQueue.global().asyncAfter(deadline: .now() + 120) { [current] in
+            guard current.value == number else { return }
+            FileHandle.standardError.write(Data("error: \(name) hangs\n".utf8))
+            exit(1)
         }
     }
+
+    func testCaseDidFinish(_ test: XCTestCase) { current.change { $0 += 1 } }
 }
 
 /// A value for several threads.

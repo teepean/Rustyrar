@@ -10,6 +10,21 @@ func onDisk<Value: Sendable>(_ work: @escaping @Sendable () throws -> Value) asy
     }
 }
 
+/// The same for a look that changes nothing. Ends as soon as the task is cancelled, also if the disk does not answer.
+func lookOnDisk<Value: Sendable>(_ look: @escaping @Sendable () throws -> Value) async throws -> Value {
+    let result = Looked<Value>(), isDone = Gate()
+    diskThreads.async {
+        result.value = Result(catching: look)
+        isDone.open()
+    }
+    try await isDone.wait()
+    guard let value = result.value else { throw CancellationError() }
+    return try value.get()
+}
+
+/// Written before a gate opens, and read after.
+private final class Looked<Value>: @unchecked Sendable { var value: Result<Value, Error>? }
+
 /// The first of the files that is not there.
 func firstMissing(of files: [URL]) -> URL? {
     files.first { file in

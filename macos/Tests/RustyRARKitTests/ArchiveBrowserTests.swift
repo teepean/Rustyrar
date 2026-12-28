@@ -124,7 +124,7 @@ import XCTest
 
     /// The present engine reads to the end, whatever happens.
     func testClosingCancelsAndIgnoresALateAnswer() async throws {
-        let started = Signal(), cancelled = Signal(), answer = DispatchSemaphore(value: 0)
+        let started = Signal(), cancelled = Signal(), answer = Stop()
         engine.onList = { path, _ in
             started.set()
             answer.wait()
@@ -147,7 +147,7 @@ import XCTest
     }
 
     func testANewerReadingWins() async throws {
-        let started = Signal(), answer = DispatchSemaphore(value: 0), calls = Shared(0)
+        let started = Signal(), answer = Stop(), calls = Shared(0)
         engine.onList = { path, _ in
             if calls.change({ $0 += 1; return $0 }) == 1 {
                 started.set()

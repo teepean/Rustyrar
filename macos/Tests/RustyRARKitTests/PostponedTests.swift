@@ -23,7 +23,8 @@ final class ReplacementNotesTests: XCTestCase {
         let looks = Shared(0), me = Shared<NeededArchives?>(nil)
         let needed = NeededArchives { step in
             let count = step == .looked ? looks.change { $0 += 1; return $0 } : 1
-            work(me.value!, step, count)
+            // Something can still be looked at when the test is over.
+            if let needed = me.value { work(needed, step, count) }
         }
         me.change { $0 = needed }
         addTeardownBlock { me.change { $0 = nil } }
@@ -41,7 +42,7 @@ final class ReplacementNotesTests: XCTestCase {
         // It has met the note, but that was withdrawn, so this returns.
         let came = try XCTUnwrap(arrival.value)
         XCTAssertTrue(came.mayHaveToWait)
-        await came.untilFree()
+        try await came.untilFree()
         XCTAssertNil(came.changed())
     }
 
@@ -83,15 +84,15 @@ final class ReplacementNotesTests: XCTestCase {
             XCTAssertTrue(needed.mayReplace(file, call: call))
             XCTAssertTrue(needed.mayReplace(other, call: otherCall))
             let arrival = needed.hold(id, [file])
-            let isBlocked = await arrival.isBlocked()
+            let isBlocked = try await arrival.isBlocked()
             XCTAssertTrue(isBlocked)
             let isFree = Shared(false)
-            let waiting = Task { await arrival.untilFree(); isFree.change { $0 = true } }
+            let waiting = Task { try await arrival.untilFree(); isFree.change { $0 = true } }
             // The other call is about another file.
             needed.endReplacement(call: otherCall)
             XCTAssertFalse(isFree.value)
             end()
-            await waiting.value
+            try await waiting.value
             // From now on, it is safe.
             XCTAssertFalse(needed.mayReplace(file, call: call))
             needed.release(id)
@@ -112,9 +113,9 @@ final class ReplacementNotesTests: XCTestCase {
                 let needed = NeededArchives()
                 XCTAssertTrue(needed.mayReplace(volume, call: UUID()))
                 if isDone { try replace(volume) }
-                let arrival = needed.hold(UUID(), [file]), isBlocked = await arrival.isBlocked()
+                let arrival = needed.hold(UUID(), [file]), isBlocked = try await arrival.isBlocked()
                 XCTAssertEqual(isBlocked, isAbout, "\(file.exactPath) \(isDone)")
-                if isAbout { XCTAssertEqual(arrival.changed(), isDone ? volume : nil, file.exactPath) }
+                if isAbout { XCTAssertEqual(arrival.changed()?.file.lastPathComponent, isDone ? volume.lastPathComponent : nil, file.exactPath) }
                 // The other side sees the same.
                 XCTAssertEqual(needed.mayReplace(volume, call: UUID()), !isAbout, file.exactPath)
             }
@@ -128,11 +129,14 @@ final class ReplacementNotesTests: XCTestCase {
             let list = NeededArchives()
             XCTAssertTrue(list.mayReplace(noted, call: UUID()))
             XCTAssertEqual(rename(noted.exactPath, aside.exactPath), 0)
-            let arrival = list.hold(UUID(), [needed]), isBlocked = await arrival.isBlocked()
+            let arrival = list.hold(UUID(), [needed]), isBlocked = try await arrival.isBlocked()
             XCTAssertTrue(isBlocked, needed.lastPathComponent)
             // It goes back.
             XCTAssertEqual(rename(aside.exactPath, noted.exactPath), 0)
             XCTAssertNil(arrival.changed())
+            // The new one comes.
+            try replace(noted)
+            XCTAssertEqual(arrival.changed(), Arrival.Change(file: noted, archive: needed))
         }
     }
 
@@ -144,33 +148,158 @@ final class ReplacementNotesTests: XCTestCase {
         XCTAssertFalse(needed.mayReplace(try folder.file("s.7z.002"), call: UUID()))
     }
 
+    /// The archive is chosen through a link, and what that leads to is moved aside for a moment.
+    func testALinkInTheMiddleOfAReplacement() async throws {
+        let file = try folder.file("b.tar"), aside = path("aside"), alias = path("alias.tar"), step = path("step.tar")
+        XCTAssertEqual(symlink("step.tar", alias.exactPath), 0)
+        XCTAssertEqual(symlink("b.tar", step.exactPath), 0)
+        for isReplaced in [false, true] {
+            let needed = NeededArchives()
+            XCTAssertTrue(needed.mayReplace(file, call: UUID()))
+            XCTAssertEqual(rename(file.exactPath, aside.exactPath), 0)
+            let arrival = needed.hold(UUID(), [alias]), isBlocked = try await arrival.isBlocked()
+            XCTAssertTrue(isBlocked)
+            if isReplaced { try folder.file("b.tar") } else { XCTAssertEqual(rename(aside.exactPath, file.exactPath), 0) }
+            XCTAssertEqual(arrival.changed() != nil, isReplaced)
+        }
+    }
+
+    /// The folder on the way is gone for a moment too, so nothing tells whether the note is about the same file.
+    func testALinkThatCannotBeFollowed() async throws {
+        let sub = folder.folder("sub"), file = sub.appending(exactName: "b.tar"), aside = path("aside"), alias = path("alias.tar")
+        XCTAssertTrue(FileManager.default.createFile(atPath: file.exactPath, contents: Data()))
+        XCTAssertEqual(symlink("sub/b.tar", alias.exactPath), 0)
+        let needed = NeededArchives()
+        XCTAssertTrue(needed.mayReplace(file, call: UUID()))
+        XCTAssertEqual(rename(sub.exactPath, aside.exactPath), 0)
+        let arrival = needed.hold(UUID(), [alias]), isBlocked = try await arrival.isBlocked()
+        XCTAssertTrue(isBlocked)
+        XCTAssertEqual(rename(aside.exactPath, sub.exactPath), 0)
+        XCTAssertNil(arrival.changed())
+        try replace(file)
+        XCTAssertEqual(arrival.changed()?.file, alias)
+    }
+
+    /// Without a note. The file that is there later is not the one that was meant.
+    func testALinkWhoseTargetComesLater() async throws {
+        let alias = path("alias.tar"), needed = NeededArchives()
+        XCTAssertEqual(symlink("b.tar", alias.exactPath), 0)
+        let arrival = needed.hold(UUID(), [alias])
+        try await arrival.untilFree()
+        XCTAssertNil(arrival.changed())
+        try folder.file("b.tar")
+        XCTAssertNotNil(arrival.changed())
+    }
+
+    /// The name that is replaced is another one of the same file, and this one still has it.
+    func testAHardLinkIsStillTheSameArchive() async throws {
+        let file = try folder.file("a.zip"), other = path("other.zip"), needed = NeededArchives()
+        XCTAssertEqual(link(file.exactPath, other.exactPath), 0)
+        XCTAssertTrue(needed.mayReplace(file, call: UUID()))
+        let arrival = needed.hold(UUID(), [other]), isBlocked = try await arrival.isBlocked()
+        XCTAssertTrue(isBlocked)
+        try replace(file)
+        XCTAssertNil(arrival.changed())
+    }
+
+    /// The first bytes of a RAR that has no other volumes, of both kinds.
+    static let wholeRARs = [Data([0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00, 0, 0, 0x73, 0x00, 0x00, 13, 0, 0, 0, 0, 0, 0, 0]),
+                            Data([0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0, 0, 0])]
+
+    func testWhichRARsAreWhole() {
+        let four = Self.wholeRARs[0], five = Self.wholeRARs[1]
+        XCTAssertTrue(isWholeRAR([UInt8](four)) && isWholeRAR([UInt8](five)))
+        func changed(_ data: Data, _ place: Int, _ value: UInt8) -> [UInt8] {
+            var bytes = [UInt8](data)
+            bytes[place] = value
+            return bytes
+        }
+        // A volume, another first header (it is encrypted), and not a RAR.
+        for bytes in [changed(four, 10, 1), changed(four, 9, 0x74), changed(four, 0, 0), changed(five, 15, 1), changed(five, 13, 4), changed(five, 6, 2)] {
+            XCTAssertFalse(isWholeRAR(bytes))
+        }
+        // With an extra area, the flags come one number later. The size of the header can have two bytes.
+        let start = [UInt8](five.prefix(12))
+        XCTAssertTrue(isWholeRAR(start + [5, 1, 1, 0x81, 1, 0]))
+        XCTAssertFalse(isWholeRAR(start + [5, 1, 1, 0x81, 1, 1]))
+        XCTAssertTrue(isWholeRAR(start + [0x85, 1, 1, 0, 4]))
+        XCTAssertFalse(isWholeRAR(start + [0x85, 1, 1, 0, 3]))
+        for count in 0..<16 { XCTAssertFalse(isWholeRAR([UInt8](five.prefix(count))), "\(count)") }
+    }
+
+    /// Their names could be those of volumes, but the archives say that they are not.
+    func testSeparateRARsWithNumbers() async throws {
+        for (index, whole) in Self.wholeRARs.enumerated() {
+            let first = try folder.file("photos\(index) 1.rar", whole), other = try folder.file("photos\(index) 2.rar", whole), needed = NeededArchives()
+            let arrival = needed.hold(UUID(), [first])
+            try await arrival.untilFree()
+            try replace(other)
+            XCTAssertNil(arrival.changed())
+            let late = NeededArchives()
+            XCTAssertTrue(late.mayReplace(other, call: UUID()))
+            let isBlocked = try await late.hold(UUID(), [first]).isBlocked()
+            XCTAssertFalse(isBlocked)
+        }
+    }
+
     func testAnArchiveThatIsAnotherFileNow() async throws {
         let file = try folder.file("a.zip"), first = try folder.file("s.7z.001"), last = try folder.file("s.7z.002"), needed = NeededArchives()
         let whole = needed.hold(UUID(), [file]), split = needed.hold(UUID(), [first])
-        await whole.untilFree()
-        await split.untilFree()
+        try await whole.untilFree()
+        try await split.untilFree()
         XCTAssertNil(whole.changed())
         // Changed in place, it is still the same file.
         try Data("more".utf8).write(to: file)
         XCTAssertNil(whole.changed())
         try replace(file)
-        XCTAssertEqual(whole.changed(), file)
+        XCTAssertEqual(whole.changed()?.file, file)
         XCTAssertNil(split.changed())
         try replace(last)
-        XCTAssertEqual(split.changed(), last)
+        XCTAssertEqual(split.changed()?.file, last)
         let again = needed.hold(UUID(), [file, first])
-        await again.untilFree()
+        try await again.untilFree()
         XCTAssertNil(again.changed())
         // The engine tells this better.
         XCTAssertEqual(unlink(file.exactPath), 0)
         XCTAssertNil(again.changed())
     }
 
+    /// The user agreed to replace two files with a drag. Both can be put back until all is done, so nobody may use them until then.
+    func testTheNotesOfADrag() async throws {
+        let target = folder.folder("target"), files = ["a.zip", "b.zip"], needed = NeededArchives(), replacements = Replacements(needed)
+        let staging = try Staging(in: target), arrivals = Shared<[Arrival]>([])
+        for name in files { for parent in [target, staging.url] { XCTAssertTrue(FileManager.default.createFile(atPath: parent.appending(exactName: name).exactPath, contents: Data())) } }
+        let moves = files.map { Move(from: staging.url.appending(exactName: $0), to: target.appending(exactName: $0), kind: .replace) }
+        let places = try carryOut(moves, mayReplace: replacements.mayAlsoReplace) { a, b in
+            // Between the last look and the exchange.
+            arrivals.change { $0.append(needed.hold(UUID(), [b])) }
+            return swapFiles(a, b)
+        }
+        XCTAssertEqual(places, moves.map(\.to))
+        for arrival in arrivals.value {
+            let isBlocked = try await arrival.isBlocked()
+            XCTAssertTrue(isBlocked)
+        }
+        for move in moves {
+            let isBlocked = try await needed.hold(UUID(), [move.to]).isBlocked()
+            XCTAssertTrue(isBlocked, move.to.lastPathComponent)
+        }
+        replacements.end()
+        for (arrival, move) in zip(arrivals.value, moves) {
+            try await arrival.untilFree()
+            XCTAssertEqual(arrival.changed()?.file, move.to)
+        }
+        XCTAssertFalse(replacements.mayAlsoReplace(moves[0].to))
+        XCTAssertEqual(replacements.kept.map(\.reason), [.needed])
+        staging.remove()
+    }
+
     /// Neither side holds the lock while it looks at a disk.
     @MainActor func testTheMainThreadNeverWaitsForAReplacement() async throws {
-        let reached = Signal(), goOn = DispatchSemaphore(value: 0), file = try folder.file("a.zip"), engine = FakeEngine()
+        let reached = Signal(), goOn = Stop(), file = try folder.file("a.zip"), engine = FakeEngine()
         let needed = NeededArchives { step in
-            guard step == .noted else { return }
+            // In the middle of the look itself.
+            guard step == .looking, !reached.isDone else { return }
             reached.set()
             goOn.wait()
         }
@@ -195,12 +324,12 @@ final class ReplacementNotesTests: XCTestCase {
     func testManyThreads() async throws {
         let needed = NeededArchives(), file = try folder.file("s.7z.001"), volume = try folder.file("s.7z.002")
         let users = Shared(0), problems = Shared<[String]>([]), counts = Shared((replaced: 0, kept: 0))
-        await withTaskGroup(of: Void.self) { group in
+        try await withThrowingTaskGroup(of: Void.self) { group in
             for worker in 1...3 {
                 group.addTask {
                     while counts.value.replaced < 300 {
                         let id = UUID(), arrival = needed.hold(id, [worker % 2 == 0 ? file : volume])
-                        await arrival.untilFree()
+                        try await arrival.untilFree()
                         users.change { $0 += 1 }
                         let changed = arrival.changed()
                         await Task.yield()
@@ -230,6 +359,7 @@ final class ReplacementNotesTests: XCTestCase {
                     }
                 }
             }
+            try await group.waitForAll()
         }
         XCTAssertEqual(problems.value, [])
         XCTAssertGreaterThan(counts.value.kept, 0)
@@ -295,7 +425,7 @@ final class ReplacementNotesTests: XCTestCase {
             XCTAssertFalse(queue.needed.contains(file))
             XCTAssertNil(queue.arrivals[id])
             queue.needed.endReplacement(call: call)
-            await arrival.untilFree()
+            try await arrival.untilFree()
             let next = await queue.end(of: queue.add(.test(file)))
             XCTAssertEqual(next, fine)
             XCTAssertEqual(state(id), .cancelled)
@@ -321,7 +451,7 @@ final class ReplacementNotesTests: XCTestCase {
     /// Without a note: another program saves the archive while other jobs run.
     func testAnArchiveThatChangesBetweenQueuingAndStarting() async throws {
         let volume = try folder.file("s.7z.002")
-        let files = [try folder.file("a.zip"), try folder.file("s.7z.001"), try folder.file("same.zip")], goOn = DispatchSemaphore(value: 0)
+        let files = [try folder.file("a.zip"), try folder.file("s.7z.001"), try folder.file("same.zip")], goOn = Stop()
         let blocker = try folder.file("blocker.zip"), name = blocker.lastPathComponent
         engine.onTest = { path, _, _ in
             if path.lastPathComponent == name { goOn.wait() }
@@ -329,7 +459,7 @@ final class ReplacementNotesTests: XCTestCase {
         }
         queue.add(.test(blocker))
         let ids = files.map { queue.add(.test($0)) }
-        for id in ids { await queue.arrivals[id]?.untilFree() }
+        for id in ids { try await queue.arrivals[id]?.untilFree() }
         try replace(files[0])
         try replace(volume)
         goOn.signal()
@@ -375,7 +505,7 @@ final class ReplacementNotesTests: XCTestCase {
         try replace(file)
         queue.needed.endReplacement(call: call)
         await queue.waitUntilFinished()
-        queue.forgetRetries([next])
+        queue.wasSeen([next])
         queue.tryAgain([next])
         XCTAssertEqual(queue.jobs.last?.id, next)
         XCTAssertTrue(queue.jobs.allSatisfy(\.state.isFinished))
@@ -430,6 +560,9 @@ final class ReplacementNotesTests: XCTestCase {
         XCTAssertEqual(queue.jobs[1].state, .cancelled)
         XCTAssertEqual(queue.jobs.map(\.leftFiles), [[left], [left]])
         XCTAssertTrue(queue.jobs.allSatisfy(\.isProblem))
+        // Also the one that ended well must be seen.
+        queue.wasSeen([queue.jobs[1].id])
+        XCTAssertFalse(queue.isAllTold)
     }
 
     /// The app must not end before the user has seen it.
@@ -444,10 +577,175 @@ final class ReplacementNotesTests: XCTestCase {
             }
             queue.add(.extract(ExtractRequest(archivePath: archive, target: .here)))
             await started.wait()
-            let mustBeSeen = await queue.cancelAll()
-            XCTAssertEqual(mustBeSeen, !files.isEmpty)
+            let isAllTold = await queue.cancelToQuit()
+            XCTAssertEqual(isAllTold, files.isEmpty)
         }
         XCTAssertEqual(queue.jobs.last?.details, ["An empty file may be left here: /x/a (why)"])
+    }
+
+    /// The first job left a file behind, and the second one runs now. The window shows only that one.
+    func testCancellingToQuitAfterAnEarlierProblem() async throws {
+        let archive = try folder.file("x.zip"), left = LeftFile(path: URL(exactPath: "/x/a"), now: nil, reason: ""), started = Signal()
+        engine.onExtract = { _, _ in throw EngineError(code: "io", message: "", leftFiles: [left]) }
+        engine.onTest = { path, _, call in
+            started.set()
+            call.cancelled.wait()
+            throw cancelled
+        }
+        queue.add(.extract(ExtractRequest(archivePath: archive, target: .here)))
+        queue.add(.test(archive))
+        await started.wait()
+        let isAllTold = await queue.cancelToQuit()
+        XCTAssertFalse(isAllTold)
+    }
+
+    /// The answer that the system gets when the user quits.
+    func testTheReplyAtQuitting() async throws {
+        let archive = try folder.file("x.zip"), left = LeftFile(path: URL(exactPath: "/x/a"), now: nil, reason: ""), other = URL(exactPath: "/x/b.zip")
+        for (leaves, comes, answer) in [(false, false, true), (true, false, true), (false, true, true), (true, true, true), (true, false, false)] {
+            let started = Signal(), steps = Shared<[String]>([])
+            engine.onExtract = { _, call in
+                started.set()
+                call.cancelled.wait()
+                throw leaves ? EngineError(code: "io", message: "", leftFiles: [left]) : cancelled
+            }
+            let id = queue.add(.extract(ExtractRequest(archivePath: archive, target: .here)))
+            await started.wait()
+            let (ends, newer) = await quit(queue, ask: { answer }, begin: { steps.change { $0.append("begin") } }, end: {
+                steps.change { $0.append("end") }
+                var late = LateURLs()
+                if comes { late.add(other) { _ in false } }
+                return late
+            }, tell: { steps.change { $0.append("tell") } })
+            XCTAssertEqual(ends, answer && !leaves && !comes)
+            XCTAssertEqual(newer.urls, comes ? [other] : [])
+            XCTAssertEqual(steps.value, !answer ? [] : leaves ? ["begin", "end", "tell"] : ["begin", "end"])
+            if !answer { XCTAssertEqual(state(id), .running) }
+            // The next time, it ends.
+            let isAllTold = await queue.cancelToQuit()
+            XCTAssertEqual(isAllTold, answer || !leaves)
+            XCTAssertTrue(queue.isAllTold)
+        }
+    }
+
+    /// The job ends while the question is open, or nobody asks because nothing runs any more.
+    func testAProblemThatNobodyHasSeen() async throws {
+        let archive = try folder.file("x.zip"), left = LeftFile(path: URL(exactPath: "/x/a"), now: nil, reason: "")
+        engine.onExtract = { _, _ in throw EngineError(code: "io", message: "", leftFiles: [left]) }
+        let id = queue.add(.extract(ExtractRequest(archivePath: archive, target: .here)))
+        await queue.waitUntilFinished()
+        XCTAssertFalse(queue.isAllTold)
+        let (ends, _) = await quit(queue, ask: { true }, begin: {}, end: { LateURLs() }, tell: {})
+        XCTAssertFalse(ends)
+        let again = queue.add(.extract(ExtractRequest(archivePath: archive, target: .here)))
+        await queue.waitUntilFinished()
+        queue.wasSeen([id])
+        XCTAssertFalse(queue.isAllTold)
+        queue.wasSeen([again])
+        XCTAssertTrue(queue.isAllTold)
+    }
+
+    // ---- A disk that does not answer ----
+
+    /// `isStuck` tells for which files. They are let go at the end.
+    private func hangingQueue(limit: Duration = .seconds(10), _ isStuck: @escaping @Sendable (NeededArchives.Step) -> Bool) -> (JobQueue, Stop, Signal) {
+        let goOn = Stop(), reached = Signal()
+        let needed = NeededArchives(limit: limit, disk: { $0.folder.lastPathComponent }) { step in
+            guard isStuck(step) else { return }
+            reached.set()
+            goOn.wait()
+            // For the next one.
+            goOn.signal()
+        }
+        return (JobQueue(engine: engine, email: { _ in }, freeSpace: { _ in nil }, needed: needed), goOn, reached)
+    }
+
+    func testOtherDisksDoNotWaitForOneThatHangs() async throws {
+        let far = folder.folder("far"), near = try folder.file("near.zip")
+        let (queue, goOn, reached) = hangingQueue { if case .arriving(let file) = $0 { return file.folder == far } else { return false } }
+        // More than there are threads for.
+        var stuck: [Arrival] = []
+        for index in 0..<40 {
+            stuck.append(queue.needed.hold(UUID(), [far.appending(exactName: "\(index).zip")]))
+            if index % 10 == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        }
+        await reached.wait()
+        let id = queue.add(.test(near)), end = await queue.end(of: id)
+        XCTAssertEqual(end, fine)
+        // Whoever waits for the other disk can be cancelled.
+        let waiting = Task { try await stuck[0].untilFree() }
+        waiting.cancel()
+        let result = await waiting.result
+        XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError) }
+        goOn.signal()
+        for arrival in stuck { try await arrival.untilFree() }
+    }
+
+    func testQuittingDoesNotWaitForADisk() async throws {
+        let archive = try folder.file("x.zip")
+        let (queue, goOn, reached) = hangingQueue { if case .arriving = $0 { return true } else { return false } }
+        let id = queue.add(.test(archive))
+        await reached.wait()
+        let start = ContinuousClock.now, isAllTold = await queue.cancelToQuit()
+        XCTAssertTrue(isAllTold)
+        XCTAssertLessThan(.now - start, .seconds(5))
+        XCTAssertEqual(queue.jobs.last { $0.id == id }?.state, .cancelled)
+        goOn.signal()
+    }
+
+    /// The engine itself hangs. Reading can be given up, but not what must be cleaned up.
+    func testQuittingWaitsOnlyForWhatWrites() async throws {
+        let archive = try folder.file("x.zip")
+        for writes in [false, true] {
+            let started = Signal(), goOn = Stop(), hasEnded = Shared(false)
+            func work() {
+                started.set()
+                goOn.wait()
+                hasEnded.change { $0 = true }
+            }
+            engine.onTest = { _, _, _ in work(); throw cancelled }
+            engine.onExtract = { _, _ in work(); throw cancelled }
+            queue.add(writes ? .extract(ExtractRequest(archivePath: archive, target: .here)) : .test(archive))
+            await started.wait()
+            if writes { DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { goOn.signal() } }
+            _ = await queue.cancelToQuit(limit: .milliseconds(50))
+            XCTAssertEqual(hasEnded.value, writes)
+            goOn.signal()
+            await queue.waitUntilFinished()
+        }
+    }
+
+    /// The extraction goes on, and keeps the file. The next file does not wait at all.
+    func testAReplacementDoesNotWaitForADisk() async throws {
+        let archive = try folder.file("x.zip"), file = try folder.file("a"), kept = Shared<[Bool]>([])
+        let (queue, goOn, _) = hangingQueue(limit: .milliseconds(200)) { $0 == .looking }
+        engine.onExtract = { request, call in
+            for _ in 0..<20 { kept.change { $0.append(!call.replace!(file)) } }
+            return summary(request.archivePath)
+        }
+        let start = ContinuousClock.now, id = queue.add(.extract(ExtractRequest(archivePath: archive, target: .here)), existing: .replace)
+        await queue.waitUntilFinished()
+        XCTAssertLessThan(.now - start, .seconds(3))
+        XCTAssertEqual(kept.value, Array(repeating: true, count: 20))
+        XCTAssertEqual(queue.jobs.last { $0.id == id }?.skipped.map(\.reason),
+                       ["saved with a number, because it could not be checked whether the file with this name is still needed"])
+        goOn.signal()
+        // When the disk answers again, all is as before.
+        while !queue.needed.mayReplace(file, call: call) { try await Task.sleep(for: .milliseconds(5)) }
+        queue.needed.endReplacement(call: call)
+    }
+
+    // ---- Several jobs ----
+
+    /// A volume that somebody replaced. The user knows the job by the name of its archive.
+    func testTheMessageNamesTheArchiveOfTheJob() async throws {
+        let first = try folder.file("s.7z.001"), last = try folder.file("s.7z.002")
+        XCTAssertTrue(queue.needed.mayReplace(last, call: call))
+        let id = queue.add(.test(first))
+        try replace(last)
+        queue.needed.endReplacement(call: call)
+        let end = await queue.end(of: id)
+        XCTAssertEqual(end, .failed("\"s.7z.002\" can be a part of \"s.7z.001\", and was replaced by another file in the meantime. So nothing was done. Try again to use the new file."))
     }
 
     /// The window reads the archive when nothing is replacing it any more.
@@ -487,13 +785,16 @@ final class ReplacementNotesTests: XCTestCase {
 
     /// Very many archives at once, also of one set as far as their names tell.
     func testManyArchives() async throws {
-        let files = try (1...1000).map { try folder.file("photos \($0).rar", Data()) }
-        let start = ContinuousClock.now
-        let ids = files.map { queue.add(.test($0)) }
-        let added = ContinuousClock.now
-        await queue.waitUntilFinished()
-        print("LAP 1000 archives added: \(added - start), done: \(ContinuousClock.now - added)")
-        XCTAssertEqual(state(ids[999]), fine)
-        XCTAssertTrue(queue.jobs.allSatisfy { $0.state == fine })
+        // Those that say that they are whole, and those that do not tell.
+        for (name, content) in [("photos", ReplacementNotesTests.wholeRARs[1]), ("empty", Data())] {
+            let files = try (1...1000).map { try folder.file("\(name) \($0).rar", content) }
+            let start = ContinuousClock.now
+            let ids = files.map { queue.add(.test($0)) }
+            let added = ContinuousClock.now
+            await queue.waitUntilFinished()
+            print("LAP 1000 archives \(name) added: \(added - start), done: \(ContinuousClock.now - added)")
+            XCTAssertEqual(state(ids[999]), fine)
+            XCTAssertTrue(queue.jobs.allSatisfy { $0.state == fine })
+        }
     }
 }

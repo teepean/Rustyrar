@@ -13,17 +13,44 @@ public struct AppLife {
     public var hasWindow: Bool
     /// The user was asked, or has decided.
     public var isQuitting: Bool
+    /// A job has left a file of the user somewhere else, and the user may not have seen where.
+    public var hasUntold: Bool
 
-    public init(startedByRequest: Bool, isWorking: Bool, isBusy: Bool, hasWindow: Bool, isQuitting: Bool) {
+    public init(startedByRequest: Bool, isWorking: Bool, isBusy: Bool, hasWindow: Bool, isQuitting: Bool, hasUntold: Bool = false) {
         self.startedByRequest = startedByRequest
         self.isWorking = isWorking
         self.isBusy = isBusy
         self.hasWindow = hasWindow
         self.isQuitting = isQuitting
+        self.hasUntold = hasUntold
     }
 
     public var quitsByItself: Bool { startedByRequest && !isWorking && !isBusy && !hasWindow && !isQuitting }
-    public var asksBeforeQuitting: Bool { isWorking }
+
+    public enum Quitting { case now, ask, tell, isAsking }
+
+    /// When the user quits.
+    public var quitting: Quitting {
+        // Only one answer can be given to the system.
+        if isQuitting { return .isAsking }
+        return isWorking ? .ask : hasUntold ? .tell : .now
+    }
+}
+
+/// After `.ask`. Returns whether the app ends, and what it was asked to open meanwhile.
+///
+/// - Parameters:
+///   - begin: the user wants to quit, and the jobs are cancelled next.
+///   - end: they have ended. Returns what came since `begin`.
+///   - tell: shows where files of the user are now. The app stays for that, once.
+@MainActor public func quit(_ queue: JobQueue, limit: Duration = .seconds(10), ask: () async -> Bool,
+                            begin: () -> Void, end: () -> LateURLs, tell: () -> Void) async -> (ends: Bool, newer: LateURLs) {
+    guard await ask() else { return (false, LateURLs()) }
+    begin()
+    let isAllTold = await queue.cancelToQuit(limit: limit)
+    let newer = end()
+    if !isAllTold { tell() }
+    return (isAllTold && !newer.keepsAppRunning, newer)
 }
 
 /// What the app is asked to open while it cancels its jobs in order to quit.

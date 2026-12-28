@@ -41,10 +41,12 @@ import Foundation
     private(set) var arrivals: [Job.ID: Arrival] = [:]
     /// Waiting jobs that can't start yet, because an extraction may just be replacing an archive of theirs. The jobs
     /// behind them can. They wait only for that extraction, which runs already and never waits for a job.
-    private var postponed: Set<Job.ID> = []
+    private var postponed: [Job.ID: Task<Void, Never>] = [:]
     /// Jobs that found another archive than they were added for. With their passwords, as an archive that is made
     /// without one would not be encrypted. Until the user tries again or closes the window.
     private var retries: [Job.ID: Retry] = [:]
+    /// Jobs that left a file of the user somewhere else, until the user has seen it.
+    private var untold: Set<Job.ID> = []
     /// The extractions that have not all ended, by their request.
     private var extractions: [UUID: Extractions] = [:]
     /// Those who wait for the end of a job.
@@ -74,11 +76,12 @@ import Foundation
         /// How many passwords of the user did not work.
         var refused = 0
         /// Files that the user wanted to replace, and that are still needed.
-        var kept: [URL] = []
+        var kept: [Replacements.Kept] = []
         /// Files of the user that the engine could not put back, from all attempts.
         var left: [LeftFile] = []
-        /// The user must read how it ended, also after a cancel.
-        var mustBeSeen = false
+        /// While this is not 0, stopping in the middle would leave something behind. Otherwise it only looks and reads.
+        var writes = 0
+        let hasEnded = Gate()
         let known: KnownPasswords?
         let arrival: Arrival?
 
@@ -137,10 +140,9 @@ import Foundation
         let id = job.id, arrival = needed.hold(id, work.archives)
         arrivals[id] = arrival
         if arrival.mayHaveToWait {
-            postponed.insert(id)
-            Task { [weak self] in
-                await arrival.untilFree()
-                self?.canStart(id)
+            postponed[id] = Task { [weak self] in
+                // Cancelled together with the job.
+                if (try? await arrival.untilFree()) != nil { self?.canStart(id) }
             }
         }
         jobs.append(job)
@@ -150,7 +152,7 @@ import Foundation
 
     private func canStart(_ id: Job.ID) {
         // It may have been cancelled.
-        if postponed.remove(id) != nil { startNext() }
+        if postponed.removeValue(forKey: id) != nil { startNext() }
     }
 
     /// Adds jobs again whose archives have changed, for the files that are there now.
@@ -162,9 +164,18 @@ import Foundation
         again.forEach { add($0.work, $0.known, $0.existing, request: request, of: count) }
     }
 
-    /// The user has seen that these failed, and will not try them again. `jobs` stays as it is, because the progress
-    /// window is just closing, and news would keep it.
-    public func forgetRetries(_ ids: [Job.ID]) { ids.forEach { retries[$0] = nil } }
+    /// The user has seen how these ended, and will not try them again. `jobs` stays as it is, because the progress window is
+    /// just closing, and news would keep it.
+    public func wasSeen(_ ids: [Job.ID]) {
+        ids.forEach { retries[$0] = nil }
+        untold.subtract(ids)
+    }
+
+    /// False if a job left a file of the user somewhere else, and the user may not have seen that.
+    public var isAllTold: Bool { untold.isEmpty }
+
+    /// The user is told now, instead of quitting.
+    public func tell() { untold = [] }
 
     /// The paths that new archives will have when their jobs are done.
     public var plannedArchives: Set<String> {
@@ -203,20 +214,31 @@ import Foundation
         }
     }
 
-    /// Returns when the engine has really ended. True if the user must be told something, such as where a file is that
-    /// could not be put back.
-    @discardableResult
-    public func cancelAll() async -> Bool {
-        var mustBeSeen = false
+    /// Returns when the engine has really ended.
+    public func cancelAll() async { await cancelAll(limit: nil) }
+
+    /// The same before the app ends. Whether it can: not if the user must be told where a file is, once. A disk that does
+    /// not answer must not keep the app, so a job that only looks and reads gets no longer than `limit`. One that writes gets
+    /// its time, because it removes what is not finished, and puts files of the user back.
+    public func cancelToQuit(limit: Duration = .seconds(10)) async -> Bool {
+        await cancelAll(limit: limit)
+        defer { tell() }
+        return isAllTold
+    }
+
+    private func cancelAll(limit: Duration?) async {
         // Again if a job was added in the meantime.
         while true {
             // The user, who perhaps quits, wants to see none of it.
             extractions = [:]
             cancelWaiting()
-            guard let running else { return mustBeSeen }
+            guard let running else { return }
             cancel(running)
-            await running.task?.value
-            if running.mustBeSeen { mustBeSeen = true }
+            guard let limit else {
+                await running.task?.value
+                continue
+            }
+            while await !running.hasEnded.wait(atMost: limit) { if running.writes == 0 { return } }
         }
     }
 
@@ -263,7 +285,7 @@ import Foundation
     private func letGo(_ id: Job.ID) {
         known[id] = nil
         arrivals[id] = nil
-        postponed.remove(id)
+        postponed.removeValue(forKey: id)?.cancel()
         needed.release(id)
     }
 
@@ -305,7 +327,7 @@ import Foundation
     }
 
     private func startNext() {
-        guard running == nil, let index = jobs.firstIndex(where: { $0.state == .waiting && !postponed.contains($0.id) }) else { return }
+        guard running == nil, let index = jobs.firstIndex(where: { $0.state == .waiting && postponed[$0.id] == nil }) else { return }
         jobs[index].state = .running
         let next = Running(jobs[index], known: known[jobs[index].id], arrival: arrivals[jobs[index].id])
         let work = jobs[index].work
@@ -316,12 +338,12 @@ import Foundation
     private func run(_ work: JobWork, _ running: Running) async {
         do {
             let result = try await perform(work, running)
-            running.mustBeSeen = !running.left.isEmpty
+            if !running.left.isEmpty { untold.insert(running.id) }
             finish(running.id, .done(result.userText), result, left: running.left)
             if case .create(_, thenEmail: true) = work, let summary = result.summary { email(summary) }
             if case .checksums(let report) = result { checksums(report) }
         } catch {
-            running.mustBeSeen = !running.left.isEmpty || error is NotPutBack
+            if !running.left.isEmpty || error is NotPutBack { untold.insert(running.id) }
             let state = Self.state(after: error, isCancelled: running.isCancelled)
             if error is ArchiveChanged, state != .cancelled, let job = jobs.last(where: { $0.id == running.id }) {
                 retries[job.id] = Retry(work: job.work, known: running.known, existing: job.existing)
@@ -330,6 +352,14 @@ import Foundation
         }
         self.running = nil
         startNext()
+        running.hasEnded.open()
+    }
+
+    /// Does what must not be stopped in the middle, not even to quit.
+    private func writing<Value>(_ running: Running, _ work: () async throws -> Value) async rethrows -> Value {
+        running.writes += 1
+        defer { running.writes -= 1 }
+        return try await work()
     }
 
     static func state(after error: Error, isCancelled: Bool) -> State {
@@ -356,7 +386,7 @@ import Foundation
             return .extracted(try await extract(request, running, progress))
         case .create(let request, let thenEmail):
             try await check(request.inputs, running)
-            return .created(try await create(request, thenEmail, running, progress))
+            return .created(try await writing(running) { try await create(request, thenEmail, running, progress) })
         case .deliver(let request):
             try await check([request.archivePath], running)
             return .extracted(try await deliver(request, running, progress))
@@ -382,13 +412,13 @@ import Foundation
     /// The archives must still be the files that the user meant. From here on, no extraction replaces them.
     private func checkArrival(_ running: Running) async throws {
         guard let arrival = running.arrival else { return }
-        await arrival.untilFree()
-        if let file = try await onDisk({ arrival.changed() }) { throw ArchiveChanged(file: file) }
+        try await arrival.untilFree()
+        if let change = try await lookOnDisk({ arrival.changed() }) { throw ArchiveChanged(change: change) }
         try stopIfCancelled(running)
     }
 
     private func check(_ files: [URL], _ running: Running) async throws {
-        if let missing = try await onDisk({ firstMissing(of: files) }) { throw JobFailure(text: missingText(missing)) }
+        if let missing = try await lookOnDisk({ firstMissing(of: files) }) { throw JobFailure(text: missingText(missing)) }
         try stopIfCancelled(running)
     }
 
@@ -428,12 +458,12 @@ import Foundation
         let replacements = Replacements(needed)
         let conflict: @Sendable (URL) -> ConflictChoice = { [weak self, needed] file in
             replacements.end()
-            let isNeeded = needed.contains(file)
-            if overwrite, !isNeeded { return .replace }
+            let refusal = needed.refusal(of: file)
+            if overwrite, refusal == nil { return .replace }
             // The engine's thread waits here. `cancel` ends the question, so this always returns.
             let answer = Answer()
             Task { @MainActor in
-                answer.choice = await self?.choice(for: file, isNeeded: isNeeded, running) ?? .skip
+                answer.choice = await self?.choice(for: file, refusal, running) ?? .skip
                 answer.given.signal()
             }
             answer.given.wait()
@@ -448,19 +478,21 @@ import Foundation
             // Also after an error or a cancel.
             defer { replacements.end() }
             do {
-                return try await engine.extract(request, job: running.engineJob, progress: progress, conflict: conflict,
-                                                replace: { replacements.mayReplace($0) })
+                return try await writing(running) {
+                    try await engine.extract(request, job: running.engineJob, progress: progress, conflict: conflict,
+                                             replace: { replacements.mayReplace($0) })
+                }
             } catch let error as EngineError {
                 // Also if the user is asked for another password now, and the next attempt works.
                 running.left += error.leftFiles
                 throw error
             }
         }
-        for file in replacements.kept where !running.kept.contains(file) { running.kept.append(file) }
+        for kept in replacements.kept { keep(kept, running) }
         let start = folder.exactPath.hasSuffix("/") ? folder.exactPath : folder.exactPath + "/"
-        summary.skipped += running.kept.map { file in
+        summary.skipped += running.kept.map { file, reason in
             let path = file.exactPath
-            return SkippedEntry(path: path.hasPrefix(start) ? String(path.dropFirst(start.count)) : file.lastPathComponent, reason: neededText)
+            return SkippedEntry(path: path.hasPrefix(start) ? String(path.dropFirst(start.count)) : file.lastPathComponent, reason: reason.text)
         }
         return summary
     }
@@ -472,24 +504,26 @@ import Foundation
         var password: String?
         let folder = request.destination.deletingLastPathComponent()
         try await confirm(request, in: folder, running)
-        let staging = try await onDisk { try Staging(in: folder) }
+        let staging = try await writing(running) { try await onDisk { try Staging(in: folder) } }
         do {
             try stopIfCancelled(running)
             var summary = try await withPassword(&password, request.archivePath, running) { [engine] password in
                 let extraction = ExtractRequest(archivePath: request.archivePath, target: .custom(staging.url),
                                                 password: password, selectedEntries: [request.entry])
-                return try await engine.extract(extraction, job: running.engineJob, progress: progress, conflict: { _ in .keepBoth })
+                return try await writing(running) {
+                    try await engine.extract(extraction, job: running.engineJob, progress: progress, conflict: { _ in .keepBoth })
+                }
             }
             try stopIfCancelled(running)
             let source = staging.url.appending(exactName: request.entry)
-            if try await onDisk({ firstMissing(of: [source]) }) != nil {
+            if try await lookOnDisk({ firstMissing(of: [source]) }) != nil {
                 throw JobFailure(text: summary.skipped.first?.reason ?? L("Something went wrong."))
             }
-            guard try await onDisk({ try isKind(request.kind, source) }) else { throw JobFailure(text: anotherKindText) }
+            guard try await lookOnDisk({ try isKind(request.kind, source) }) else { throw JobFailure(text: anotherKindText) }
 
             var moves: [Move] = [], open = [(source, request.destination)]
             while let (from, to) = open.popLast() {
-                switch try await onDisk({ try meeting(of: from, with: to) }) {
+                switch try await lookOnDisk({ try meeting(of: from, with: to) }) {
                 case .free: moves.append(Move(from: from, to: to, kind: .new))
                 case .folders(let names):
                     open += names.map { (from.appending(exactName: $0), to.appending(exactName: $0)) }
@@ -500,8 +534,8 @@ import Foundation
                                                         reason: reason))
                 case .taken(let byFolder):
                     // As in an extraction: a file never replaces a folder.
-                    let isNeeded = try await onDisk { [needed] in needed.contains(to) }
-                    switch await choice(for: to, isNeeded: isNeeded, running) {
+                    let refusal = try await lookOnDisk { [needed] in needed.refusal(of: to) }
+                    switch await choice(for: to, refusal, running) {
                     case .replace where !byFolder: moves.append(Move(from: from, to: to, kind: .replace))
                     case .replace, .keepBoth: moves.append(Move(from: from, to: to, kind: .keepBoth))
                     case .skip:
@@ -512,18 +546,22 @@ import Foundation
                 }
                 try stopIfCancelled(running)
             }
-            let (placed, late) = try await onDisk { [moves, needed] in
-                let placed = try carryOut(moves, isNeeded: needed.contains)
-                // Something needs them since the question.
-                return (placed, zip(moves, placed).filter { $0.kind == .replace && $1 != $0.to && needed.contains($0.to) }.map(\.0.to))
+            // The same question as before a replacement by the engine.
+            let replacements = Replacements(needed)
+            let placed = try await writing(running) {
+                try await onDisk { [moves] in
+                    defer { replacements.end() }
+                    return try carryOut(moves, mayReplace: replacements.mayAlsoReplace)
+                }
             }
-            summary.skipped += (running.kept + late).map { SkippedEntry(path: $0.lastPathComponent, reason: neededText) }
+            for kept in replacements.kept { keep(kept, running) }
+            summary.skipped += running.kept.map { SkippedEntry(path: $0.file.lastPathComponent, reason: $0.reason.text) }
             summary.outputPath = placed.count == 1 && moves[0].from == source ? placed[0] : request.destination
-            try await onDisk { staging.remove() }
+            try await writing(running) { try await onDisk { staging.remove() } }
             return summary
         } catch {
             // A file of the user can be in it.
-            if !(error is NotPutBack) { try await onDisk { staging.remove() } }
+            if !(error is NotPutBack) { try await writing(running) { try await onDisk { staging.remove() } } }
             throw error
         }
     }
@@ -568,7 +606,7 @@ import Foundation
     /// The folder itself, or what `resolve` makes of the one that the user chooses instead.
     private func writableFolder(_ folder: URL, _ running: Running, _ resolve: (URL) -> URL) async throws -> URL {
         var folder = folder
-        while let reason = try await onDisk({ [folder] in problem(withFolder: folder) }) {
+        while let reason = try await lookOnDisk({ [folder] in problem(withFolder: folder) }) {
             guard let chosen = try await ask(running, { [folder] in await $0.destination(insteadOf: folder, reason: reason) })
             else { throw CancellationError() }
             folder = resolve(chosen)
@@ -579,7 +617,7 @@ import Foundation
 
     /// Asks first if there is a reason to.
     private func confirm(_ need: SpaceNeed, in folder: URL, _ running: Running) async throws {
-        let free = try await onDisk { [freeSpace] in freeSpace(folder) }
+        let free = try await lookOnDisk { [freeSpace] in freeSpace(folder) }
         try stopIfCancelled(running)
         guard let warning = need.warning(free: free) else { return }
         guard try await ask(running, { await $0.confirmLarge(warning) }) else { throw CancellationError() }
@@ -590,7 +628,7 @@ import Foundation
         guard let drag = request.drag else {
             return try await confirm(SpaceNeed(request.size, zipBombRatio: request.zipBombRatio), in: folder, running)
         }
-        let free = try await onDisk { [freeSpace] in freeSpace(folder) }
+        let free = try await lookOnDisk { [freeSpace] in freeSpace(folder) }
         try stopIfCancelled(running)
         if drag.answer == nil {
             let warning = SpaceNeed(drag.size, zipBombRatio: request.zipBombRatio).warning(free: free)
@@ -644,23 +682,33 @@ import Foundation
         }
     }
 
-    private func choice(for file: URL, isNeeded: Bool, _ running: Running) async -> ConflictChoice {
-        if let choice = running.choiceForAll { return keeping(file, isNeeded, choice, running) }
-        guard let (choice, applyToAll) = try? await ask(running, { await $0.conflict(file, isNeeded: isNeeded) }) else {
+    /// - Parameter refusal: why the file can't be replaced, if that is so.
+    private func choice(for file: URL, _ refusal: NeededArchives.Refusal?, _ running: Running) async -> ConflictChoice {
+        if let choice = running.choiceForAll { return keeping(file, refusal, choice, running) }
+        guard let (choice, applyToAll) = try? await ask(running, { await $0.conflict(file, refusal: refusal) }) else {
             // Nobody answered, so nothing may be left out silently.
             cancel(running)
             return .skip
         }
         if applyToAll { running.choiceForAll = choice }
         // Another job may need it since the question.
-        let isNeededNow = choice == .replace ? (try? await onDisk { [needed] in needed.contains(file) }) ?? true : isNeeded
-        return keeping(file, isNeeded || isNeededNow, choice, running)
+        guard choice == .replace, refusal == nil else { return keeping(file, refusal, choice, running) }
+        do {
+            return keeping(file, try await lookOnDisk { [needed] in needed.refusal(of: file) }, choice, running)
+        } catch {
+            // The job was cancelled.
+            return .skip
+        }
     }
 
-    private func keeping(_ file: URL, _ isNeeded: Bool, _ choice: ConflictChoice, _ running: Running) -> ConflictChoice {
-        guard choice == .replace, isNeeded else { return choice }
-        if !running.kept.contains(file) { running.kept.append(file) }
+    private func keeping(_ file: URL, _ refusal: NeededArchives.Refusal?, _ choice: ConflictChoice, _ running: Running) -> ConflictChoice {
+        guard choice == .replace, let refusal else { return choice }
+        keep((file, refusal), running)
         return .keepBoth
+    }
+
+    private func keep(_ kept: Replacements.Kept, _ running: Running) {
+        if !running.kept.contains(where: { $0.file == kept.file }) { running.kept.append(kept) }
     }
 
     /// Asks the user. Throws `CancellationError` as soon as the job is cancelled, even if the
@@ -731,7 +779,14 @@ private func isSelected(_ path: String, _ selected: Set<String>) -> Bool {
     return true
 }
 
-private let neededText = L("saved with a number, because the archive with this name is still needed")
+private extension NeededArchives.Refusal {
+    var text: String {
+        switch self {
+        case .needed: return L("saved with a number, because the archive with this name is still needed")
+        case .unclear: return L("saved with a number, because it could not be checked whether the file with this name is still needed")
+        }
+    }
+}
 
 /// Carries an answer from the main actor to a thread that waits for it.
 private final class Answer: @unchecked Sendable {
@@ -742,9 +797,11 @@ private final class Answer: @unchecked Sendable {
 
 /// The file is not the one that the job was added for.
 private struct ArchiveChanged: LocalizedError {
-    let file: URL
+    let change: Arrival.Change
     var errorDescription: String? {
-        fill(L("\"%@\" was replaced by another file in the meantime, so nothing was done. Try again to use the new file."), singleLine(file.lastPathComponent))
+        let file = singleLine(change.file.lastPathComponent), archive = singleLine(change.archive.lastPathComponent)
+        if file == archive { return fill(L("\"%@\" was replaced by another file in the meantime, so nothing was done. Try again to use the new file."), file) }
+        return fill(L("\"%@\" can be a part of \"%@\", and was replaced by another file in the meantime. So nothing was done. Try again to use the new file."), file, archive)
     }
 }
 

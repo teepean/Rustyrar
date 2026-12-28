@@ -83,26 +83,32 @@ import RustyRARKit
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard life.asksBeforeQuitting else { return .terminateNow }
-        // The answer to the first one is still to come, and only one can be given.
-        guard !isQuitting else { return .terminateCancel }
+        switch life.quitting {
+        case .now: return .terminateNow
+        case .isAsking: return .terminateCancel
+        case .tell:
+            // Once. The user can quit after that.
+            queue.tell()
+            progress.show()
+            return .terminateCancel
+        case .ask: break
+        }
         isQuitting = true
         Task {
-            let answer = await ask(Question(
-                title: L("RustyRAR is still working. Quit anyway?"),
-                text: L("The work is cancelled, and unfinished files are removed."),
-                buttons: [L("Quit")], cancel: L("Don't Quit")))
-            var mustBeSeen = false
-            if answer != nil {
+            let (ends, newer) = await quit(queue, ask: {
+                await ask(Question(
+                    title: L("RustyRAR is still working. Quit anyway?"),
+                    text: L("The work is cancelled, and unfinished files are removed."),
+                    buttons: [L("Quit")], cancel: L("Don't Quit"))) != nil
+            }, begin: {
                 late = LateURLs()
                 requests.cancelAll()
-                // The progress window tells it, and stays. The user can quit after that.
-                mustBeSeen = await queue.cancelAll()
-            }
-            let newer = late ?? LateURLs()
-            late = nil
+            }, end: {
+                defer { late = nil }
+                return late ?? LateURLs()
+            }, tell: { progress.show() })
             isQuitting = false
-            NSApp.reply(toApplicationShouldTerminate: answer != nil && !mustBeSeen && !newer.keepsAppRunning)
+            NSApp.reply(toApplicationShouldTerminate: ends)
             guard newer.keepsAppRunning else { return quitIfDone() }
             // The user has asked for something since. Afterwards the app quits, as wanted before.
             startedByRequest = true
@@ -127,7 +133,8 @@ import RustyRARKit
     private var life: AppLife {
         AppLife(startedByRequest: startedByRequest,
                 isWorking: requests.isWorking || !queue.jobs.allSatisfy(\.state.isFinished),
-                isBusy: busy > 0, hasWindow: hasWindow, isQuitting: isQuitting)
+                isBusy: busy > 0, hasWindow: hasWindow, isQuitting: isQuitting,
+                hasUntold: !queue.isAllTold && !progress.showsProblems)
     }
 
     private func quitIfDone() {

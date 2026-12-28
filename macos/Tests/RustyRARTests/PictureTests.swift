@@ -133,7 +133,7 @@ func pictureFolder() throws -> URL {
         let questions: [(String, Question)] = [
             ("password", Question(title: fill(L("Enter the password for \"%@\"."), "holiday.zip"), text: refusedText(.one), asksForPassword: true,
                                   buttons: [L("OK")], cancel: L("Cancel"))),
-            ("conflict", conflictQuestion(file, isNeeded: false).0), ("conflict-needed", conflictQuestion(file, isNeeded: true).0),
+            ("conflict", conflictQuestion(file, refusal: nil).0), ("conflict-needed", conflictQuestion(file, refusal: .needed).0),
             ("harmful", largeQuestion(.zipBomb(ratio: 1200))), ("low-space", largeQuestion(.lowSpace(needed: 9 << 30, free: 1 << 30))),
             ("unsafe", Question(title: unsafeText(3), text: L("Such an item would be written outside of the folder that you extract to."),
                                 details: ["../../x", "/etc/hosts", "and 1 more"], buttons: [L("OK")])),

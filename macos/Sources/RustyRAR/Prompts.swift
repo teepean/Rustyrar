@@ -327,8 +327,8 @@ struct DetailList: View {
         ))?.password
     }
 
-    func conflict(_ file: URL, isNeeded: Bool) async -> (ConflictChoice, applyToAll: Bool) {
-        let (question, choices) = conflictQuestion(file, isNeeded: isNeeded)
+    func conflict(_ file: URL, refusal: NeededArchives.Refusal?) async -> (ConflictChoice, applyToAll: Bool) {
+        let (question, choices) = conflictQuestion(file, refusal: refusal)
         let answer = await progress.withSheet(forJob: true) { [progress] host -> Answer? in
             while !Task.isCancelled {
                 if let answer = await ask(question, over: host) { return answer }
@@ -349,10 +349,12 @@ struct DetailList: View {
     func confirmLarge(_ warning: ExtractWarning) async -> Bool { await askInSheet(largeQuestion(warning)) != nil }
 }
 
-func conflictQuestion(_ file: URL, isNeeded: Bool) -> (Question, [ConflictChoice]) {
+func conflictQuestion(_ file: URL, refusal: NeededArchives.Refusal?) -> (Question, [ConflictChoice]) {
     let title = fill(L("\"%@\" already exists."), singleLine(file.lastPathComponent)), folder = singleLine(file.deletingLastPathComponent().lastPathComponent)
-    if isNeeded {
-        return (Question(title: title, text: L("It can't be replaced now, because RustyRAR still needs this archive for a window or for other work."),
+    if let refusal {
+        let reason = refusal == .needed ? L("It can't be replaced now, because RustyRAR still needs this archive for a window or for other work.")
+            : L("It can't be replaced now, because RustyRAR could not check whether it is still needed.")
+        return (Question(title: title, text: reason,
                          checkbox: L("Apply to All"), buttons: [L("Keep Both"), L("Skip")], cancel: L("Cancel")), [.keepBoth, .skip])
     }
     return (Question(title: title, text: fill(L("Do you want to keep both files, or replace the one in \"%@\"?"), folder),

@@ -120,7 +120,7 @@ final class JobQueueTests: XCTestCase {
         let locked = folder.folder("locked")
         chmod(locked.exactPath, 0o555)
         defer { chmod(locked.exactPath, 0o755) }
-        let never = Signal()
+        let never = Signal.never
         prompter.onPassword = { _ in await never.wait(); return "x" }
         prompter.onConflict = { _ in await never.wait(); return (.replace, true) }
         prompter.onDestination = { await never.wait(); return locked }
@@ -664,7 +664,7 @@ final class JobQueueTests: XCTestCase {
         _ = try await RustEngine().create(CreateRequest(inputs: [source], outputPath: archive, format: .zip),
                                           job: EngineJob(), progress: { _ in })
         let before = folder.names
-        let asked = Signal(), never = Signal()
+        let asked = Signal(), never = Signal.never
         prompter.onConflict = { _ in asked.set(); await never.wait(); return (.replace, true) }
         queue = makeQueue(RustEngine())
         queue.add(extraction(archive, .here))

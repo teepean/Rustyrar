@@ -7,7 +7,7 @@ import SwiftUI
 /// The window that shows what the queue does. It opens when there is a job.
 @MainActor final class ProgressWindow: NSObject, NSWindowDelegate {
     private let queue: JobQueue
-    private let model: ProgressModel
+    let model: ProgressModel
     private let turns = Turns()
     private var watching: AnyCancellable?
     private var closing: Task<Void, Never>?
@@ -30,6 +30,15 @@ import SwiftUI
 
     /// Also when it is minimized or the app is hidden.
     var isOpen: Bool { hasNews || !model.session.isEmpty }
+
+    /// How everything ended is on the screen, and not hidden behind other windows.
+    var showsProblems: Bool { !hasNews && model.session.ending != nil && window.isVisible && window.occlusionState.contains(.visible) }
+
+    /// The user must see it now.
+    func show() {
+        update()
+        if !model.session.isEmpty { Front.open(window) }
+    }
 
     private func makeWindow() -> NSWindow {
         let window = EscapeWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: true)
@@ -146,7 +155,7 @@ private final class EscapeWindow: NSWindow {
     }
 
     func reset() {
-        queue.forgetRetries(retries)
+        queue.wasSeen(session.problems.map(\.id))
         session.reset()
     }
 

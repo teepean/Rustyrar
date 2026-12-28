@@ -33,7 +33,7 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
     var asked: [String] = []
     var onConflict: (String) -> Void = { _ in }
 
-    func conflict(_ file: URL, isNeeded: Bool) async -> (ConflictChoice, applyToAll: Bool) {
+    func conflict(_ file: URL, refusal: NeededArchives.Refusal?) async -> (ConflictChoice, applyToAll: Bool) {
         asked.append(file.lastPathComponent)
         onConflict(file.lastPathComponent)
         return (.replace, false)
@@ -41,6 +41,18 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
     func password(for archive: URL, _ refused: RefusedPasswords) async -> String? { nil }
     func destination(insteadOf: URL, reason: String) async -> URL? { nil }
     func confirmLarge(_ warning: ExtractWarning) async -> Bool { false }
+}
+
+/// A mistake fails the test then, and does not stop all of them.
+@MainActor private func waitHere(while isTrue: @autoclosure () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+    let end = ContinuousClock.now + .seconds(30)
+    while isTrue() {
+        guard .now < end else {
+            XCTFail("It did not end.", file: file, line: line)
+            throw CancellationError()
+        }
+        try await Task.sleep(for: .milliseconds(5))
+    }
 }
 
 /// The window itself, which never gets on the screen here.
@@ -88,7 +100,7 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
     }
 
     private func settle() async throws {
-        while controller.browser.state == .reading || controller.browser.isUpdating { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitHere(while: controller.browser.state == .reading || controller.browser.isUpdating)
         for _ in 1...3 { try await Task.sleep(for: .milliseconds(5)) }
     }
 
@@ -168,7 +180,7 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
         XCTAssertEqual(Set(keys).count, keys.count, "a key is used twice")
 
         unlink(archive.exactPath)
-        while controller.browser.trouble == nil { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitHere(while: controller.browser.trouble == nil)
         try await settle()
         XCTAssertFalse(controller.validateMenuItem(try item(#selector(ArchiveWindowController.extractHere(_:)))))
         XCTAssertEqual(toolbar.items.first { $0.itemIdentifier.rawValue == "test" }?.isEnabled, false)
@@ -213,7 +225,7 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
         XCTAssertEqual(titles(), extract)
         // Folders can still be looked into when the archive is gone.
         unlink(archive.exactPath)
-        while controller.browser.trouble == nil { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitHere(while: controller.browser.trouble == nil)
         list.selectRowIndexes([0], byExtendingSelection: false)
         XCTAssertEqual(titles(), ["Open"])
     }
@@ -455,7 +467,7 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
         XCTAssertTrue(queue.needed.mayReplace(archive, call: call))
         controller = ArchiveWindowController(archive: archive, engine: engine, temporary: TemporaryFolders(in: folder), queue: queue, defaults: defaults,
                                              drop: { _, _ in }, add: { _ in })
-        while !controller.browser.isPostponed { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitHere(while: !controller.browser.isPostponed)
         XCTAssertEqual(controller.browser.state, .reading)
         XCTAssertFalse(controller.canDo(#selector(ArchiveWindowController.loadAgain(_:))))
         if (try? pictureFolder()) != nil { try await savePictures(of: try XCTUnwrap(controller.window), "window-postponed") { try await Task.sleep(for: .milliseconds(50)) } }
@@ -463,6 +475,24 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
         try await settle()
         XCTAssertEqual(controller.browser.state, .open)
         XCTAssertEqual(rows.first, "Photos")
+    }
+
+    /// Nothing is shown here: the window is made only when there is news.
+    func testClosingTheProgressWindowForgetsThePassword() async throws {
+        let queue = JobQueue(engine: RustEngine()), call = UUID()
+        XCTAssertTrue(queue.needed.mayReplace(archive, call: call))
+        let id = queue.add(.extract(ExtractRequest(archivePath: archive, target: .here, password: "secret")))
+        XCTAssertEqual(rename(archive.exactPath, archive.exactPath + ".old"), 0)
+        XCTAssertTrue(FileManager.default.createFile(atPath: archive.exactPath, contents: Data()))
+        queue.needed.endReplacement(call: call)
+        try await waitHere(while: !queue.jobs.allSatisfy(\.state.isFinished))
+        var progress: ProgressWindow? = ProgressWindow(queue: queue)
+        progress?.model.update(queue.jobs)
+        XCTAssertEqual(progress?.model.canTryAgain, true)
+        progress?.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        progress = nil
+        queue.tryAgain([id])
+        XCTAssertEqual(queue.jobs.map(\.id), [id])
     }
 
     /// The user agrees to replace the archive, and opens it before that is done. With the real engine.
@@ -536,7 +566,7 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
         controller.browser.message = "\"notes.txt\" could not be extracted.\nThe archive is damaged."
         controller.browser.showsCopyNote = true
         unlink(archive.exactPath)
-        while controller.browser.trouble == nil { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitHere(while: controller.browser.trouble == nil)
         try await settle()
         try await save(window, "search-and-notices")
         window.close()
@@ -564,7 +594,7 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
                                          order: .init(), askPassword: { _ in nil }, confirmLarge: { _ in false }, openFile: { _ in false })
             if name == "locked" {
                 browser.load()
-                while browser.state == .reading { try await Task.sleep(for: .milliseconds(5)) }
+                try await waitHere(while: browser.state == .reading)
                 XCTAssertEqual(browser.state, .locked)
             }
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 200), styleMask: [.titled], backing: .buffered, defer: true)

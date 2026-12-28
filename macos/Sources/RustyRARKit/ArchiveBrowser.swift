@@ -160,8 +160,9 @@ import Foundation
         watch = nil
         reading = Task { [weak self, engine, archive, arrival = self.arrival] in
             if let arrival {
-                if await arrival.isBlocked(), !Task.isCancelled { self?.isPostponed = true }
-                await arrival.untilFree()
+                // Both end when the window closes.
+                if (try? await arrival.isBlocked()) == true, !Task.isCancelled { self?.isPostponed = true }
+                try? await arrival.untilFree()
                 guard let self, !Task.isCancelled else { return }
                 self.arrival = nil
                 isPostponed = false

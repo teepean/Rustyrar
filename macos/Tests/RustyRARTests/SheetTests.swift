@@ -115,10 +115,13 @@ final class MemoryDefaults: UserDefaults {
 
     func testTheQuestionAboutANeededArchive() {
         let file = folder.appending(exactName: "a.zip")
-        let (usual, choices) = conflictQuestion(file, isNeeded: false)
+        let (usual, choices) = conflictQuestion(file, refusal: nil)
         XCTAssertEqual(usual.buttons, ["Keep Both", "Replace", "Skip"])
         XCTAssertEqual(choices, [.keepBoth, .replace, .skip])
-        let (needed, fewer) = conflictQuestion(file, isNeeded: true)
+        let (needed, fewer) = conflictQuestion(file, refusal: .needed)
+        let (unclear, same) = conflictQuestion(file, refusal: .unclear)
+        XCTAssertEqual(same, fewer)
+        XCTAssertEqual(unclear.text, "It can't be replaced now, because RustyRAR could not check whether it is still needed.")
         XCTAssertEqual(needed.buttons, ["Keep Both", "Skip"])
         XCTAssertEqual(fewer, [.keepBoth, .skip])
         XCTAssertTrue(needed.text.contains("can't be replaced"))

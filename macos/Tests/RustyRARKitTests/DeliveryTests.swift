@@ -72,6 +72,8 @@ import XCTest
             // Without a file, it did not succeed.
             XCTAssertEqual(state == .cancelled, choice == .skip)
             XCTAssertEqual(files, expected)
+            // No note is left.
+            XCTAssertFalse(queue.needed.hold(UUID(), [archive]).mayHaveToWait)
         }
         XCTAssertEqual(prompter.asked, Array(repeating: "conflict a.txt", count: 3))
         XCTAssertEqual(folder.names(in: target), ["a 2.txt", "a.txt"])
@@ -107,7 +109,7 @@ import XCTest
         let archive = try await archive()
         XCTAssertEqual(mkdir(target.exactPath + "/sub", 0o755), 0)
         write(target.appending(exactName: "sub/b.txt"), "mine")
-        let asked = Signal(), never = Signal()
+        let asked = Signal(), never = Signal.never
         prompter.onConflict = { _ in asked.set(); await never.wait(); return (.replace, true) }
         let place = target.appending(exactName: "sub")
         let id = queue.add(.deliver(DeliverRequest(archivePath: archive, entry: "top/sub", destination: place, kind: .folder)))
@@ -180,7 +182,7 @@ import XCTest
         write(staging.url.appending(exactName: "a"), "theirs")
         write(target.appending(exactName: "a"), "mine")
         let move = Move(from: staging.url.appending(exactName: "a"), to: target.appending(exactName: "a"), kind: .replace)
-        XCTAssertEqual(try carryOut([move], isNeeded: { $0 == move.to }).map(\.lastPathComponent), ["a 2"])
+        XCTAssertEqual(try carryOut([move], mayReplace: { $0 != move.to }).map(\.lastPathComponent), ["a 2"])
         staging.remove()
         XCTAssertEqual(files, ["a": "mine", "a 2": "theirs"])
     }
