@@ -1,0 +1,196 @@
+name: Tests
+
+# Runs for every branch and pull request. For a version tag, release.yml calls it.
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# With this shell, a failure in front of a pipe counts too.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  rust-macos:
+    name: Engine, CLI and C interface (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      # Without it, some tests do nothing and still pass.
+      - name: Require 7-Zip
+        run: command -v 7z
+
+      - name: Test
+        run: |
+          cargo test --locked -p rustyrar-core -p rustyrar-cli -p rustyrar-ffi 2>&1 | tee "$RUNNER_TEMP/tests.log"
+          if grep "NOT TESTED" "$RUNNER_TEMP/tests.log"; then
+            echo "::error::Some tests could not use a disk image and did nothing."
+            exit 1
+          fi
+
+  # The way in which files are told apart on Windows, tried on a system with links.
+  core-path-ids:
+    name: Engine with path_ids (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Require 7-Zip
+        run: command -v 7z
+
+      - name: Test
+        run: |
+          RUSTFLAGS="--cfg path_ids" cargo test --locked -p rustyrar-core 2>&1 | tee "$RUNNER_TEMP/tests.log"
+          if grep "NOT TESTED" "$RUNNER_TEMP/tests.log"; then
+            echo "::error::Some tests could not use a disk image and did nothing."
+            exit 1
+          fi
+
+  core:
+    name: Engine (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      # The tests that use it are not built on Windows.
+      - name: Require 7-Zip
+        if: runner.os != 'Windows'
+        run: command -v 7z
+
+      - name: Test
+        run: cargo test --locked -p rustyrar-core
+
+  # The apps for Windows and Linux use the engine too. release.yml builds them only for a release.
+  check:
+    name: Check all crates (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            crates/rustyrar-native -> target
+
+      # The Tauri app needs the folder of its web pages, but not the pages.
+      - name: Check the workspace
+        run: |
+          mkdir -p desktop/dist
+          cargo check --locked --workspace
+
+      - name: Check rustyrar-native
+        run: cargo check --locked --manifest-path crates/rustyrar-native/Cargo.toml
+
+  swift:
+    name: Mac app
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      # The tests look only there, and skip themselves or a part of their work without it.
+      - name: Require 7-Zip
+        run: test -x /opt/homebrew/bin/7z
+
+      - name: Build the engine
+        run: MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --locked --release -p rustyrar-ffi
+
+      - name: Test
+        run: swift test --package-path macos
+
+  mac-scripts:
+    name: Mac scripts
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Test install.sh
+        run: macos/Tests/install-test.sh
+
+      - name: Test export-strings.py
+        run: /usr/bin/python3 -I macos/Tests/export-strings-test.py
+
+  mac-app:
+    name: Universal Mac app
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: macos/build-app.sh --universal
+
+      - name: Check architectures and signature
+        run: |
+          APP="macos/build/RustyRAR.app"
+          for PROGRAM in "$APP/Contents/MacOS/RustyRAR" \
+            "$APP/Contents/PlugIns/RustyRARFinderSync.appex/Contents/MacOS/RustyRARFinderSync"; do
+            lipo -archs "$PROGRAM"
+            lipo "$PROGRAM" -verify_arch arm64
+            lipo "$PROGRAM" -verify_arch x86_64
+          done
+          codesign --verify --deep --strict --verbose=2 "$APP"

@@ -10,6 +10,11 @@ permissions:
   contents: write
 
 jobs:
+  tests:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   build-windows:
     runs-on: windows-latest
     steps:
@@ -90,8 +95,6 @@ jobs:
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: crates/rustyrar-native -> target
 
       - name: Resolve version
         id: version
@@ -103,16 +106,25 @@ jobs:
           fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 
-      - name: Build RustyRAR.app with Finder Sync Extension (Universal)
+      - name: Build RustyRAR.app with its Finder extension (Universal)
+        run: macos/build-app.sh --universal
+
+      - name: Check architectures and signature
         run: |
-          chmod +x macos/build-app.sh
-          ./macos/build-app.sh --universal
+          APP="macos/build/RustyRAR.app"
+          for PROGRAM in "$APP/Contents/MacOS/RustyRAR" \
+            "$APP/Contents/PlugIns/RustyRARFinderSync.appex/Contents/MacOS/RustyRARFinderSync"; do
+            lipo -archs "$PROGRAM"
+            lipo "$PROGRAM" -verify_arch arm64
+            lipo "$PROGRAM" -verify_arch x86_64
+          done
+          codesign --verify --deep --strict --verbose=2 "$APP"
 
       - name: Package DMG
         run: |
           VER="${{ steps.version.outputs.version }}"
           STAGING="$(mktemp -d)"
-          cp -R "crates/rustyrar-native/target/release/RustyRAR.app" "$STAGING/RustyRAR.app"
+          cp -R "macos/build/RustyRAR.app" "$STAGING/RustyRAR.app"
           ln -s /Applications "$STAGING/Applications"
           mkdir -p "target/release"
           hdiutil create \
@@ -130,7 +142,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [build-windows, build-macos]
+    needs: [tests, build-windows, build-macos]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
