@@ -29,11 +29,13 @@ fn list_from(
     cancel: &CancelToken,
 ) -> Result<ArchiveListing, RustyRarError> {
     let archive_size = vol_set.total_size;
-    // If this fails, the listing is still good without the size.
-    let (size, hint) = match content_size(reader, archive_size, cancel) {
-        Ok(ContentSize::Known(size)) => (Some(size), None),
-        Ok(ContentSize::Stated(size)) => (None, Some(size)),
-        Ok(ContentSize::Unknown) | Err(_) => (None, None),
+    // If this fails, the listing is still good without the size. What was found until then is
+    // enough to warn about a file that unpacks to very much.
+    let mut found = Found::default();
+    let is_known = content_size(reader, archive_size, cancel, &mut found).unwrap_or(false);
+    let (size, hint) = match found.stated {
+        Some(size) if is_known => (Some(size), None),
+        stated => (None, Some(stated.unwrap_or(0).max(found.least)).filter(|hint| *hint > 0)),
     };
     cancel.check()?;
     let mut listed = Listed::default();
@@ -56,12 +58,14 @@ fn list_from(
 /// The largest content of a block.
 const MAX_BLOCK: u64 = 128 * 1024;
 
-/// What the headers of a file tell about its content.
-enum ContentSize {
-    Known(u64),
-    /// This was stated, but not everything could be looked at.
-    Stated(u64),
-    Unknown,
+/// What the headers of a file tell about its content, as far as they were read.
+#[derive(Default)]
+struct Found {
+    /// What the frames state together, if each of them states a size.
+    stated: Option<u64>,
+    /// How much the blocks unpack to at least: those that are stored as they are, or as one byte
+    /// that is repeated, and all of a frame whose size fits its blocks.
+    least: u64,
 }
 
 /// The most time for the walk through a file. Mostly the number of reads is the limit.
@@ -96,8 +100,9 @@ impl<R: Seek> Seek for Counted<R> {
     }
 }
 
-/// The size of the content of a file with `len` bytes, from the headers of its frames. `Unknown` if a
-/// frame does not tell it, or tells a size that its blocks cannot have.
+/// Find the size of the content of a file with `len` bytes, from the headers of its frames. Returns
+/// whether `found.stated` is that size: every frame tells it, with a size that its blocks can have,
+/// and all of the file was looked at. Otherwise, and after an error, `found` is good for a hint.
 ///
 /// The header has no checksum of its own, and more frames can follow. So this goes through the
 /// headers of all blocks, without the data between them.
@@ -105,7 +110,8 @@ fn content_size(
     reader: impl Read + Seek,
     len: u64,
     cancel: &CancelToken,
-) -> io::Result<ContentSize> {
+    found: &mut Found,
+) -> io::Result<bool> {
     const SKIPPABLE: [u8; 3] = [0x2a, 0x4d, 0x18];
 
     let reader = Counted { inner: reader, reads: 0, time: Duration::ZERO };
@@ -113,13 +119,14 @@ fn content_size(
     let is_too_much = |reader: &BufReader<Counted<_>>| {
         reader.get_ref().reads > MAX_READS || reader.get_ref().time > MAX_TIME
     };
-    let mut size = 0u64;
+    found.stated = Some(0);
+    let mut is_known = true;
     let mut position = 0u64;
     // At least one frame.
     while position < len || position == 0 {
         cancel.check().map_err(io::Error::other)?;
         if is_too_much(&reader) {
-            return Ok(ContentSize::Stated(size));
+            return Ok(false);
         }
         let magic: [u8; 4] = read_array(&mut reader)?;
         position += 4;
@@ -130,7 +137,7 @@ fn content_size(
             continue;
         }
         if magic != [0x28, 0xb5, 0x2f, 0xfd] {
-            return Ok(ContentSize::Unknown);
+            return Ok(false);
         }
         let [descriptor] = read_array(&mut reader)?;
         let is_single_segment = descriptor & 0x20 != 0;
@@ -141,24 +148,28 @@ fn content_size(
             0 => usize::from(is_single_segment),
             flag => 1 << flag,
         };
-        if is_reserved || size_len == 0 {
-            return Ok(ContentSize::Unknown);
+        if is_reserved {
+            return Ok(false);
         }
         let skipped = dictionary_id + usize::from(!is_single_segment);
         let mut fields = [0; 5 + 8];
         reader.read_exact(&mut fields[..skipped + size_len])?;
         let mut number = [0; 8];
         number[..size_len].copy_from_slice(&fields[skipped..skipped + size_len]);
-        // With two bytes the count starts at 256.
+        // With two bytes the count starts at 256. Without any, the frame does not tell its size.
         let told = u64::from_le_bytes(number).saturating_add(if size_len == 2 { 256 } else { 0 });
+        let told = Some(told).filter(|_| size_len > 0);
         position += (1 + skipped + size_len) as u64;
+        found.stated = found.stated.zip(told).map(|(stated, told)| stated.saturating_add(told));
+        is_known &= told.is_some();
 
         // What the blocks can unpack to.
+        let before = found.least;
         let (mut least, mut most) = (0u64, 0u64);
         loop {
             cancel.check().map_err(io::Error::other)?;
             if is_too_much(&reader) {
-                return Ok(ContentSize::Stated(size.saturating_add(told)));
+                return Ok(false);
             }
             let [a, b, c] = read_array(&mut reader)?;
             let header = u32::from_le_bytes([a, b, c, 0]);
@@ -167,13 +178,14 @@ fn content_size(
                 // As it is, or one byte that is repeated.
                 kind @ (0 | 1) if count <= MAX_BLOCK => {
                     (least, most) = (least + count, most + count);
+                    found.least = before.saturating_add(least);
                     if kind == 0 { count } else { 1 }
                 }
                 2 if count <= MAX_BLOCK => {
                     most += MAX_BLOCK;
                     count
                 }
-                _ => return Ok(ContentSize::Unknown),
+                _ => return Ok(false),
             };
             reader.seek_relative(stored as i64)?;
             position += 3 + stored;
@@ -185,13 +197,15 @@ fn content_size(
             reader.seek_relative(4)?;
             position += 4;
         }
-        if !(least..=most).contains(&told) {
-            return Ok(ContentSize::Unknown);
+        // A frame that tells a size that its blocks cannot have is not believed, but the frames
+        // after it still count.
+        match told.filter(|told| (least..=most).contains(told)) {
+            Some(told) => found.least = before.saturating_add(told),
+            None => is_known = false,
         }
-        size += told;
     }
     // It is possible to go beyond the end without noticing it.
-    Ok(if position == len { ContentSize::Known(size) } else { ContentSize::Unknown })
+    Ok(is_known && position == len)
 }
 
 fn read_array<const N: usize>(reader: &mut impl Read) -> io::Result<[u8; N]> {
@@ -521,12 +535,74 @@ mod tests {
         ] {
             let frame = Frame { blocks, block_len, position: 0 };
             let (len, size) = (frame.len(), blocks * u64::from(block_len));
-            match content_size(frame, len, &CancelToken::new()).unwrap() {
-                ContentSize::Known(known) if is_known => assert_eq!(known, size),
-                ContentSize::Stated(stated) if !is_known => assert_eq!(stated, size),
-                _ => panic!("{blocks} blocks of {block_len}"),
-            }
+            let mut found = Found::default();
+            let known = content_size(frame, len, &CancelToken::new(), &mut found).unwrap();
+            assert_eq!((known, found.stated), (is_known, Some(size)), "{blocks} blocks of {block_len}");
+            // The blocks that were looked at, of which each read has only some.
+            assert!(found.least <= size && (found.least == size) == is_known, "{}", found.least);
         }
+    }
+
+    /// A frame of blocks of 128 KB of the same byte, each stored in 4 bytes. `stated` is the size in
+    /// its header, if it has one.
+    fn repeated(blocks: u32, stated: Option<u64>) -> Vec<u8> {
+        let mut data = vec![0x28, 0xb5, 0x2f, 0xfd];
+        match stated {
+            // Eight bytes for the size, and a window of 128 KB.
+            Some(size) => data.extend([&[0xc0, 0x38][..], &size.to_le_bytes()].concat()),
+            None => data.extend([0x00, 0x38]),
+        }
+        for block in 0..blocks {
+            let header = (MAX_BLOCK as u32) << 3 | 2 | u32::from(block + 1 == blocks);
+            data.extend([&header.to_le_bytes()[..3], b"x"].concat());
+        }
+        data
+    }
+
+    fn listing_of(data: Vec<u8>) -> ArchiveListing {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a.zst");
+        std::fs::write(&path, &data).unwrap();
+        list_from(io::Cursor::new(data), &resolve_volume_set(&path).unwrap(), &CancelToken::new()).unwrap()
+    }
+
+    /// 4 bytes can be 128 KB. Without a size in the header, or with a file that is cut off, the
+    /// blocks that were seen still tell how much there is at least.
+    #[test]
+    fn a_size_that_is_not_known_still_reaches_the_bomb_warning() {
+        let whole = 3000 * MAX_BLOCK;
+        // The library reads these frames like this.
+        assert_eq!(zstd::decode_all(&repeated(3, None)[..]).unwrap(), vec![b'x'; 3 << 17]);
+        assert_eq!(zstd::decode_all(&repeated(3, Some(3 << 17))[..]).unwrap().len(), 3 << 17);
+
+        let known = listing_of(repeated(3000, Some(whole)));
+        assert_eq!((known.total_uncompressed, known.size_hint, known.sizes_incomplete), (whole, None, false));
+        assert!(crate::ops::zip_bomb_ratio(&known).is_some());
+
+        let cut = |mut data: Vec<u8>| {
+            data.truncate(data.len() - 4 * 1000);
+            data
+        };
+        for (case, data, hint) in [
+            ("no size", repeated(3000, None), whole),
+            ("no size, cut off", cut(repeated(3000, None)), 2000 * MAX_BLOCK),
+            ("cut off", cut(repeated(3000, Some(whole))), whole),
+            ("more than stated, cut off", cut(repeated(3000, Some(5))), 2000 * MAX_BLOCK),
+            ("a wrong size", repeated(3000, Some(5)), whole),
+            ("data after it", [repeated(3000, Some(whole)), b"more".to_vec()].concat(), whole),
+            ("two frames", [repeated(1000, None), repeated(2000, Some(2000 * MAX_BLOCK))].concat(), whole),
+        ] {
+            let listing = listing_of(data);
+            assert_eq!(listing.size_hint, Some(hint), "{case}");
+            // It is only a hint: the size that is shown stays unknown.
+            assert!(listing.sizes_incomplete && listing.entries[0].size_unknown, "{case}");
+            assert_eq!(listing.entries[0].size, listing.archive_size, "{case}");
+            assert!(crate::ops::zip_bomb_ratio(&listing).is_some(), "{case}");
+        }
+        // A small file is no bomb, whatever is unknown about it.
+        let small = listing_of(repeated(3, None));
+        assert_eq!(small.size_hint, Some(3 << 17));
+        assert!(crate::ops::zip_bomb_ratio(&small).is_none());
     }
 
     /// The size in the header is not certain then, but it is still good enough for a warning.
