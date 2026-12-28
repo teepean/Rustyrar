@@ -92,7 +92,7 @@ Right-click any archive in Windows Explorer and choose **Extract Here**, **Extra
 
 The Mac app opens an archive in a window of its own. There you can look at files with Quick Look, search, test the archive, and drag files out to Finder. It extracts all the formats above. It makes ZIP, 7Z, TAR, TAR.GZ and TAR.ZST archives, and GZ and ZST for a single file.
 
-It also adds a menu to Finder, much like the one that 7-Zip has on Windows. Right-click files or archives to extract, test, compress, email, or calculate checksums.
+It also adds a menu to Finder, much like the one that 7-Zip has on Windows. Right-click files or archives, choose **RustyRAR** and then what to do: extract, test, compress or email. Checksums are in a menu of their own, **CRC SHA**.
 
 ### What You Need
 
@@ -111,9 +111,17 @@ The script builds the app, puts it in the Applications folder and turns on the F
 
 `macos/install.sh uninstall` removes the app. Your settings stay.
 
+### Install from a Release
+
+Some [releases](https://github.com/Sujalx77/Rustyrar/releases) have a file for the Mac, with a name that ends in `-macos-universal.dmg`. The files up to version 0.3.16 hold an older app that works differently from the one described here. For later versions:
+
+1. Open the file and drag RustyRAR to Applications. If macOS asks whether to replace an older RustyRAR, quit that one first.
+2. Open RustyRAR from the Applications folder. macOS will probably refuse, see [If macOS Refuses to Open the App](#if-macos-refuses-to-open-the-app).
+3. Turn on the Finder menu yourself, as described next.
+
 ### Turn On the Finder Menu
 
-The script normally does this for you. If the menu is missing:
+`macos/install.sh` normally does this for you. After an installation from a release, or if the menu is missing:
 
 1. Open RustyRAR and choose **Help > Set Up the Finder Menu…**. The page shows whether the menu is on.
 2. Click **Open System Settings…** and turn on RustyRAR in the list.
@@ -128,11 +136,11 @@ Open **RustyRAR > Settings…**, click **File Types**, and select the types that
 
 To give a type back to another app, select such a file in Finder and choose **File > Get Info**. Choose the app under **Open with** and click **Change All**.
 
-### If You Copy the App to Another Mac
+### If macOS Refuses to Open the App
 
-The app is signed only on the Mac that built it. Apple has not checked it (it is not "notarized"). Another Mac can therefore refuse to open it after a download.
+This happens with an app from a release, or one that was built on another Mac. The app has no signature from a developer known to Apple, and Apple has not checked it (it is not "notarized").
 
-Apple warns that apps like this can be harmful. Go on only if you trust the person who gave you the app, or build it yourself.
+Apple warns that apps like this can be harmful. Go on only if you trust the place you got the app from, or build it yourself.
 
 1. Put RustyRAR in the Applications folder and try to open it once. Close the warning.
 2. Open **System Settings > Privacy & Security** and scroll down to **Security**.

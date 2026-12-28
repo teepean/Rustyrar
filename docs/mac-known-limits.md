@@ -19,7 +19,20 @@ How to install and set up the app is in the [README](../README.md#mac-app).
 
 - **Archives with unsafe paths can be looked at, but nothing can be extracted from them.** An unsafe path would put a file outside of the folder that you chose. One such item is enough.
 - **Disk images can have a part that RustyRAR can't read.** Some ISO files, often those for Windows, keep their files in a part called UDF. RustyRAR tells you if it finds one. macOS can usually open such an image itself: in Finder, choose **Open With > DiskImageMounter**.
-- **Hidden files can be left after a crash.** If RustyRAR or the Mac stops in the middle of an extraction, the folder can still have a file with a name like `.rustyrar-….tmp`. It can be an unfinished file, or an older file of yours that was about to be replaced. Press Command-Shift-Period in Finder to show hidden files. Look at the file before you delete it. To get an older file back, give it its old name.
+- **Hidden files can be left after a crash.** See [below](#hidden-files-after-a-crash).
+
+## Hidden Files After a Crash
+
+If RustyRAR or the Mac stops in the middle of its work, something hidden can stay in the folder where the new files were to go. **Look inside before you delete it. It can hold the only copy of an older file of yours that was being replaced.**
+
+| Name | Where it comes from |
+| --- | --- |
+| A file like `.rustyrar-….tmp` | Extracting, or making an archive |
+| A folder like `.rustyrar-…`, without `.tmp` | Dragging files out of an archive |
+
+1. In Finder, press Command-Shift-Period to show hidden files.
+2. Open the folder, or make a copy of the file and give the copy the name and ending of the file that you miss.
+3. If it is your older file, move it to a safe place. If it is only an unfinished new file, you can delete it.
 
 ## Passwords
 
