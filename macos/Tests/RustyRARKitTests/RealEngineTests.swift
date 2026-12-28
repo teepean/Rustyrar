@@ -186,10 +186,9 @@ private final class WatchedEngine: ArchiveEngine, @unchecked Sendable {
             try run("/usr/bin/gzip", ["-k", "-S", ".gzip", file])
             try run("/bin/bash", ["-c", "/usr/bin/bzip2 -c \(file) > \(file).bz"])
         }
-        // For a single file the engine takes only `.gz` and `.bz2` off. Here it adds `.out` to the whole name.
         let photos = ["a.txt": "one", "b.txt": "two"]
         let cases: [(name: String, own: String, files: [String: String])] = [
-            ("notes.txt.gzip", "notes.txt", ["notes.txt.gzip.out": "hello"]), ("notes.txt.bz", "notes.txt", ["notes.txt.bz.out": "hello"]),
+            ("notes.txt.gzip", "notes.txt", ["notes.txt": "hello"]), ("notes.txt.bz", "notes.txt", ["notes.txt": "hello"]),
             ("photos.tar.gzip", "photos", photos), ("photos.tar.bz", "photos", photos),
         ]
         for (name, own, files) in cases {
@@ -208,12 +207,46 @@ private final class WatchedEngine: ArchiveEngine, @unchecked Sendable {
             queue.add(.extract(ExtractRequest(archivePath: archive, target: .toFolder)))
             await queue.waitUntilFinished()
             XCTAssertEqual(folder.names(in: place), [own, name].sorted(), name)
+            for (file, text) in files { XCTAssertEqual(read(place.appending(exactName: own).appending(exactName: file)), text, name) }
+            // The file can have the name of that folder.
+            try FileManager.default.removeItem(at: place.appending(exactName: own))
             queue.add(.extract(ExtractRequest(archivePath: archive, target: .here)))
             await queue.waitUntilFinished()
             for (file, text) in files {
-                XCTAssertEqual(read(place.appending(exactName: own).appending(exactName: file)), text, name)
                 XCTAssertEqual(read(place.appending(exactName: file)), text, name)
             }
+        }
+    }
+
+    /// The engine reports what it did not read of the whole image. That says nothing against a single file.
+    func testDiscImagesThatAreReadInPart() async throws {
+        let source = folder.folder("source")
+        XCTAssertTrue(FileManager.default.createFile(atPath: source.exactPath + "/readme.txt", contents: Data("hello".utf8)))
+        try run("/usr/bin/hdiutil", ["makehybrid", "-quiet", "-iso", "-joliet", "-udf", "-o", "udf.iso", "source"])
+        try run("/usr/bin/hdiutil", ["makehybrid", "-quiet", "-iso", "-o", "plain.iso", "source"])
+        // The dates in the Rock Ridge data become the mark for its end, which no program writes there.
+        var odd = try Data(contentsOf: folder.url.appending(exactName: "plain.iso"))
+        for place in odd.indices.dropLast(4) where odd[place] == 0x54 && odd[place + 1] == 0x46 && odd[place + 3] == 1 {
+            odd.replaceSubrange(place...place + 1, with: [0x53, 0x54])
+        }
+        try folder.file("odd.iso", odd)
+        for (name, reason) in [("udf.iso", "UDF"), ("odd.iso", "Rock Ridge")] {
+            try await open(folder.url.appending(exactName: name))
+            let file = try XCTUnwrap(browser.visible.first { $0.name.lowercased() == "readme.txt" }, name)
+            browser.preview(file)
+            try await settle()
+            guard case .ready = browser.preview else { XCTFail("\(name): \(browser.preview)"); continue }
+            opened = []
+            browser.open(file)
+            try await settle()
+            XCTAssertEqual(opened.first.flatMap(read), "hello", "\(name): \(browser.message ?? "")")
+            // Who extracts is told.
+            queue = JobQueue(engine: RustEngine(), email: { _ in }, freeSpace: { _ in nil })
+            queue.prompter = prompter
+            queue.add(.extract(ExtractRequest(archivePath: browser.archive, target: .toFolder)))
+            await queue.waitUntilFinished()
+            XCTAssertTrue(queue.jobs[0].isProblem)
+            XCTAssertTrue(queue.jobs[0].details.contains { $0.contains(reason) }, "\(queue.jobs[0].details)")
         }
     }
 
@@ -249,50 +282,53 @@ private final class WatchedEngine: ArchiveEngine, @unchecked Sendable {
         }
     }
 
-    /// It states 100 GB, and has too many blocks to confirm that. The size is not known then, but the user is warned.
-    func testABombThatIsNotConfirmed() async throws {
-        let size: UInt64 = 100_000_000_000, blocks = 66_000, length = 600
-        // With a window of 2 MB, so that the engine would really unpack it.
-        var data = Data([0x28, 0xB5, 0x2F, 0xFD, 0xC0, 0x58])
-        withUnsafeBytes(of: size.littleEndian) { data.append(contentsOf: $0) }
-        let block = Data([UInt8(length << 3 & 0xFF), UInt8(length >> 5), 0]) + Data(count: length)
-        for _ in 1...blocks { data.append(block) }
-        // It is unpacked, up to the end that is missing.
-        let probe = try folder.file("probe.zst", data), written = Shared<UInt64>(0)
-        _ = await engineCode {
-            try await RustEngine().extract(ExtractRequest(archivePath: probe, target: .custom(self.target)), job: EngineJob(),
-                                           progress: { event in written.change { $0 = max($0, event.bytesDone) } }, conflict: { _ in .skip })
+    /// Repeated blocks, of 4 bytes for 128 KB each, with a window of 2 MB, so that the engine really unpacks them.
+    private func repeated(_ blocks: Int, states size: UInt64?, isCutOff: Bool = false) -> Data {
+        var data = Data([0x28, 0xB5, 0x2F, 0xFD, size == nil ? 0x00 : 0xC0, 0x58])
+        if let size { withUnsafeBytes(of: size.littleEndian) { data.append(contentsOf: $0) } }
+        for block in 1...blocks {
+            let header = UInt32(131072 << 3 | 1 << 1 | (block == blocks && !isCutOff ? 1 : 0))
+            data.append(contentsOf: [UInt8(header & 0xFF), UInt8(header >> 8 & 0xFF), UInt8(header >> 16 & 0xFF), 0])
         }
-        XCTAssertGreaterThan(written.value, 1_000_000)
-        try await open(folder.file("bomb.zst", data))
-        XCTAssertEqual(try row("bomb").text(for: .size), "")
-        let ratio = size / UInt64(data.count)
-        queue.add(.extract(ExtractRequest(archivePath: browser.archive, target: .custom(target))))
-        await queue.waitUntilFinished()
-        queue.add(.extract(ExtractRequest(archivePath: browser.archive, target: .custom(target), selectedEntries: ["bomb"])))
-        await queue.waitUntilFinished()
-        _ = try await drag("bomb")
-        browser.open(try row("bomb"))
-        try await settle()
-        XCTAssertEqual(prompter.warnings, Array(repeating: .zipBomb(ratio: ratio), count: 4))
-        XCTAssertEqual(folder.names(in: target), [])
-        XCTAssertEqual(opened, [])
-        browser.preview(try row("bomb"))
-        try await settle()
-        guard case .explained = browser.preview else { return XCTFail("\(browser.preview)") }
-        XCTAssertEqual(prompter.warnings.count, 4)
+        return data
+    }
+
+    /// The size is not known then, but it is at least so much that the user is warned.
+    func testABombThatIsNotConfirmed() async throws {
+        let blocks = 1600, least = UInt64(blocks * 131072)
+        for (name, data, size) in [("cut", repeated(blocks, states: least + 131072, isCutOff: true), least + 131072),
+                                   ("silent", repeated(blocks, states: nil), least)] {
+            // It really unpacks to that much, up to the end that may be missing.
+            let probe = try folder.file("\(name)-probe.zst", data), unpacked = Shared<UInt64>(0)
+            let code = await engineCode {
+                _ = try await RustEngine().test(probe, password: nil, job: EngineJob()) { event in unpacked.change { $0 = max($0, event.bytesDone) } }
+            }
+            XCTAssertEqual(code == nil, name == "silent", "\(name) \(code ?? "")")
+            XCTAssertGreaterThan(unpacked.value, 100 << 20, name)
+
+            prompter.warnings = []
+            try await open(folder.file("\(name).zst", data))
+            XCTAssertEqual(try row(name).text(for: .size), "")
+            queue.add(.extract(ExtractRequest(archivePath: browser.archive, target: .custom(target))))
+            await queue.waitUntilFinished()
+            queue.add(.extract(ExtractRequest(archivePath: browser.archive, target: .custom(target), selectedEntries: [name])))
+            await queue.waitUntilFinished()
+            _ = try await drag(name)
+            browser.open(try row(name))
+            try await settle()
+            XCTAssertEqual(prompter.warnings, Array(repeating: .zipBomb(ratio: size / UInt64(data.count)), count: 4), name)
+            XCTAssertEqual(folder.names(in: target), [], name)
+            XCTAssertEqual(opened, [], name)
+            browser.preview(try row(name))
+            try await settle()
+            guard case .explained = browser.preview else { return XCTFail("\(browser.preview)") }
+            XCTAssertEqual(prompter.warnings.count, 4, name)
+        }
     }
 
     /// About 6 KB that unpack to 200 MB.
     func testABombIsNotOpenedWithoutAQuestion() async throws {
-        let blocks = 1600, size = UInt64(blocks * 131072)
-        var data = Data([0x28, 0xB5, 0x2F, 0xFD, 0xC0, 0x58])
-        withUnsafeBytes(of: size.littleEndian) { data.append(contentsOf: $0) }
-        for block in 1...blocks {
-            // One byte that is repeated 128 KB.
-            let header = UInt32(131072 << 3 | 1 << 1 | (block == blocks ? 1 : 0))
-            data.append(contentsOf: [UInt8(header & 0xFF), UInt8(header >> 8 & 0xFF), UInt8(header >> 16 & 0xFF), 0])
-        }
+        let blocks = 1600, size = UInt64(blocks * 131072), data = repeated(blocks, states: size)
         try await open(folder.file("z.zst", data))
         browser.preview(try row("z"))
         try await settle()

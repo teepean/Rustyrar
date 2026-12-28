@@ -66,9 +66,7 @@ public final class RustEngine: ArchiveEngine {
     public func extract(_ request: ExtractRequest, job: EngineJob, progress: @escaping @Sendable (ProgressEvent) -> Void,
                         conflict: @escaping @Sendable (URL) -> ConflictChoice,
                         replace: (@Sendable (URL) -> Bool)?) async throws -> OperationSummary {
-        var request = request
-        request.target = named(request.target, for: request.archivePath)
-        return try await run("extract", request, job, Callbacks(progress: progress, conflict: conflict, replace: replace))
+        try await run("extract", request, job, Callbacks(progress: progress, conflict: conflict, replace: replace))
     }
 
     public func create(_ request: CreateRequest, job: EngineJob,
@@ -97,15 +95,8 @@ public final class RustEngine: ArchiveEngine {
     }
 
     public func destination(of path: URL, target: ExtractTarget) throws -> URL {
-        let reply: DestinationReply = try call("destination", DestinationRequest(path: path, target: named(target, for: path)), EngineJob())
+        let reply: DestinationReply = try call("destination", DestinationRequest(path: path, target: target), EngineJob())
         return reply.path
-    }
-
-    /// The folder with the name of the archive is the one that the Finder menu shows. The engine would call the
-    /// one for `a.tar.gzip` "a.tar".
-    private func named(_ target: ExtractTarget, for archive: URL) -> ExtractTarget {
-        guard target == .toFolder else { return target }
-        return .custom(archive.deletingLastPathComponent().appending(exactName: archiveFolderStem(archive)))
     }
 
     private func run<Request: Encodable & Sendable, Reply: Decodable & Sendable>(

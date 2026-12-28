@@ -132,6 +132,11 @@ final class EngineTests: XCTestCase {
         let archive = URL(exactPath: "/x/\u{E4}.tar.gz")
         let destination = try engine.destination(of: archive, target: .toFolder)
         XCTAssertEqual(Array(destination.exactPath.utf8), Array("/x/\u{E4}".utf8))
+        // The Finder menu shows the name before the engine is asked.
+        for name in ["photos.tar.gzip", "Photos.TAR.GZIP", "photos.tar.bz", "notes.txt.gzip", "notes.txt.bz", "..gzip", "...gzip", ".gzip", ".tar.bz", "a.tar.zstd"] {
+            let archive = URL(exactPath: "/x/" + name)
+            XCTAssertEqual(try engine.destination(of: archive, target: .toFolder).lastPathComponent, archiveFolderStem(archive), name)
+        }
 
         let file = try folder.file("abc", Data("abc".utf8))
         let sums = try await engine.checksum([file], kinds: [.crc32, .md5], job: EngineJob(), progress: { _ in })

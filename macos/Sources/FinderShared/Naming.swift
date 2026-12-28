@@ -18,7 +18,7 @@ public func isArchive(_ url: URL) -> Bool {
 }
 
 /// The folder for "Extract to": the name without its whole suffix. A copy of the engine's
-/// `archive_folder_stem`, tested with the same names, that also knows `.tar.gzip` and `.tar.bz`.
+/// `archive_folder_stem`, tested with the same names.
 public func archiveFolderStem(_ url: URL) -> String {
     let name = stripVolumeSuffix(url.lastPathComponent)
     // Bytes, not `Character`s, as in the engine.

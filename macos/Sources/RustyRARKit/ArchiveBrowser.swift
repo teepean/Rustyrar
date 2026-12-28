@@ -572,8 +572,9 @@ import Foundation
                         throw EngineError(code: "io", message: L("The disk is almost full."))
                     }
                 }
-                // Such as the mark of a download, without which macOS would not ask before it runs a program.
-                if let skipped = copy.skipped.first { throw NotUsed(errorDescription: displayName(skipped.reason)) }
+                // What the engine did not read of the whole archive says nothing against this file. But all else does, such
+                // as the mark of a download, without which macOS would not ask before it runs a program.
+                if let skipped = copy.skipped.first(where: { !$0.isAbout(archive) || entry == $0.path }) { throw NotUsed(errorDescription: displayName(skipped.reason)) }
                 guard try await onDisk({ [kind = node.kind] in try isKind(kind, copy.path) }) else { throw NotUsed(errorDescription: anotherKindText) }
                 return .success(Copy(folder: folder, url: copy.path))
             } catch {

@@ -517,7 +517,7 @@ import Foundation
             try stopIfCancelled(running)
             let source = staging.url.appending(exactName: request.entry)
             if try await lookOnDisk({ firstMissing(of: [source]) }) != nil {
-                throw JobFailure(text: summary.skipped.first?.reason ?? L("Something went wrong."))
+                throw JobFailure(text: (summary.skipped.first { !$0.isAbout(request.archivePath) } ?? summary.skipped.first)?.reason ?? L("Something went wrong."))
             }
             guard try await lookOnDisk({ try isKind(request.kind, source) }) else { throw JobFailure(text: anotherKindText) }
 

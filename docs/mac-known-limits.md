@@ -18,7 +18,11 @@ How to install and set up the app is in the [README](../README.md#mac-app).
 ## Extracting
 
 - **Archives with unsafe paths can be looked at, but nothing can be extracted from them.** An unsafe path would put a file outside of the folder that you chose. One such item is enough.
-- **Disk images can have a part that RustyRAR can't read.** Some ISO files, often those for Windows, keep their files in a part called UDF. RustyRAR tells you if it finds one. macOS can usually open such an image itself: in Finder, choose **Open With > DiskImageMounter**.
+- **Disk images can have a part that RustyRAR can't read.** Some ISO files, often those for Windows, keep their files in a part called UDF. RustyRAR tells you after extracting if there is one. macOS can usually open such an image itself: in Finder, choose **Open With > DiskImageMounter**.
+- **A few disk images show shortened names and lose links.** This can happen to ISO files with deeply nested folders and very long names. RustyRAR tells you after extracting. The window of the archive doesn't say it. macOS can often open such an image itself, as above.
+- **Archives with an enormous number of files can't be opened.** For TAR and 7Z, the limit is about 1.3 million files if their names, with their folders, are about 100 letters long. With shorter names it can be more.
+- **Some TAR.XZ and TAR.BZ2 archives from a Mac can't be opened.** They have a file with a very large custom icon, or an old font, of more than about 0.7 MB. The same files in a TAR, TAR.GZ or TAR.ZST are no problem.
+- **Not every archive that unpacks to something enormous gives a warning.** GZ and BZ2 files don't tell their size, and neither does a damaged XZ file. If you don't know where such a file is from, look at the free space on your disk while it is extracted, and cancel if it gets too much.
 - **An older file of yours can end up under another name.** See [below](#files-that-are-left).
 
 ## Files That Are Left

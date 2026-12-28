@@ -159,6 +159,9 @@ public struct SkippedEntry: Codable, Equatable, Sendable {
         self.path = path
         self.reason = reason
     }
+
+    /// Not an entry, but what the engine did not read of the whole archive, such as the UDF part of a disc image.
+    func isAbout(_ archive: URL) -> Bool { path == archive.lastPathComponent }
 }
 
 public struct OperationSummary: Codable, Equatable, Sendable {

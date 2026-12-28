@@ -177,7 +177,7 @@ final class MenuModelTests: XCTestCase {
         XCTAssertTrue(titles(menu([file("/a/...zip")])).contains("Extract to \"archive/\""))
     }
 
-    /// The engine's own names for these are longer, so they are not in the shared list; see `RustEngine`.
+    /// Not in the list that is shared with the engine. `RealEngineTests` compares the engine's own names.
     func testGzipAndBz() {
         for (name, folder) in [("notes.txt.gzip", "notes.txt"), ("notes.txt.bz", "notes.txt"), ("photos.tar.gzip", "photos"), ("photos.tar.bz", "photos"),
                                ("Photos.TAR.GZIP", "Photos"), ("...gzip", "archive")] {
