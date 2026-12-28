@@ -63,6 +63,8 @@ import Foundation
     @Published public private(set) var rows = Rows(tree: EntryTree(entries: []), found: nil) {
         didSet { version += 1 }
     }
+    /// While `reading`: it has not begun, because an extraction may just be replacing the archive.
+    @Published public private(set) var isPostponed = false
     /// The folder that is shown. Nil for the top.
     @Published public private(set) var folder: EntryNode? {
         didSet { version += 1 }
@@ -101,6 +103,7 @@ import Foundation
     private let turns = Turns()
 
     private var reading: Task<Void, Never>?
+    private var arrival: Arrival?
     private var updating: Task<Void, Never>?
     private var isLooking = false
     private var looksAgain = false
@@ -145,15 +148,24 @@ import Foundation
     // ---- Reading the archive ----
 
     /// Also for reading it again.
-    public func load() {
+    /// - Parameter arrival: from `NeededArchives.hold`. The archive is read when nothing is replacing it any more.
+    public func load(after arrival: Arrival? = nil) {
         guard !isClosed else { return }
+        if let arrival, arrival.mayHaveToWait { self.arrival = arrival }
         reading?.cancel()
         stopCopies()
         state = .reading
         trouble = nil
         message = nil
         watch = nil
-        reading = Task { [weak self, engine, archive] in
+        reading = Task { [weak self, engine, archive, arrival = self.arrival] in
+            if let arrival {
+                if await arrival.isBlocked(), !Task.isCancelled { self?.isPostponed = true }
+                await arrival.untilFree()
+                guard let self, !Task.isCancelled else { return }
+                self.arrival = nil
+                isPostponed = false
+            }
             var attempt = self?.passwords.all.first
             while true {
                 let order = self?.order ?? RowOrder()

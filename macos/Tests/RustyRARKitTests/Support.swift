@@ -110,24 +110,36 @@ func engineCode(_ work: () async throws -> some Any, line: UInt = #line) async -
     }
 }
 
+/// An entry for `TestFolder.tar`.
+struct TarItem {
+    var name: String, text = "", link = "", type = "0"
+
+    init(_ name: String, _ text: String) { (self.name, self.text) = (name, text) }
+    init(_ name: String, linkTo link: String) { (self.name, self.link, type) = (name, link, "2") }
+    init(_ name: String, hardLinkTo link: String) { (self.name, self.link, type) = (name, link, "1") }
+}
+
 extension TestFolder {
     /// The files in this order, also with the same name.
-    func tar(_ files: [(String, String)], as archiveName: String = "d.tar") throws -> URL {
+    func tar(_ files: [(String, String)], as archiveName: String = "d.tar") throws -> URL { try tar(files.map { TarItem($0.0, $0.1) }, as: archiveName) }
+
+    func tar(_ items: [TarItem], as archiveName: String) throws -> URL {
         var data = Data()
-        for (name, text) in files {
+        for item in items {
             var header = [UInt8](repeating: 0, count: 512)
             func put(_ text: String, at place: Int) { header.replaceSubrange(place..<place + text.utf8.count, with: text.utf8) }
-            put(name, at: 0)
+            put(item.name, at: 0)
             put("0000644\0", at: 100)
             put("0000765\0", at: 108)
             put("0000024\0", at: 116)
-            put(String(format: "%011o", text.utf8.count) + "\0", at: 124)
+            put(String(format: "%011o", item.text.utf8.count) + "\0", at: 124)
             put("14000000000\0", at: 136)
             put("        ", at: 148)
-            put("0", at: 156)
+            put(item.type, at: 156)
+            put(item.link, at: 157)
             put("ustar\u{0}00", at: 257)
             put(String(format: "%06o", header.reduce(0) { $0 + Int($1) }) + "\0 ", at: 148)
-            data += header + text.utf8 + [UInt8](repeating: 0, count: (512 - text.utf8.count % 512) % 512)
+            data += header + item.text.utf8 + [UInt8](repeating: 0, count: (512 - item.text.utf8.count % 512) % 512)
         }
         let archive = url.appending(exactName: archiveName)
         try (data + Data(count: 1024)).write(to: archive)

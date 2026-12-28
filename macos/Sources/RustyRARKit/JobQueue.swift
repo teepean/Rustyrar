@@ -33,14 +33,28 @@ import Foundation
     private let extracted: @MainActor ([Job.Place]) -> Void
     private let freeSpace: @Sendable (URL) -> UInt64?
     /// What no extraction replaces. Windows add theirs.
-    public let needed = NeededArchives()
+    public let needed: NeededArchives
     private var running: Running?
     /// For the jobs of archive windows that have not ended.
     private var known: [Job.ID: KnownPasswords] = [:]
+    /// The archives of the jobs that have not ended, as they were when the job was added.
+    private(set) var arrivals: [Job.ID: Arrival] = [:]
+    /// Waiting jobs that can't start yet, because an extraction may just be replacing an archive of theirs. The jobs
+    /// behind them can. They wait only for that extraction, which runs already and never waits for a job.
+    private var postponed: Set<Job.ID> = []
+    /// Jobs that found another archive than they were added for. With their passwords, as an archive that is made
+    /// without one would not be encrypted. Until the user tries again or closes the window.
+    private var retries: [Job.ID: Retry] = [:]
     /// The extractions that have not all ended, by their request.
     private var extractions: [UUID: Extractions] = [:]
     /// Those who wait for the end of a job.
     private var watchers: [Job.ID: [CheckedContinuation<State, Never>]] = [:]
+
+    private struct Retry {
+        let work: JobWork
+        let known: KnownPasswords?
+        let existing: ConflictChoice?
+    }
 
     private struct Extractions {
         var open: Int
@@ -61,12 +75,18 @@ import Foundation
         var refused = 0
         /// Files that the user wanted to replace, and that are still needed.
         var kept: [URL] = []
+        /// Files of the user that the engine could not put back, from all attempts.
+        var left: [LeftFile] = []
+        /// The user must read how it ended, also after a cancel.
+        var mustBeSeen = false
         let known: KnownPasswords?
+        let arrival: Arrival?
 
-        init(_ job: Job, known: KnownPasswords?) {
+        init(_ job: Job, known: KnownPasswords?, arrival: Arrival?) {
             id = job.id
             choiceForAll = job.existing
             self.known = known
+            self.arrival = arrival
         }
     }
 
@@ -84,8 +104,9 @@ import Foundation
     init(engine: ArchiveEngine, email: @escaping @MainActor (OperationSummary) -> Void,
          checksums: @escaping @MainActor (ChecksumReport) -> Void = { _ in },
          extracted: @escaping @MainActor ([Job.Place]) -> Void = { _ in },
-         freeSpace: @escaping @Sendable (URL) -> UInt64?) {
+         freeSpace: @escaping @Sendable (URL) -> UInt64?, needed: NeededArchives = NeededArchives()) {
         self.engine = engine
+        self.needed = needed
         self.email = email
         self.checksums = checksums
         self.extracted = extracted
@@ -113,11 +134,37 @@ import Foundation
         let job = Job(work: work, existing: existing, request: request)
         if case .extract = work, extractions[request] == nil { extractions[request] = Extractions(open: count) }
         known[job.id] = passwords
-        needed.hold(job.id, work.archives)
+        let id = job.id, arrival = needed.hold(id, work.archives)
+        arrivals[id] = arrival
+        if arrival.mayHaveToWait {
+            postponed.insert(id)
+            Task { [weak self] in
+                await arrival.untilFree()
+                self?.canStart(id)
+            }
+        }
         jobs.append(job)
         startNext()
-        return job.id
+        return id
     }
+
+    private func canStart(_ id: Job.ID) {
+        // It may have been cancelled.
+        if postponed.remove(id) != nil { startNext() }
+    }
+
+    /// Adds jobs again whose archives have changed, for the files that are there now.
+    public func tryAgain(_ ids: [Job.ID]) {
+        let ids = ids.filter { retries[$0] != nil }
+        let again = ids.compactMap { retries.removeValue(forKey: $0) }
+        jobs.removeAll { ids.contains($0.id) }
+        let request = UUID(), count = again.filter { if case .extract = $0.work { return true } else { return false } }.count
+        again.forEach { add($0.work, $0.known, $0.existing, request: request, of: count) }
+    }
+
+    /// The user has seen that these failed, and will not try them again. `jobs` stays as it is, because the progress
+    /// window is just closing, and news would keep it.
+    public func forgetRetries(_ ids: [Job.ID]) { ids.forEach { retries[$0] = nil } }
 
     /// The paths that new archives will have when their jobs are done.
     public var plannedArchives: Set<String> {
@@ -156,16 +203,20 @@ import Foundation
         }
     }
 
-    /// Returns when the engine has really ended.
-    public func cancelAll() async {
+    /// Returns when the engine has really ended. True if the user must be told something, such as where a file is that
+    /// could not be put back.
+    @discardableResult
+    public func cancelAll() async -> Bool {
+        var mustBeSeen = false
         // Again if a job was added in the meantime.
         while true {
             // The user, who perhaps quits, wants to see none of it.
             extractions = [:]
             cancelWaiting()
-            guard let running else { return }
+            guard let running else { return mustBeSeen }
             cancel(running)
             await running.task?.value
+            if running.mustBeSeen { mustBeSeen = true }
         }
     }
 
@@ -185,10 +236,7 @@ import Foundation
         let waiting = jobs.filter { $0.state == .waiting }.map(\.id)
         defer { waiting.forEach { tellWatchers(of: $0, .cancelled) } }
         guard !waiting.isEmpty else { return }
-        waiting.forEach {
-            known[$0] = nil
-            needed.release($0)
-        }
+        waiting.forEach(letGo)
         jobs = jobs.map { job in
             guard job.state == .waiting else { return job }
             var job = job
@@ -211,11 +259,20 @@ import Foundation
         if let index = jobs.lastIndex(where: { $0.id == id }) { change(&jobs[index]) }
     }
 
-    private func finish(_ id: Job.ID, _ state: State, _ result: JobResult? = nil) {
+    /// The job needs nothing any more.
+    private func letGo(_ id: Job.ID) {
         known[id] = nil
+        arrivals[id] = nil
+        postponed.remove(id)
         needed.release(id)
+    }
+
+    private func finish(_ id: Job.ID, _ state: State, _ result: JobResult? = nil, left: [LeftFile] = []) {
+        letGo(id)
         change(id) { job in
             job.work.forgetPassword()
+            job.leftFiles = left
+            job.canTryAgain = retries[id] != nil
             job.result = result
             job.skipped = result?.summary?.skipped ?? []
             job.state = state
@@ -248,9 +305,9 @@ import Foundation
     }
 
     private func startNext() {
-        guard running == nil, let index = jobs.firstIndex(where: { $0.state == .waiting }) else { return }
+        guard running == nil, let index = jobs.firstIndex(where: { $0.state == .waiting && !postponed.contains($0.id) }) else { return }
         jobs[index].state = .running
-        let next = Running(jobs[index], known: known[jobs[index].id])
+        let next = Running(jobs[index], known: known[jobs[index].id], arrival: arrivals[jobs[index].id])
         let work = jobs[index].work
         running = next
         next.task = Task { await run(work, next) }
@@ -259,11 +316,17 @@ import Foundation
     private func run(_ work: JobWork, _ running: Running) async {
         do {
             let result = try await perform(work, running)
-            finish(running.id, .done(result.userText), result)
+            running.mustBeSeen = !running.left.isEmpty
+            finish(running.id, .done(result.userText), result, left: running.left)
             if case .create(_, thenEmail: true) = work, let summary = result.summary { email(summary) }
             if case .checksums(let report) = result { checksums(report) }
         } catch {
-            finish(running.id, Self.state(after: error, isCancelled: running.isCancelled))
+            running.mustBeSeen = !running.left.isEmpty || error is NotPutBack
+            let state = Self.state(after: error, isCancelled: running.isCancelled)
+            if error is ArchiveChanged, state != .cancelled, let job = jobs.last(where: { $0.id == running.id }) {
+                retries[job.id] = Retry(work: job.work, known: running.known, existing: job.existing)
+            }
+            finish(running.id, state, left: running.left)
         }
         self.running = nil
         startNext()
@@ -279,6 +342,7 @@ import Foundation
     // ---- The work ----
 
     private func perform(_ work: JobWork, _ running: Running) async throws -> JobResult {
+        try await checkArrival(running)
         let id = running.id
         let progress: @Sendable (ProgressEvent) -> Void = { [weak self] event in
             // In order, unlike new tasks.
@@ -313,6 +377,14 @@ import Foundation
     private func show(_ event: ProgressEvent, _ id: Job.ID) {
         guard running?.id == id else { return }
         change(id) { $0.progress = event }
+    }
+
+    /// The archives must still be the files that the user meant. From here on, no extraction replaces them.
+    private func checkArrival(_ running: Running) async throws {
+        guard let arrival = running.arrival else { return }
+        await arrival.untilFree()
+        if let file = try await onDisk({ arrival.changed() }) { throw ArchiveChanged(file: file) }
+        try stopIfCancelled(running)
     }
 
     private func check(_ files: [URL], _ running: Running) async throws {
@@ -353,7 +425,9 @@ import Foundation
         }
         if request.overwrite { running.choiceForAll = .replace }
         let overwrite = request.overwrite
+        let replacements = Replacements(needed)
         let conflict: @Sendable (URL) -> ConflictChoice = { [weak self, needed] file in
+            replacements.end()
             let isNeeded = needed.contains(file)
             if overwrite, !isNeeded { return .replace }
             // The engine's thread waits here. `cancel` ends the question, so this always returns.
@@ -370,8 +444,19 @@ import Foundation
             request.password = password
             // It begins anew after a wrong password.
             running.kept = []
-            return try await engine.extract(request, job: running.engineJob, progress: progress, conflict: conflict)
+            replacements.forgetKept()
+            // Also after an error or a cancel.
+            defer { replacements.end() }
+            do {
+                return try await engine.extract(request, job: running.engineJob, progress: progress, conflict: conflict,
+                                                replace: { replacements.mayReplace($0) })
+            } catch let error as EngineError {
+                // Also if the user is asked for another password now, and the next attempt works.
+                running.left += error.leftFiles
+                throw error
+            }
         }
+        for file in replacements.kept where !running.kept.contains(file) { running.kept.append(file) }
         let start = folder.exactPath.hasSuffix("/") ? folder.exactPath : folder.exactPath + "/"
         summary.skipped += running.kept.map { file in
             let path = file.exactPath
@@ -653,6 +738,14 @@ private final class Answer: @unchecked Sendable {
     let given = DispatchSemaphore(value: 0)
     /// Written before `given` is signalled, and read after.
     var choice = ConflictChoice.skip
+}
+
+/// The file is not the one that the job was added for.
+private struct ArchiveChanged: LocalizedError {
+    let file: URL
+    var errorDescription: String? {
+        fill(L("\"%@\" was replaced by another file in the meantime, so nothing was done. Try again to use the new file."), singleLine(file.lastPathComponent))
+    }
 }
 
 /// A problem that is not from the engine, with the text for the user.

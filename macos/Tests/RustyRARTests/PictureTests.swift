@@ -89,6 +89,43 @@ func pictureFolder() throws -> URL {
         skipped.skipped = [SkippedEntry(path: "Photos/beach.jpg", reason: "a file with this name already exists")]
         let failed = job("a long name of an archive that has a problem.zip", .failed("Wrong password, or the archive is damaged."))
         try await save(ProgressContent(model: model([skipped, failed])) {}, "Progress", "progress-problems")
+        var left = job("links.tar", .cancelled)
+        left.leftFiles = [LeftFile(path: URL(exactPath: "/x/links/notes.txt"), now: URL(exactPath: "/x/links/notes 2.txt"), reason: "another file has its name")]
+        let cancelled = model([left])
+        XCTAssertEqual(cancelled.message, "Some things need your attention.")
+        XCTAssertEqual(cancelled.details, ["links.tar: Cancelled.",
+            "Your file \"notes.txt\" could not be put back. It is now here: /x/links/notes 2.txt (another file has its name)"])
+        XCTAssertEqual(cancelled.places, [.item(URL(exactPath: "/x/links/notes 2.txt"))])
+        try await save(ProgressContent(model: cancelled) {}, "Progress", "progress-left-files")
+    }
+
+    /// An archive that was replaced while its job waited.
+    func testTryAgain() async throws {
+        let folder = URL(exactPath: NSTemporaryDirectory()).appending(exactName: "RustyRARTests-\(UUID().uuidString)")
+        XCTAssertEqual(mkdir(folder.exactPath, 0o700), 0)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appending(exactName: "a.txt"), other = folder.appending(exactName: "new"), archive = folder.appending(exactName: "a.zip"), engine = RustEngine()
+        for file in [file, other] { XCTAssertTrue(FileManager.default.createFile(atPath: file.exactPath, contents: Data("x".utf8))) }
+        _ = try await engine.create(CreateRequest(inputs: [file], outputPath: archive, format: .zip), job: EngineJob(), progress: { _ in })
+        let queue = JobQueue(engine: engine), model = ProgressModel(queue: queue), call = UUID()
+        XCTAssertTrue(queue.needed.mayReplace(archive, call: call))
+        let id = queue.add(.test(archive))
+        // Saved by another program.
+        XCTAssertEqual(rename(archive.exactPath, other.exactPath), 0)
+        _ = try await engine.create(CreateRequest(inputs: [file], outputPath: archive, format: .zip), job: EngineJob(), progress: { _ in })
+        queue.needed.endReplacement(call: call)
+        _ = await queue.end(of: id)
+        model.update(queue.jobs)
+        XCTAssertTrue(model.canTryAgain)
+        XCTAssertEqual(model.session.ending, .stay)
+        try await save(ProgressContent(model: model) {}, "Progress", "progress-try-again")
+        model.tryAgain()
+        XCTAssertNil(model.session.ending)
+        XCTAssertFalse(model.canTryAgain)
+        let end = await queue.end(of: try XCTUnwrap(queue.jobs.last).id)
+        XCTAssertEqual(end, .done("No problems were found."))
+        model.update(queue.jobs)
+        XCTAssertEqual(model.message, "No problems were found.")
     }
 
     func testQuestions() async throws {

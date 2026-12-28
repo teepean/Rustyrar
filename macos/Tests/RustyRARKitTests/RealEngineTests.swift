@@ -20,8 +20,8 @@ private final class WatchedEngine: ArchiveEngine, @unchecked Sendable {
     }
 
     func extract(_ request: ExtractRequest, job: EngineJob, progress: @escaping @Sendable (ProgressEvent) -> Void,
-                 conflict: @escaping @Sendable (URL) -> ConflictChoice) async throws -> OperationSummary {
-        try await engine.extract(request, job: job, progress: progress, conflict: conflict)
+                 conflict: @escaping @Sendable (URL) -> ConflictChoice, replace: (@Sendable (URL) -> Bool)?) async throws -> OperationSummary {
+        try await engine.extract(request, job: job, progress: progress, conflict: conflict, replace: replace)
     }
     func create(_ request: CreateRequest, job: EngineJob, progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> OperationSummary {
         try await engine.create(request, job: job, progress: progress)

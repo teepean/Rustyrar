@@ -19,13 +19,28 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
 
     private var no: EngineError { EngineError(code: "cancelled", message: "") }
     func extract(_ request: ExtractRequest, job: EngineJob, progress: @escaping @Sendable (ProgressEvent) -> Void,
-                 conflict: @escaping @Sendable (URL) -> ConflictChoice) async throws -> OperationSummary { throw no }
+                 conflict: @escaping @Sendable (URL) -> ConflictChoice, replace: (@Sendable (URL) -> Bool)?) async throws -> OperationSummary { throw no }
     func create(_ request: CreateRequest, job: EngineJob, progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> OperationSummary { throw no }
     func test(_ path: URL, password: String?, job: EngineJob, progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> TestSummary { throw no }
     func extractEntry(_ path: URL, entry: String, password: String?, to dir: URL, job: EngineJob,
                       progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> ExtractedEntry { throw no }
     func checksum(_ paths: [URL], kinds: [ChecksumKind], job: EngineJob, progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> [FileChecksums] { throw no }
     func sevenZDefaults(level: CompressionLevel, totalBytes: UInt64) throws -> SevenZAdvanced { throw no }
+}
+
+/// Replaces everything, one file at a time.
+@MainActor private final class ReplacingUser: JobPrompter {
+    var asked: [String] = []
+    var onConflict: (String) -> Void = { _ in }
+
+    func conflict(_ file: URL, isNeeded: Bool) async -> (ConflictChoice, applyToAll: Bool) {
+        asked.append(file.lastPathComponent)
+        onConflict(file.lastPathComponent)
+        return (.replace, false)
+    }
+    func password(for archive: URL, _ refused: RefusedPasswords) async -> String? { nil }
+    func destination(insteadOf: URL, reason: String) async -> URL? { nil }
+    func confirmLarge(_ warning: ExtractWarning) async -> Bool { false }
 }
 
 /// The window itself, which never gets on the screen here.
@@ -431,6 +446,57 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
         XCTAssertTrue(queue.needed.contains(archive))
         controller.window?.close()
         XCTAssertFalse(queue.needed.contains(archive))
+    }
+
+    /// It shows why, and opens on its own.
+    func testAWindowWaitsForAReplacement() async throws {
+        let holiday = holiday, listing = listing(holiday), engine = ListEngine { listing }, call = UUID()
+        queue = JobQueue(engine: engine)
+        XCTAssertTrue(queue.needed.mayReplace(archive, call: call))
+        controller = ArchiveWindowController(archive: archive, engine: engine, temporary: TemporaryFolders(in: folder), queue: queue, defaults: defaults,
+                                             drop: { _, _ in }, add: { _ in })
+        while !controller.browser.isPostponed { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(controller.browser.state, .reading)
+        XCTAssertFalse(controller.canDo(#selector(ArchiveWindowController.loadAgain(_:))))
+        if (try? pictureFolder()) != nil { try await savePictures(of: try XCTUnwrap(controller.window), "window-postponed") { try await Task.sleep(for: .milliseconds(50)) } }
+        queue.needed.endReplacement(call: call)
+        try await settle()
+        XCTAssertEqual(controller.browser.state, .open)
+        XCTAssertEqual(rows.first, "Photos")
+    }
+
+    /// The user agrees to replace the archive, and opens it before that is done. With the real engine.
+    func testAnArchiveThatIsOpenedAfterReplace() async throws {
+        let source = folder.appending(exactName: "source"), first = folder.appending(exactName: "a.tar"), large = folder.appending(exactName: "large")
+        XCTAssertEqual(mkdir(source.exactPath, 0o700), 0)
+        XCTAssertEqual(symlink("large", source.exactPath + "/holiday.zip"), 0)
+        for file in [source.appending(exactName: "large"), large] {
+            XCTAssertTrue(FileManager.default.createFile(atPath: file.exactPath, contents: Data(count: 1 << 20)))
+        }
+        // The link comes first, and is made last.
+        let tar = Process()
+        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        tar.arguments = ["-cf", first.exactPath, "-C", source.exactPath, "holiday.zip", "large"]
+        try tar.run()
+        tar.waitUntilExit()
+        XCTAssertEqual(tar.terminationStatus, 0)
+
+        let holiday = holiday, listing = listing(holiday), user = ReplacingUser()
+        queue = JobQueue(engine: RustEngine())
+        queue.prompter = user
+        user.onConflict = { [unowned self] in
+            guard $0 == "large" else { return }
+            controller = ArchiveWindowController(archive: archive, engine: ListEngine { listing }, temporary: TemporaryFolders(in: folder), queue: queue,
+                                                 defaults: defaults, drop: { _, _ in }, add: { _ in })
+        }
+        let id = queue.add(.extract(ExtractRequest(archivePath: first, target: .here)))
+        let end = await queue.end(of: id)
+        guard case .done = end else { return XCTFail("\(end)") }
+        XCTAssertEqual(user.asked, ["holiday.zip", "large"])
+        XCTAssertEqual(FileManager.default.contents(atPath: archive.exactPath), Data("x".utf8))
+        XCTAssertEqual(queue.jobs[0].skipped.map(\.path), ["holiday.zip"])
+        try await settle()
+        XCTAssertEqual(controller.browser.state, .open)
     }
 
     func testExtractFilesNeedsAnArchive() async throws {

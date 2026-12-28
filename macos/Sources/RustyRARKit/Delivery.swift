@@ -45,9 +45,12 @@ func meeting(of from: URL, with to: URL) throws -> Meeting {
 struct NotPutBack: LocalizedError {
     let files: [(name: String, place: URL)]
     var errorDescription: String? {
-        files.map { fill(L("Your file \"%@\" could not be put back. It is now here: %@"), singleLine($0.name), singleLine($0.place.exactPath)) }
-            .joined(separator: "\n")
+        files.map { notPutBackText($0.name, $0.place) }.joined(separator: "\n")
     }
+}
+
+func notPutBackText(_ name: String, _ place: URL) -> String {
+    fill(L("Your file \"%@\" could not be put back. It is now here: %@"), singleLine(name), singleLine(place.exactPath))
 }
 
 let anotherKindText = L("The archive has something else under this name than the window shows.")

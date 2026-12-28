@@ -9,6 +9,7 @@ final class FakeEngine: ArchiveEngine, @unchecked Sendable {
         let cancelled = DispatchSemaphore(value: 0)
         var progress: @Sendable (ProgressEvent) -> Void = { _ in }
         var conflict: @Sendable (URL) -> ConflictChoice = { _ in .skip }
+        var replace: (@Sendable (URL) -> Bool)?
     }
 
     var onList: (URL, String?) throws -> ArchiveListing = { path, _ in listing(path) }
@@ -41,9 +42,9 @@ final class FakeEngine: ArchiveEngine, @unchecked Sendable {
     }
 
     func extract(_ request: ExtractRequest, job: EngineJob, progress: @escaping @Sendable (ProgressEvent) -> Void,
-                 conflict: @escaping @Sendable (URL) -> ConflictChoice) async throws -> OperationSummary {
+                 conflict: @escaping @Sendable (URL) -> ConflictChoice, replace: (@Sendable (URL) -> Bool)?) async throws -> OperationSummary {
         extracted.change { $0.append(request) }
-        let call = Call(progress: progress, conflict: conflict)
+        let call = Call(progress: progress, conflict: conflict, replace: replace)
         return try await run(call) { try self.onExtract(request, call) }
     }
 

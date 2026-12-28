@@ -92,15 +92,17 @@ import RustyRARKit
                 title: L("RustyRAR is still working. Quit anyway?"),
                 text: L("The work is cancelled, and unfinished files are removed."),
                 buttons: [L("Quit")], cancel: L("Don't Quit")))
+            var mustBeSeen = false
             if answer != nil {
                 late = LateURLs()
                 requests.cancelAll()
-                await queue.cancelAll()
+                // The progress window tells it, and stays. The user can quit after that.
+                mustBeSeen = await queue.cancelAll()
             }
             let newer = late ?? LateURLs()
             late = nil
             isQuitting = false
-            NSApp.reply(toApplicationShouldTerminate: answer != nil && !newer.keepsAppRunning)
+            NSApp.reply(toApplicationShouldTerminate: answer != nil && !mustBeSeen && !newer.keepsAppRunning)
             guard newer.keepsAppRunning else { return quitIfDone() }
             // The user has asked for something since. Afterwards the app quits, as wanted before.
             startedByRequest = true

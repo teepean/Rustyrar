@@ -23,8 +23,13 @@ public protocol ArchiveEngine: Sendable {
     /// An older engine ends only when it has read everything, also when the task is cancelled.
     func list(_ path: URL, password: String?) async throws -> ArchiveListing
     /// `conflict` may block. The extraction waits for it, also when it is cancelled.
+    ///
+    /// `replace` is asked immediately before each agreed replacement. False keeps both files. It must not wait for the
+    /// main thread or the user. That replacement is over when one of the two is called again, or this has returned.
+    /// Without it, the first answer stands.
     func extract(_ request: ExtractRequest, job: EngineJob, progress: @escaping @Sendable (ProgressEvent) -> Void,
-                 conflict: @escaping @Sendable (URL) -> ConflictChoice) async throws -> OperationSummary
+                 conflict: @escaping @Sendable (URL) -> ConflictChoice,
+                 replace: (@Sendable (URL) -> Bool)?) async throws -> OperationSummary
     /// Replaces an older file at the output path only if the request says so.
     func create(_ request: CreateRequest, job: EngineJob,
                 progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> OperationSummary
@@ -40,6 +45,13 @@ public protocol ArchiveEngine: Sendable {
     func destination(of path: URL, target: ExtractTarget) throws -> URL
 }
 
+extension ArchiveEngine {
+    func extract(_ request: ExtractRequest, job: EngineJob, progress: @escaping @Sendable (ProgressEvent) -> Void,
+                 conflict: @escaping @Sendable (URL) -> ConflictChoice) async throws -> OperationSummary {
+        try await extract(request, job: job, progress: progress, conflict: conflict, replace: nil)
+    }
+}
+
 public final class RustEngine: ArchiveEngine {
     // The calls block, so they must not use Swift's own threads. Concurrent, so that a listing does
     // not wait for a long job.
@@ -52,10 +64,11 @@ public final class RustEngine: ArchiveEngine {
     }
 
     public func extract(_ request: ExtractRequest, job: EngineJob, progress: @escaping @Sendable (ProgressEvent) -> Void,
-                        conflict: @escaping @Sendable (URL) -> ConflictChoice) async throws -> OperationSummary {
+                        conflict: @escaping @Sendable (URL) -> ConflictChoice,
+                        replace: (@Sendable (URL) -> Bool)?) async throws -> OperationSummary {
         var request = request
         request.target = named(request.target, for: request.archivePath)
-        return try await run("extract", request, job, Callbacks(progress: progress, conflict: conflict))
+        return try await run("extract", request, job, Callbacks(progress: progress, conflict: conflict, replace: replace))
     }
 
     public func create(_ request: CreateRequest, job: EngineJob,
@@ -114,24 +127,30 @@ public final class RustEngine: ArchiveEngine {
 private final class Callbacks: Sendable {
     let progress: (@Sendable (ProgressEvent) -> Void)?
     let conflict: (@Sendable (URL) -> ConflictChoice)?
+    let replace: (@Sendable (URL) -> Bool)?
 
-    init(progress: (@Sendable (ProgressEvent) -> Void)? = nil, conflict: (@Sendable (URL) -> ConflictChoice)? = nil) {
+    init(progress: (@Sendable (ProgressEvent) -> Void)? = nil, conflict: (@Sendable (URL) -> ConflictChoice)? = nil,
+         replace: (@Sendable (URL) -> Bool)? = nil) {
         self.progress = progress
         self.conflict = conflict
+        self.replace = replace
     }
 }
 
 private enum Reply<Value: Decodable>: Decodable {
     case ok(Value)
-    case error(code: String, message: String)
+    case error(EngineError)
 
     private enum Keys: String, CodingKey { case ok, error }
-    private struct Failure: Decodable { let code, message: String }
+    private struct Failure: Decodable {
+        let code, message: String
+        let leftFiles: [LeftFile]?
+    }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: Keys.self)
         if let failure = try container.decodeIfPresent(Failure.self, forKey: .error) {
-            self = .error(code: failure.code, message: failure.message)
+            self = .error(EngineError(code: failure.code, message: failure.message, leftFiles: failure.leftFiles ?? []))
         } else {
             self = .ok(try container.decode(Value.self, forKey: .ok))
         }
@@ -162,18 +181,24 @@ private func call<Request: Encodable, Value: Decodable>(
         case .skip, nil: return RR_CONFLICT_SKIP
         }
     }
+    let onReplace: rr_replace_cb = { context, path in
+        guard let context else { return false }
+        let callbacks = Unmanaged<Callbacks>.fromOpaque(context).takeUnretainedValue()
+        return callbacks.replace?(URL(exactPath: String(cString: path))) ?? false
+    }
     // Both must live until the call has returned.
     let reply = withExtendedLifetime((job, callbacks)) {
-        let reply = rr_call(operation, String(decoding: json, as: UTF8.self), handle,
-                            callbacks.progress == nil ? nil : onProgress,
-                            callbacks.conflict == nil ? nil : onConflict,
-                            Unmanaged.passUnretained(callbacks).toOpaque())
+        let reply = rr_call_checked(operation, String(decoding: json, as: UTF8.self), handle,
+                                    callbacks.progress == nil ? nil : onProgress,
+                                    callbacks.conflict == nil ? nil : onConflict,
+                                    callbacks.replace == nil ? nil : onReplace,
+                                    Unmanaged.passUnretained(callbacks).toOpaque())
         defer { rr_string_free(reply) }
         return Data(bytes: reply, count: strlen(reply))
     }
     switch try? JSONDecoder().decode(Reply<Value>.self, from: reply) {
     case .ok(let value): return value
-    case .error(let code, let message): throw EngineError(code: code, message: message)
+    case .error(let error): throw error
     case nil: throw EngineError(code: "internal", message: "the reply of the engine could not be read")
     }
 }

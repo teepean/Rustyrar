@@ -10,6 +10,7 @@
 "\"%@\" is not a size. Write one such as 700 MB or 4 GB." = "\"%@\" is not a size. Write one such as 700 MB or 4 GB.";
 "\"%@\" no longer exists." = "\"%@\" no longer exists.";
 "\"%@\" was not opened." = "\"%@\" was not opened.";
+"\"%@\" was replaced by another file in the meantime, so nothing was done. Try again to use the new file." = "\"%@\" was replaced by another file in the meantime, so nothing was done. Try again to use the new file.";
 "\"%@\" was there already, so the item from the archive is beside it as \"%@\"." = "\"%@\" was there already, so the item from the archive is beside it as \"%@\".";
 "%@ Selected Items" = "%@ Selected Items";
 "%@ archives can't have a password, so this one will not be encrypted." = "%@ archives can't have a password, so this one will not be encrypted.";
@@ -46,6 +47,8 @@
 "After Extracting" = "After Extracting";
 "All" = "All";
 "Allow" = "Allow";
+"An empty file may be left here: %@" = "An empty file may be left here: %@";
+"An extraction is just replacing this archive. It opens after that." = "An extraction is just replacing this archive. It opens after that.";
 "Another app or a web page asks RustyRAR to %@." = "Another app or a web page asks RustyRAR to %@.";
 "Apply to All" = "Apply to All";
 "Archive" = "Archive";

@@ -109,6 +109,10 @@ public struct Job: Identifiable, Sendable {
     public internal(set) var progress: ProgressEvent?
     /// What was left out or altered.
     public internal(set) var skipped: [SkippedEntry] = []
+    /// Files of the user that an extraction could not put back when it failed or was cancelled.
+    public internal(set) var leftFiles: [LeftFile] = []
+    /// It failed because its archive is another file now. `JobQueue.tryAgain` takes that one.
+    public internal(set) var canTryAgain = false
     /// Only when done.
     public internal(set) var result: JobResult?
 

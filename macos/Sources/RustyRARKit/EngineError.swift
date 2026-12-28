@@ -6,10 +6,13 @@ import Foundation
 public struct EngineError: Error, Equatable {
     public let code: String
     public let message: String
+    /// Files of the user that a failed or cancelled extraction could not put back. The user must know where they are.
+    public let leftFiles: [LeftFile]
 
-    public init(code: String, message: String) {
+    public init(code: String, message: String, leftFiles: [LeftFile] = []) {
         self.code = code
         self.message = message
+        self.leftFiles = leftFiles
     }
 
     /// The one place that says it to the user, with the detail of the engine on a second line.
@@ -33,6 +36,39 @@ public struct EngineError: Error, Equatable {
 
 extension EngineError: LocalizedError {
     public var errorDescription: String? { userText }
+}
+
+/// A file that was to be replaced, and does not have its old name now.
+public struct LeftFile: Decodable, Equatable, Sendable {
+    public let path: URL
+    /// Nil if only an empty file of the extraction may be left at `path`.
+    public let now: URL?
+    /// From the engine, in English.
+    public let reason: String
+
+    private enum Keys: String, CodingKey { case path, now, reason }
+
+    public init(path: URL, now: URL?, reason: String) {
+        self.path = path
+        self.now = now
+        self.reason = reason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: Keys.self)
+        path = URL(exactPath: try container.decode(String.self, forKey: .path))
+        now = try container.decodeIfPresent(String.self, forKey: .now).map(URL.init(exactPath:))
+        reason = try container.decode(String.self, forKey: .reason)
+    }
+
+    /// Where the user finds it.
+    var place: URL { now ?? path }
+
+    var userText: String {
+        let text = now == nil ? fill(L("An empty file may be left here: %@"), singleLine(path.exactPath))
+            : notPutBackText(path.lastPathComponent, place)
+        return reason.isEmpty ? text : text + " (" + singleLine(reason) + ")"
+    }
 }
 
 /// Puts the values where the template has `%@`. Not `String(format:)`: a bad translation must not

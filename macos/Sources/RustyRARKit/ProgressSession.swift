@@ -6,7 +6,7 @@ public struct ProgressSession {
     public enum Ending: Equatable, Sendable {
         /// Everything went well.
         case closeSoon
-        /// The user cancelled, so there is nothing to tell.
+        /// The user cancelled, and there is nothing to tell.
         case closeNow
         /// Something failed or was skipped, or an archive was tested, and the user has to see it.
         case stay
@@ -42,8 +42,7 @@ public struct ProgressSession {
             switch job.state {
             case .waiting: waiting.append(job)
             case .running, .paused: running = job
-            case .cancelled: last = job
-            case .done, .failed:
+            case .cancelled, .done, .failed:
                 last = job
                 if case .done = job.state { anyDone = true }
                 guard !keptIDs.contains(job.id) else { continue }
@@ -67,6 +66,15 @@ public struct ProgressSession {
         all = jobs.map(\.id)
     }
 
+    /// These are tried again, as other jobs.
+    public mutating func forget(_ ids: [Job.ID]) {
+        problems.removeAll { ids.contains($0.id) }
+        keptIDs.subtract(ids)
+    }
+
+    /// Files of the user that have another name or place now, as far as one window of Finder can show them.
+    public var leftPlaces: [Job.Place] { inOneWindow(problems.flatMap(\.leftFiles).map { .item($0.place) }) }
+
     /// For when the window closes: what has been shown is not shown again.
     public mutating func reset() {
         let seen = Set(all)
@@ -78,11 +86,14 @@ public struct ProgressSession {
 extension Job {
     var isProblem: Bool {
         if case .failed = state { return true }
-        return !skipped.isEmpty
+        return !skipped.isEmpty || !leftFiles.isEmpty
     }
 }
 
 extension Job {
+    /// What was left out or altered, and what could not be put back, one line for each.
+    public var details: [String] { skipped.map { singleLine($0.path) + ": " + $0.reason } + leftFiles.map(\.userText) }
+
     public enum Place: Equatable, Sendable {
         /// The file or folder itself, selected in the folder that it is in.
         case item(URL)

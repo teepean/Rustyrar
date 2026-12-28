@@ -137,8 +137,7 @@ import SwiftUI
             hasNews = true
             DispatchQueue.main.async { self.update() }
         }
-        queue.needed.hold(id, [archive])
-        browser.load()
+        browser.load(after: queue.needed.hold(id, [archive]))
         update()
     }
 
@@ -584,7 +583,8 @@ struct ArchiveStateView: View {
             case .reading:
                 VStack(spacing: 10) {
                     ProgressView().controlSize(.small)
-                    Text(L("Reading the archive…")).foregroundColor(.secondary)
+                    Text(browser.isPostponed ? L("An extraction is just replacing this archive. It opens after that.") : L("Reading the archive…"))
+                        .foregroundColor(.secondary).multilineTextAlignment(.center)
                 }
                 .accessibilityElement(children: .combine)
             case .locked:

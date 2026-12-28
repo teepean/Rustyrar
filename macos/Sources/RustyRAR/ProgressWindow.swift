@@ -145,7 +145,29 @@ private final class EscapeWindow: NSWindow {
         session = next
     }
 
-    func reset() { session.reset() }
+    func reset() {
+        queue.forgetRetries(retries)
+        session.reset()
+    }
+
+    private var retries: [Job.ID] { session.problems.filter(\.canTryAgain).map(\.id) }
+    var canTryAgain: Bool { !retries.isEmpty }
+
+    /// All jobs whose archives have changed, with the files that are there now.
+    func tryAgain() {
+        let ids = retries
+        var next = session
+        next.forget(ids)
+        queue.tryAgain(ids)
+        next.update(queue.jobs)
+        session = next
+    }
+
+    /// What Finder can show when all has ended. A file that has lost its place comes first.
+    var places: [Job.Place] {
+        let left = session.leftPlaces
+        return left.isEmpty ? session.current?.place.map { [$0] } ?? [] : left
+    }
 
     func isCancelling(_ job: Job) -> Bool { cancelling == job.id }
 
@@ -180,7 +202,8 @@ private final class EscapeWindow: NSWindow {
             var text = ""
             if case .done(let result) = job.state { text = result }
             if case .failed(let result) = job.state { text = result }
-            return [job.work.name + ": " + text] + job.skipped.map { singleLine($0.path) + ": " + $0.reason }
+            if job.state == .cancelled { text = L("Cancelled.") }
+            return [job.work.name + ": " + text] + job.details
         }
     }
 }
@@ -293,13 +316,15 @@ struct ProgressContent: View {
             DetailList(lines: details)
         }
         HStack {
-            if let place = job.place {
+            let places = model.places
+            if !places.isEmpty {
                 Button(L("Show in Finder")) {
-                    showInFinder([place])
+                    showInFinder(places)
                     close()
                 }
             }
             Spacer()
+            if model.canTryAgain { Button(L("Try Again")) { model.tryAgain() } }
             Button(L("Close"), action: close).keyboardShortcut(.defaultAction)
         }
     }
