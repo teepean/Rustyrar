@@ -188,7 +188,7 @@ print_other_copies() { # app
 }
 
 install_app() {
-  local target="$APPLICATIONS/RustyRAR.app"
+  local target="$APPLICATIONS/RustyRAR.app" replaced=0
   say "This will:"
   say "  1. build $BUILT"
   if exists "$target"; then
@@ -205,10 +205,15 @@ install_app() {
   if exists "$target"; then
     require_ours "$target"
     quit_app "$target"
+    replaced=1
   fi
   place_app "$BUILT" "$target"
   say "Installed $target"
   enable_extension "$target"
+  if [[ "$replaced" == 1 ]]; then
+    say "If your disks have the icon of RustyRAR in Finder now, relaunch Finder once: hold Option,"
+    say "right-click Finder in the Dock and choose Relaunch."
+  fi
   print_other_copies "$target"
 }
 

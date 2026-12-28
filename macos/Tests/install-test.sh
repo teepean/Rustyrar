@@ -61,6 +61,7 @@ check "tells that there is none" said "there is none now"
 check "registers its own path" called "launch_services -f $CASE/Applications/RustyRAR.app"
 check "turns the menu on" called "plugins -e use -i dev.rustyrar.native.FinderSync"
 check "prints the other copy" said "/old copy/RustyRAR.app"
+check "says nothing about relaunching Finder" not said "relaunch Finder"
 check "leaves nothing else" holds "Other.app RustyRAR.app"
 
 new_case replace
@@ -68,6 +69,7 @@ app "$CASE/Applications/RustyRAR.app" dev.rustyrar.native old
 run "$CASE" 'build_app() { said_before="$(cat "$CASE/output")"; [[ "$said_before" == *REPLACE* ]] && note told; }; main'
 check "replaces" installed new
 check "says so before it builds" called told
+check "says when relaunching Finder helps" said "relaunch Finder"
 check "asks the old one to quit" called "running_app $CASE/Applications/RustyRAR.app quit"
 check "leaves nothing else" holds "Other.app RustyRAR.app"
 
