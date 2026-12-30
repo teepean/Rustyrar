@@ -1308,6 +1308,16 @@ fn check_placeholder(path: &Path, ours: &FileId) -> Result<(), RustyRarError> {
     Ok(())
 }
 
+/// Name the file, if that is why it cannot be written to.
+fn read_only(path: &Path, e: io::Error) -> io::Error {
+    match e.kind() {
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+            io::Error::new(e.kind(), format!("'{}' is read-only: {e}", path.display()))
+        }
+        _ => e,
+    }
+}
+
 fn unsure(path: &Path, e: io::Error) -> RustyRarError {
     let text = format!("cannot replace the empty file '{}', which may be left: {e}", path.display());
     io::Error::new(e.kind(), text).into()
@@ -1337,7 +1347,7 @@ fn create_temp_beside(output_path: &Path) -> Result<(PathBuf, NamedTempFile), Ru
         }
         Ok(meta) => {
             // Fail now, not after all the work, when the old archive is read-only.
-            OpenOptions::new().write(true).open(output_path)?;
+            OpenOptions::new().write(true).open(output_path).map_err(|e| read_only(output_path, e))?;
             Some(meta)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
