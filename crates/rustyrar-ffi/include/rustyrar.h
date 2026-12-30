@@ -207,9 +207,14 @@
  *
  * test: read everything in an archive and compare the checksums, without writing anything.
  *   {path, password?}
+ *   In the reply, `skipped` is never left out, and mostly empty. It has notes about an archive that
+ *   is not damaged, each with the name of the archive as `path` and the text to show as `reason`:
+ *   the UDF or the Rock Ridge part of a disc image was not read, there is other data after the end,
+ *   or a TAR has no end mark. Such a TAR may be cut off, but some programs write no mark. `ok` is true
+ *   all the same. `extract` and `extract_entry` have the same notes in their `skipped`.
  *
- *   test request: {"path": "/tmp/a.zip"}
- *   test reply: {"ok": {"archivePath": "/tmp/a.zip", "format": "zip", "filesTested": 1, "bytesVerified": 5, "elapsedMs": 12, "ok": true}}
+ *   test request: {"path": "/tmp/a.tar.gz"}
+ *   test reply: {"ok": {"archivePath": "/tmp/a.tar.gz", "format": "tar_gz", "filesTested": 1, "bytesVerified": 5, "elapsedMs": 12, "ok": true, "skipped": [{"path": "a.tar.gz", "reason": "extra data after the end of the archive was ignored"}]}}
  *
  * extract_entry: one entry into the folder `dir`, for a preview or for dragging it out.
  *   {path, entry, password?, dir}

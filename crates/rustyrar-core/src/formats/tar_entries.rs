@@ -63,6 +63,8 @@ struct Headers {
     attributes: Option<(Vec<u8>, u64)>,
     /// Used again for each of them, so that it is one piece of memory.
     content: Vec<u8>,
+    /// The file ended where a header could start, without a block of zeros before.
+    no_end_mark: bool,
 }
 
 /// A sparse file of the old form.
@@ -360,6 +362,7 @@ impl<R: Read> Read for Checked<R> {
             let left = (wanted - into.len()) as u64;
             (&mut self.inner).take(left).read_to_end(into)?;
             let ends = is_block && into.is_empty();
+            headers.no_end_mark |= ends && headers.next == Some(headers.position);
             headers.check().map_err(io::Error::other)?;
             if ends || buf.is_empty() {
                 return Ok(0);
@@ -387,6 +390,11 @@ impl<R: Read> TarReader<R> {
             headers: self.headers.clone(),
             names: Names::new(ArchiveFormat::Tar, keeps_names),
         })
+    }
+
+    /// Whether the archive has ended without an end mark. Call after the last entry.
+    pub fn has_no_end_mark(&self) -> bool {
+        self.headers.borrow().no_end_mark
     }
 
     /// What follows the end mark.

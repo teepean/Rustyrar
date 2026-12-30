@@ -381,6 +381,10 @@ pub struct TestSummary {
     pub bytes_verified: u64,
     pub elapsed_ms: u64,
     pub ok: bool,
+    /// What was not looked at, or is unusual, though nothing is damaged. The path is the name of the
+    /// archive. An extraction reports the same.
+    #[serde(default)]
+    pub skipped: Vec<SkippedEntry>,
 }
 
 /// In-app preview payload for a single archive entry.

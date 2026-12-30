@@ -434,6 +434,7 @@ pub fn test_zst(
         bytes_verified: bytes,
         elapsed_ms: tracker.elapsed().as_millis() as u64,
         ok: true,
+        skipped: Vec::new(),
     })
 }
 

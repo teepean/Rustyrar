@@ -188,9 +188,11 @@ fn assert_plain(case: &str, data: &[u8], count: usize) {
     assert_eq!(listing.entries.len(), count, "{case}");
     assert!(listing.entries.iter().all(|entry| entry.link_kind != Some(LinkKind::Symbolic)), "{case}");
     let path = archive.clone();
-    soon(&format!("{case}: test"), move || test(&path)).unwrap();
+    let tested = soon(&format!("{case}: test"), move || test(&path)).unwrap();
+    assert!(tested.skipped.iter().any(|note| note.reason.contains("Rock Ridge")), "{case}");
     let dest = tmp.path().join("dest");
-    soon(&format!("{case}: extract"), move || extract(&archive, &dest)).unwrap();
+    let extracted = soon(&format!("{case}: extract"), move || extract_all(&archive, &dest)).unwrap();
+    assert!(tested.skipped.iter().all(|note| extracted.skipped.contains(note)), "{case}");
 }
 
 /// A record that libarchive steps over by its length, although it is too short.

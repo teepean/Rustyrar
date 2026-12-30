@@ -768,7 +768,9 @@ fn made_up_modes_are_not_used() {
     let entries = [with_mode(b"777", 0o100_777), with_mode(b"755", 0o100_755), lha_file(b"no", b"x")];
     fx.extract(&fx.write("t.lzh", &lha(&entries))).unwrap();
     let mode = |name: &str| fs::metadata(fx.path("dest").join(name)).unwrap().mode() & 0o777;
-    assert_eq!((mode("777"), mode("755"), mode("no")), (0o777, 0o755, usual));
+    // Limited by the umask, like `usual`.
+    let limited = |mode| mode & (usual | 0o111 & (usual >> 2));
+    assert_eq!((mode("777"), mode("755"), mode("no")), (limited(0o777), limited(0o755), usual));
 
     let fx = Fixture::new();
     fx.extract(&fx.archive(ArchiveFormat::Iso)).unwrap();
@@ -1217,9 +1219,11 @@ fn other_data_after_the_end_is_reported() {
         ("t.tar.bz2", [&tar[..], b"other data"].concat()),
         ("junk.lzh", fs::read(sample("lha_withjunk.lzh")).unwrap()),
     ] {
-        let summary = fx.extract(&fx.write(name, &data)).unwrap();
+        let archive = fx.write(name, &data);
+        let summary = fx.extract(&archive).unwrap();
         assert_eq!(summary.skipped.len(), 1, "{name}: {:?}", summary.skipped);
         assert_eq!(summary.skipped[0].path, name);
+        assert_eq!(fx.test(&archive).unwrap().skipped, summary.skipped, "{name}");
     }
     // Zeros are padding.
     let summary = fx.extract(&fx.write("t.bz2", &[&bz2[..], &[0; 600]].concat())).unwrap();
@@ -1369,6 +1373,60 @@ fn data_after_the_end_of_a_tar_is_reported() {
     }
 }
 
+#[test]
+fn a_missing_end_mark_of_a_tar_is_reported() {
+    let entries = [tar_file("a.txt", b"a"), tar_file("b.txt", &[7; 512]), tar_file("c.txt", b"")];
+    for (format, name) in [(ArchiveFormat::Xz, "t.tar.xz"), (ArchiveFormat::Bz2, "t.tar.bz2")] {
+        for count in 1..=entries.len() {
+            for (zeros, reports) in [(0, 1), (512, 0), (1024, 0), (10_240, 0)] {
+                let fx = Fixture::new();
+                let data = [&entries[..count].concat()[..], &vec![0; zeros]].concat();
+                let archive = fx.write(name, &fx.compress(format, &data));
+                let summary = fx.extract(&archive).unwrap();
+                let case = format!("{name}, {count} entries, {zeros} zeros: {:?}", summary.skipped);
+                assert_eq!(summary.files_processed, count as u64, "{case}");
+                assert_eq!(summary.skipped.len(), reports, "{case}");
+                let is_right = |s: &rustyrar_core::SkippedEntry| s.path == name && s.reason.contains("no end mark");
+                assert!(summary.skipped.iter().all(is_right), "{case}");
+                assert_eq!(fx.test(&archive).unwrap().skipped, summary.skipped, "{case}");
+            }
+        }
+    }
+}
+
+/// `tar` of macOS stores a resource fork in the header of its file. libarchive reads headers of at most
+/// 1 MB, and its own text about that has a placeholder for the size.
+#[test]
+fn attributes_that_are_too_large_for_libarchive_are_a_clear_error() {
+    let tar = |count: usize, len: usize| {
+        let mut record = format!("{len} LIBARCHIVE.xattr.x=").into_bytes();
+        record.resize(len - 1, b'A');
+        record.push(b'\n');
+        let header = tar_entry(b"PaxHeader/a", tar::EntryType::XHeader, b"", &record.repeat(count));
+        tar_of(&[header, tar_file("a", b"text")])
+    };
+    // One that is too large, and too many.
+    let (one, many) = (tar(1, 1_100_000), tar(30, 500_000));
+    for (format, name, tar) in [
+        (ArchiveFormat::Xz, "t.tar.xz", &one),
+        (ArchiveFormat::Bz2, "t.tar.bz2", &one),
+        (ArchiveFormat::Xz, "t.tar.xz", &many),
+    ] {
+        let fx = Fixture::new();
+        let archive = fx.write(name, &fx.compress(format, tar));
+        for error in [
+            list_archive(&archive, None).unwrap_err(),
+            fx.test(&archive).unwrap_err(),
+            fx.extract(&archive).unwrap_err(),
+            preview_entry(&archive, "a", None).unwrap_err(),
+        ] {
+            let text = error.to_string();
+            assert!(matches!(error, RustyRarError::UnsupportedFormat(_)), "{error:?}");
+            assert!(text.contains("attributes that are too large") && !text.contains('%'), "{text}");
+        }
+    }
+}
+
 /// A disc can have two lists of files. libarchive reads only the older one.
 #[test]
 fn an_iso_that_also_has_udf_is_reported() {
@@ -1390,7 +1448,9 @@ fn an_iso_that_also_has_udf_is_reported() {
     assert_eq!(summary.skipped.len(), 1, "{:?}", summary.skipped);
     assert_eq!(summary.skipped[0].path, "both.iso");
     assert!(summary.skipped[0].reason.contains("UDF"));
-    assert!(fx.test(&both).unwrap().ok);
+    let tested = fx.test(&both).unwrap();
+    assert!(tested.ok);
+    assert_eq!(tested.skipped, summary.skipped);
 
     // Also under a name that does not tell the format.
     let only = hybrid("only.iso", &[]);

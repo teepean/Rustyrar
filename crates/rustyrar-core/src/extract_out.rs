@@ -523,9 +523,9 @@ impl<'a> Extractor<'a> {
         Ok(())
     }
 
-    /// Report something that was left out and is not an entry.
-    pub(crate) fn report(&self, name: &str, reason: &str) {
-        self.lock().report(name, reason);
+    /// Add notes that do not say that an entry was skipped, such as those about the whole archive.
+    pub(crate) fn add_notes(&self, notes: Vec<SkippedEntry>) {
+        self.lock().skipped.extend(notes);
     }
 
     /// Open a file for writing. `None` means that the entry is skipped, and already reported.

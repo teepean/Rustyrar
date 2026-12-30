@@ -95,6 +95,32 @@ pub mod libarchive_fmt {
 
 /// Reported with the name of the archive.
 pub(crate) const EXTRA_DATA: &str = "extra data after the end of the archive was ignored";
+/// Some programs, mostly old ones, write a TAR like that, so it is no error.
+pub(crate) const NO_END_MARK: &str = "the archive has no end mark; it may be cut off after this point, \
+     or it was made by a program that writes none";
+
+/// How an archive ends, where that is worth a note.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Ending {
+    /// There is other data after the end.
+    pub extra_data: bool,
+    /// The TAR ends exactly between two entries, without the block of zeros that tells its end.
+    pub no_end_mark: bool,
+}
+
+impl Ending {
+    /// The notes, for an extraction and a test.
+    pub fn notes(self, archive: &Path) -> Vec<SkippedEntry> {
+        let notes = [(self.no_end_mark, NO_END_MARK), (self.extra_data, EXTRA_DATA)];
+        notes.iter().filter(|(is_so, _)| *is_so).map(|(_, text)| archive_note(archive, text)).collect()
+    }
+}
+
+/// A note about the whole archive.
+pub(crate) fn archive_note(archive: &Path, reason: &str) -> SkippedEntry {
+    let name = archive.file_name().unwrap_or_default().to_string_lossy();
+    SkippedEntry { path: name.into_owned(), reason: reason.to_owned() }
+}
 
 /// Source item collected from disk for archiving.
 #[derive(Debug, Clone)]

@@ -226,6 +226,7 @@ fn every_operation_replies() {
 
     let (summary, event) = work("test", json!({"path": archive}));
     assert_eq!((&summary["ok"], &summary["bytesVerified"]), (&json!(true), &json!(3)));
+    assert_eq!(summary["skipped"], json!([]));
     // This one has no totals.
     assert_eq!(event.unwrap()["filesDone"], 1);
 

@@ -31,12 +31,14 @@ use crate::RustyRarError;
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::sevenz_plan::physical_memory;
 use crate::formats::{
-    Cancellable, EXTRA_DATA, Listed, Names, cab_table, format_unix_timestamp, from_io,
+    Cancellable, Ending, Listed, Names, archive_note, cab_table, format_unix_timestamp, from_io,
     name_without_ending,
     iso_table::{self, RockRidge},
     make_entry, matches_selection, reading_error, xz_index,
 };
-use crate::model::{ArchiveFormat, ArchiveListing, LinkKind, PreviewContent, TestSummary};
+use crate::model::{
+    ArchiveFormat, ArchiveListing, LinkKind, PreviewContent, SkippedEntry, TestSummary,
+};
 use crate::preview::{build_preview, max_preview_bytes_for_entry};
 use crate::progress::{CancelToken, ProgressTracker, TrackedWriter};
 use crate::security::normalize_archive_entry_path;
@@ -672,9 +674,11 @@ impl<'a> Archive<'a> {
     fn message(&self) -> String {
         // Safe: the string is copied before the next call.
         let message = unsafe { text(sys::archive_error_string(self.raw)) };
-        message.map_or("the archive is damaged".to_owned(), |m| {
+        let message = message.map_or("the archive is damaged".to_owned(), |m| {
             String::from_utf8_lossy(&m).into_owned()
-        })
+        });
+        // The library cannot fill in these placeholders, which some of its own texts have.
+        ["%llu", "%lld", "%llx"].iter().fold(message, |text, raw| text.replace(raw, "?"))
     }
 
     /// The library gives a code only for a lack of memory. It has the same ones for damage and for
@@ -685,6 +689,12 @@ impl<'a> Archive<'a> {
         if unsafe { sys::archive_errno(self.raw) } == libc::ENOMEM {
             let text = format!("{label} that needs more memory than is available");
             return RustyRarError::UnsupportedFormat(text);
+        }
+        // One attribute, or all of a file.
+        let too_large = ["Rejecting pax extended attribute", "Special header too large"];
+        if too_large.iter().any(|start| message.starts_with(start)) {
+            let what = "the archive contains a file with attributes that are too large for this format";
+            return RustyRarError::UnsupportedFormat(format!("{label}: {what}"));
         }
         // The last one is for a filter or option of XZ. Its header has a checksum, which was right.
         let starts = ["Unsupported ", "Unrecognized GNU sparse", "Lzma library error: Invalid options"];
@@ -979,6 +989,8 @@ struct Reader<'a> {
     /// An entry of an ISO stores only its own name, so a long one of a folder is used again for
     /// everything in it.
     names: Names,
+    /// A TAR has ended without an end mark.
+    no_end_mark: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -1025,6 +1037,7 @@ impl<'a> Reader<'a> {
             in_entry: false,
             last_size: None,
             names: Names::new(job.format, job.keeps_names),
+            no_end_mark: false,
         })
     }
 
@@ -1040,9 +1053,12 @@ impl<'a> Reader<'a> {
             self.count += 1;
             let has_limit = !is_tar(self.job.format);
             self.archive.source().budget = has_limit.then_some(MAX_HEADER_BYTES);
+            let used = self.archive.input_used();
             let next = self.archive.next();
             self.archive.source().budget = None;
             let Some((entry, code)) = next? else {
+                // Otherwise it has read at least one block of zeros.
+                self.no_end_mark = is_tar(self.job.format) && self.archive.input_used() == used;
                 return Ok(None);
             };
             self.in_entry = true;
@@ -1216,9 +1232,9 @@ impl<'a> Reader<'a> {
         Ok(Some(io::Cursor::new(start).chain(self.data(item))))
     }
 
-    /// Call after the last entry. Returns whether there is other data after the archive.
-    fn finish(mut self) -> Result<bool, RustyRarError> {
-        let has_extra_data = match self.job.format {
+    /// Call after the last entry.
+    fn finish(mut self) -> Result<Ending, RustyRarError> {
+        let extra_data = match self.job.format {
             ArchiveFormat::Lha => has_extra_data(&self.job, self.archive.input_used())?,
             _ => {
                 let used = self.archive.input_used();
@@ -1226,7 +1242,7 @@ impl<'a> Reader<'a> {
             }
         };
         self.job.finished();
-        Ok(has_extra_data)
+        Ok(Ending { extra_data, no_end_mark: self.no_end_mark })
     }
 }
 
@@ -1416,6 +1432,14 @@ struct Ignored {
     rock_ridge: bool,
 }
 
+impl Ignored {
+    /// The notes, for an extraction and a test.
+    fn notes(self, archive: &Path) -> Vec<SkippedEntry> {
+        let notes = [(self.udf, UDF_IGNORED), (self.rock_ridge, ROCK_RIDGE_IGNORED)];
+        notes.iter().filter(|(is_so, _)| *is_so).map(|(_, text)| archive_note(archive, text)).collect()
+    }
+}
+
 /// Look for what libarchive would misread. `with_data` is for `cab_table`.
 fn check_file(job: Job<'_>, with_data: bool) -> Result<Ignored, RustyRarError> {
     /// The descriptors start here, and each has a sector.
@@ -1566,15 +1590,8 @@ pub fn extract(
 ) -> Result<(), RustyRarError> {
     single_volume(path, format)?;
     let job = Job { path, format, cancel: ex.cancel, progress: Some(ex.tracker), keeps_names: false };
-    let archive_name = path.file_name().unwrap_or_default().to_string_lossy();
-    let ignored = check_file(job, true)?;
-    if ignored.udf {
-        ex.report(&archive_name, UDF_IGNORED);
-    }
-    if ignored.rock_ridge {
-        ex.report(&archive_name, ROCK_RIDGE_IGNORED);
-    }
-    let has_extra_data = if is_stream(format) {
+    ex.add_notes(check_file(job, true)?.notes(path));
+    let ending = if is_stream(format) {
         ex.tracker.set_totals(1, 0);
         // First, so that an archive that cannot be read asks no questions.
         let mut stream = Stream::open(job)?;
@@ -1585,16 +1602,14 @@ pub fn extract(
         };
         io::copy(&mut stream, &mut out).map_err(from_io)?;
         // Before the file is put in place, because this can find damage.
-        let has_extra_data = stream.finish(u64::MAX)?;
+        let extra_data = stream.finish(u64::MAX)?;
         out.commit()?;
         job.finished();
-        has_extra_data
+        Ending { extra_data, no_end_mark: false }
     } else {
         extract_entries(job, selected, ex)?
     };
-    if has_extra_data {
-        ex.report(&archive_name, EXTRA_DATA);
-    }
+    ex.add_notes(ending.notes(path));
     Ok(())
 }
 
@@ -1602,7 +1617,7 @@ fn extract_entries(
     job: Job<'_>,
     selected: &[String],
     ex: &Extractor<'_>,
-) -> Result<bool, RustyRarError> {
+) -> Result<Ending, RustyRarError> {
     let is_selected = |name: &str| -> Result<bool, RustyRarError> {
         let name = normalize_archive_entry_path(name)?;
         Ok(!name.is_empty() && matches_selection(&name, selected))
@@ -1639,7 +1654,8 @@ fn extract_entries(
             continue;
         }
         if let Some(note) = item.note {
-            ex.report(&normalize_archive_entry_path(raw)?, note);
+            let path = normalize_archive_entry_path(raw)?;
+            ex.add_notes(vec![SkippedEntry { path, reason: note.to_owned() }]);
         }
         match &item.kind {
             Kind::Dir => ex.dir(raw, item.meta)?,
@@ -1662,7 +1678,7 @@ fn extract_entries(
             },
         }
     }
-    let has_extra_data = reader.finish()?;
+    let ending = reader.finish()?;
 
     if !alone.is_empty() {
         let mut reader = Reader::open(job, latin1)?;
@@ -1688,7 +1704,7 @@ fn extract_entries(
             }
         }
     }
-    Ok(has_extra_data)
+    Ok(ending)
 }
 
 pub fn test(
@@ -1700,14 +1716,15 @@ pub fn test(
     cancel.check()?;
     let vol_set = single_volume(path, format)?;
     let job = Job { path, format, cancel, progress: Some(tracker), keeps_names: false };
-    check_file(job, true)?;
+    let mut skipped = check_file(job, true)?.notes(path);
     let mut sink = TrackedWriter::new(io::sink(), tracker, cancel);
     let (mut files, mut bytes) = (0, 0u64);
     if is_stream(format) {
         tracker.set_totals(1, 0);
         let mut stream = Stream::open(job)?;
         bytes = io::copy(&mut stream, &mut sink).map_err(from_io)?;
-        stream.finish(u64::MAX)?;
+        let ending = Ending { extra_data: stream.finish(u64::MAX)?, no_end_mark: false };
+        skipped.extend(ending.notes(path));
         job.finished();
         files = 1;
         tracker.inc_files(1);
@@ -1739,7 +1756,7 @@ pub fn test(
                 tracker.inc_files(1);
             }
         }
-        reader.finish()?;
+        skipped.extend(reader.finish()?.notes(path));
     }
     tracker.finish();
     Ok(TestSummary {
@@ -1749,6 +1766,7 @@ pub fn test(
         bytes_verified: bytes,
         elapsed_ms: tracker.elapsed().as_millis() as u64,
         ok: true,
+        skipped,
     })
 }
 

@@ -19,7 +19,7 @@ use unrar_sys as sys;
 
 use crate::extract_out::{EntryMeta, Extractor, OutFile};
 use crate::formats::{
-    Cancellable, Listed, MAX_REFUSALS, PASSWORD_CHECK_LEN, entry_refused, refusal,
+    Cancellable, Listed, MAX_REFUSALS, PASSWORD_CHECK_LEN, archive_note, entry_refused, refusal,
     from_io, from_windows_time, make_entry, matches_selection,
     rar_end::{TOO_EARLY, ends_too_early},
 };
@@ -846,7 +846,7 @@ pub fn extract_rar(
     }
     if is_cut {
         // Each file was compared with its own checksum, so they are fine.
-        ex.report(&archive_path.file_name().unwrap_or_default().to_string_lossy(), TOO_EARLY);
+        ex.add_notes(vec![archive_note(archive_path, TOO_EARLY)]);
     }
     Ok(())
 }
@@ -1150,6 +1150,7 @@ pub fn test_rar(
         bytes_verified: bytes,
         elapsed_ms: tracker.elapsed().as_millis() as u64,
         ok: true,
+        skipped: Vec::new(),
     })
 }
 

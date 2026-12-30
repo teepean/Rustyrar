@@ -42,6 +42,14 @@ impl Fixture {
         test_archive(archive, None, &tracker, &CancelToken::new()).map(|s| s.bytes_verified)
     }
 
+    /// What a test says about an archive that is fine.
+    fn test_notes(&self, archive: &Path) -> Vec<rustyrar_core::SkippedEntry> {
+        let tracker = ProgressTracker::noop("test");
+        let summary = test_archive(archive, None, &tracker, &CancelToken::new()).unwrap();
+        assert!(summary.ok);
+        summary.skipped
+    }
+
     /// Neither tested nor extracted, and nothing stays behind.
     fn assert_refused(&self, tar: &[u8], case: &str) -> RustyRarError {
         let archive = self.write("bad.tar", tar);
@@ -465,12 +473,43 @@ fn data_after_the_end_is_reported() {
             assert_eq!(summary.files_processed, 1);
             assert_eq!(summary.skipped.len(), reports, "{suffix}: {:?}", summary.skipped);
             assert!(summary.skipped.iter().all(|s| s.path == format!("t.{suffix}")));
+            assert_eq!(fx.test_notes(&archive), summary.skipped);
         }
     }
     // Once, even if there is such data in the TAR and after the GZIP.
     let fx = Fixture::new();
     let archive = packed(&fx, "tar.gz", &[&first[..], &second].concat());
     fs::OpenOptions::new().append(true).open(&archive).unwrap().write_all(b"junk").unwrap();
+    assert_eq!(fx.extract(&archive, &[]).unwrap().skipped.len(), 1);
+}
+
+/// Such a TAR ends exactly between two entries. It can be cut off there, but some programs write no end.
+#[test]
+fn a_missing_end_mark_is_reported() {
+    let entries = [file("a.txt", b"a"), file("b.txt", b"b"), block("d/", tar::EntryType::Directory, b"")];
+    for suffix in SUFFIXES {
+        for count in 0..=entries.len() {
+            if count == 0 && suffix == "tar" {
+                continue; // An empty file is recognised by its name, and is below.
+            }
+            let whole = entries[..count].concat();
+            for (zeros, reports) in [(0, 1), (512, 0), (1024, 0), (10_240, 0)] {
+                let fx = Fixture::new();
+                let archive = packed(&fx, suffix, &[&whole[..], &vec![0; zeros]].concat());
+                let summary = fx.extract(&archive, &[]).unwrap();
+                let case = format!("{suffix}, {count} entries, {zeros} zeros: {:?}", summary.skipped);
+                assert_eq!(summary.files_processed, count.min(2) as u64, "{case}");
+                assert_eq!(summary.skipped.len(), reports, "{case}");
+                for note in &summary.skipped {
+                    assert_eq!(note.path, format!("t.{suffix}"));
+                    assert!(note.reason.contains("no end mark"), "{case}");
+                }
+                assert_eq!(fx.test_notes(&archive), summary.skipped, "{case}");
+            }
+        }
+    }
+    let fx = Fixture::new();
+    let archive = fx.write("t.tar", b"");
     assert_eq!(fx.extract(&archive, &[]).unwrap().skipped.len(), 1);
 }
 

@@ -9,7 +9,7 @@ use tar::Builder;
 
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::{
-    ArchiveData, Cancellable, EXTRA_DATA, InputFile, InputItem, Inputs, ItemKind, Listed,
+    ArchiveData, Cancellable, Ending, InputFile, InputItem, Inputs, ItemKind, Listed,
     collect_input_items, format_unix_timestamp, from_io, input_error, make_entry,
     matches_selection, name_without_ending, reading_error,
     tar_entries::{TarEntry, TarReader},
@@ -121,6 +121,12 @@ impl<R: Read> Read for Uninterrupted<R> {
             }
         }
     }
+}
+
+/// What it reads of the file is looked at too, as zeros between the members give nothing: a cancel has
+/// to end that.
+fn open_gz<'a, R: Read>(reader: R, cancel: &'a CancelToken) -> GzReader<Cancellable<'a, R>> {
+    GzReader::new(Cancellable::new(reader, cancel))
 }
 
 /// Reads what follows the end marker of a TAR. The checksum of the compressed data comes last.
@@ -402,11 +408,11 @@ pub fn extract_tar(
 ) -> Result<(), RustyRarError> {
     let vol_set = resolve_volume_set(archive_path)?;
     let reader = MultiVolumeReader::open(&vol_set)?;
-    let has_extra_data = match format {
+    let ending = match format {
         ArchiveFormat::Gz => {
             ex.tracker.set_totals(1, vol_set.total_size);
             let name = gzip_inner_name(&vol_set.logical_archive_path);
-            let mut decoder = GzReader::new(reader);
+            let mut decoder = open_gz(reader, ex.cancel);
             let meta = EntryMeta {
                 mode: None,
                 modified: decoder.modified(),
@@ -416,12 +422,13 @@ pub fn extract_tar(
             };
             io::copy(&mut ArchiveData(&mut decoder), &mut out).map_err(from_io)?;
             out.commit()?;
-            decoder.has_extra_data
+            Ending { extra_data: decoder.has_extra_data, no_end_mark: false }
         }
         ArchiveFormat::Tar => extract_tar_stream(BufReader::new(reader), selected, ex)?,
         ArchiveFormat::TarGz => {
-            let mut decoder = GzReader::new(reader);
-            extract_tar_stream(&mut decoder, selected, ex)? || decoder.has_extra_data
+            let mut decoder = open_gz(reader, ex.cancel);
+            let ending = extract_tar_stream(&mut decoder, selected, ex)?;
+            Ending { extra_data: ending.extra_data || decoder.has_extra_data, ..ending }
         }
         ArchiveFormat::TarZst => {
             let decoder = zstd::stream::read::Decoder::new(BufReader::new(reader))?;
@@ -429,19 +436,15 @@ pub fn extract_tar(
         }
         _ => return Err(RustyRarError::UnsupportedFormat(archive_path.display().to_string())),
     };
-    if has_extra_data {
-        let name = archive_path.file_name().unwrap_or_default().to_string_lossy();
-        ex.report(&name, EXTRA_DATA);
-    }
+    ex.add_notes(ending.notes(archive_path));
     Ok(())
 }
 
-/// Returns whether there is other data after the end.
 fn extract_tar_stream<R: Read>(
     reader: R,
     selected: &[String],
     ex: &Extractor<'_>,
-) -> Result<bool, RustyRarError> {
+) -> Result<Ending, RustyRarError> {
     // Entries that are not wanted are read too, if the archive is compressed. They do not count.
     let not_counted = ProgressTracker::noop("read");
     let mut archive = TarReader::new(TrackedReader::new(reader, &not_counted, ex.cancel));
@@ -483,7 +486,8 @@ fn extract_tar_stream<R: Read>(
             }
         }
     }
-    read_rest(archive.into_rest(), ex.cancel)
+    let no_end_mark = archive.has_no_end_mark();
+    Ok(Ending { extra_data: read_rest(archive.into_rest(), ex.cancel)?, no_end_mark })
 }
 
 pub fn test_tar(
@@ -494,54 +498,55 @@ pub fn test_tar(
 ) -> Result<TestSummary, RustyRarError> {
     cancel.check()?;
     let vol_set = resolve_volume_set(archive_path)?;
-    match format {
+    let reader = MultiVolumeReader::open(&vol_set)?;
+    let tested = match format {
         ArchiveFormat::Gz => {
-            let mut dec = GzReader::new(MultiVolumeReader::open(&vol_set)?);
+            let mut decoder = open_gz(reader, cancel);
             let mut sink = TrackedWriter::new(io::sink(), tracker, cancel);
-            let bytes = io::copy(&mut dec, &mut sink).map_err(reading_error)?;
+            let bytes = io::copy(&mut decoder, &mut sink).map_err(reading_error)?;
             tracker.inc_files(1);
-            tracker.finish();
-            return Ok(TestSummary {
-                archive_path: vol_set.first_volume,
-                format,
-                files_tested: 1,
-                bytes_verified: bytes,
-                elapsed_ms: tracker.elapsed().as_millis() as u64,
-                ok: true,
-            });
+            let ending = Ending { extra_data: decoder.has_extra_data, no_end_mark: false };
+            Tested { files: 1, bytes, ending }
         }
-        ArchiveFormat::Tar => test_tar_stream(
-            BufReader::new(MultiVolumeReader::open(&vol_set)?),
-            &vol_set.first_volume,
-            format,
-            tracker,
-            cancel,
-        ),
-        ArchiveFormat::TarGz => test_tar_stream(
-            GzReader::new(MultiVolumeReader::open(&vol_set)?),
-            &vol_set.first_volume,
-            format,
-            tracker,
-            cancel,
-        ),
+        ArchiveFormat::Tar => test_tar_stream(BufReader::new(reader), tracker, cancel)?,
+        ArchiveFormat::TarGz => {
+            let mut decoder = open_gz(reader, cancel);
+            let mut tested = test_tar_stream(&mut decoder, tracker, cancel)?;
+            tested.ending.extra_data |= decoder.has_extra_data;
+            tested
+        }
         ArchiveFormat::TarZst => {
-            let dec =
-                zstd::stream::read::Decoder::new(BufReader::new(MultiVolumeReader::open(&vol_set)?))?;
-            test_tar_stream(dec, &vol_set.first_volume, format, tracker, cancel)
+            let decoder = zstd::stream::read::Decoder::new(BufReader::new(reader))?;
+            test_tar_stream(decoder, tracker, cancel)?
         }
-        _ => Err(RustyRarError::UnsupportedFormat(
-            archive_path.display().to_string(),
-        )),
-    }
+        _ => {
+            return Err(RustyRarError::UnsupportedFormat(archive_path.display().to_string()));
+        }
+    };
+    tracker.finish();
+    Ok(TestSummary {
+        archive_path: vol_set.first_volume,
+        format,
+        files_tested: tested.files,
+        bytes_verified: tested.bytes,
+        elapsed_ms: tracker.elapsed().as_millis() as u64,
+        ok: true,
+        skipped: tested.ending.notes(archive_path),
+    })
+}
+
+/// What a test has read.
+struct Tested {
+    files: u64,
+    bytes: u64,
+    ending: Ending,
 }
 
 fn test_tar_stream<R: Read>(
     reader: R,
-    archive_path: &Path,
-    format: ArchiveFormat,
     tracker: &ProgressTracker,
     cancel: &CancelToken,
-) -> Result<TestSummary, RustyRarError> {
+) -> Result<Tested, RustyRarError> {
     let mut archive = TarReader::new(reader);
     let mut entries = archive.entries(false)?;
     let mut files = 0u64;
@@ -558,16 +563,9 @@ fn test_tar_stream<R: Read>(
             tracker.inc_files(1);
         }
     }
-    read_rest(archive.into_rest(), cancel)?;
-    tracker.finish();
-    Ok(TestSummary {
-        archive_path: archive_path.to_path_buf(),
-        format,
-        files_tested: files,
-        bytes_verified: bytes,
-        elapsed_ms: tracker.elapsed().as_millis() as u64,
-        ok: true,
-    })
+    let no_end_mark = archive.has_no_end_mark();
+    let ending = Ending { extra_data: read_rest(archive.into_rest(), cancel)?, no_end_mark };
+    Ok(Tested { files, bytes, ending })
 }
 
 pub fn preview_tar_or_gz(
@@ -733,6 +731,29 @@ mod tests {
         let result = extract_tar_stream(reader, &["wanted".to_owned()], &ex);
         assert!(result.is_err() && cancel.is_cancelled());
         assert!(counter.1 < SIZE / 8, "{} bytes were read", counter.1);
+    }
+
+    /// They give nothing, so only what reads the file can notice the cancel.
+    #[test]
+    fn a_cancel_interrupts_the_zeros_after_a_gzip_file() {
+        struct Zeros<'a>(&'a CancelToken, u64);
+        impl Read for Zeros<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.1 += buf.len() as u64;
+                if self.1 > 1 << 20 {
+                    self.0.cancel();
+                }
+                // So that a mistake has an end too.
+                let len = if self.1 > 64 << 20 { 0 } else { buf.len() };
+                buf[..len].fill(0);
+                Ok(len)
+            }
+        }
+        let (cancel, data) = (CancelToken::new(), two_members());
+        let mut zeros = Zeros(&cancel, 0);
+        let result = io::copy(&mut open_gz(data.chain(&mut zeros), &cancel), &mut io::sink());
+        assert!(result.is_err() && cancel.is_cancelled());
+        assert!(zeros.1 < 2 << 20, "{} bytes were read", zeros.1);
     }
 
     /// Two members with zeros between and after them.
