@@ -386,11 +386,17 @@ pub fn save_with_utf8_names(
 /// The entries that are there stay as they are: their packed data is copied and not unpacked, so
 /// nothing of them is written to another place and nothing is lost, like comments, links, dates and
 /// modes. What cannot be kept is an error before anything is changed, and so are an archive that is
-/// encrypted or split, one that is not writable, and an input whose name is in the archive already.
-/// Only a folder joins the one that is there.
+/// encrypted or split, one that is not writable, and an input whose name is in the archive already,
+/// or differs from one there only in case or Unicode form. Only a folder with exactly the same name
+/// joins the one that is there.
 ///
-/// The new archive is written next to the old one, checked, and then takes its place. After an error
-/// or a cancel the old one is as it was.
+/// The new archive is written next to the old one and then takes its place. Before that, the new
+/// entries are read back and compared with their checksums. Of the old ones, only the list is read
+/// back and compared: their data is copied, but not read again.
+///
+/// After an error or a cancel the old archive is as it was. That is so too if the program is killed,
+/// but then the unfinished file stays beside it, with a name like `.rustyrar-….tmp`. Nothing removes
+/// it later. If the archive has another name through a hard link, that one keeps the old archive.
 pub fn add_entries_to_archive(
     archive_path: &Path,
     inputs: &[PathBuf],

@@ -150,6 +150,15 @@ A new version can need this again. Apple describes it in [Open a Mac app from an
 
 See [Known limits of the Mac app](docs/mac-known-limits.md), for example if the menu is missing in iCloud Drive or your disks have the wrong icon.
 
+## Files That Can Be Left
+
+RustyRAR writes a new archive, or a new version of one, beside its final place and moves it there when it is complete. After an error or a cancel the unfinished file is removed. If RustyRAR or the computer stops in the middle, a hidden file with a name like **`.rustyrar-….tmp`** can stay in the folder of the archive. Its size can be that of the whole archive, and RustyRAR never removes it later.
+
+- **After adding to an archive:** the archive is as it was before, and you can delete the file.
+- **In any other case:** look inside before you delete it. It can hold the only copy of an older file of yours that was being replaced.
+
+If you add to an archive that has a second name through a hard link, only the name that you used gets the new version.
+
 ## Desktop vs CLI
 
 Both executables share the same Rust engine (`rustyrar-core`):
