@@ -372,6 +372,13 @@ func refusedText(_ refused: RefusedPasswords) -> String {
     }
 }
 
+/// For a file in an archive that could run something. Return and Escape cancel.
+func openQuestion(_ name: String) -> Question {
+    Question(title: fill(L("Do you want to open \"%@\"?"), displayName(name)),
+             text: L("Opening this file could run a program or commands, or make another app do that. They could change or delete your files. Open it only if you trust the place where the archive comes from."),
+             buttons: [L("Open Anyway"), L("Show in Finder")], cancel: L("Cancel"), hasDefault: false)
+}
+
 /// For jobs, and for a copy that is to be opened.
 @MainActor func largeQuestion(_ warning: ExtractWarning) -> Question {
     let title: String, text: String

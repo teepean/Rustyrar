@@ -822,7 +822,7 @@ final class ReplacementNotesTests: XCTestCase {
         }
         func open() -> ArchiveBrowser {
             let browser = ArchiveBrowser(archive: file, engine: engine, temporary: TemporaryFolders(in: folder.url), order: .init(), askPassword: { _ in nil },
-                                         confirmLarge: { _ in false }, openFile: { _ in false }, freeSpace: { _ in nil }, searchDelay: .zero)
+                                         confirmLarge: { _ in false }, confirmOpen: { _ in .cancel }, openFile: { _ in false }, showFile: { _ in }, freeSpace: { _ in nil }, searchDelay: .zero)
             browser.load(after: needed.hold(UUID(), [file]))
             return browser
         }

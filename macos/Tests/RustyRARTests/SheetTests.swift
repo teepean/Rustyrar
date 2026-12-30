@@ -28,6 +28,7 @@ final class MemoryDefaults: UserDefaults {
     }
 
     override func tearDown() async throws {
+        XCTAssertFalse(NSApp.windows.contains(where: \.isVisible), "a test has shown a window")
         windows.forEach { $0.close() }
         windows = []
         try FileManager.default.removeItem(at: folder)
@@ -111,6 +112,25 @@ final class MemoryDefaults: UserDefaults {
         XCTAssertEqual(ends, [true, true])
         try await press("\u{1B}", 53, in: window)
         XCTAssertEqual(ends, [true, true, false])
+    }
+
+    /// Return never opens what could run something. Escape is taken by the window of the question.
+    func testKeysOfTheQuestionAboutOpening() async throws {
+        var answers: [Answer?] = []
+        let window = keep(NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: true))
+        window.isReleasedWhenClosed = false
+        window.contentViewController = NSHostingController(rootView: QuestionView(live: LiveQuestion(openQuestion("a.command"))) { answers.append($0) })
+        try await settle(window)
+        try await press("\r", 36, in: window)
+        XCTAssertEqual(answers.count, 1)
+        XCTAssertNil(answers.first ?? nil)
+        XCTAssertEqual(try checkedControls(in: window, atLeast: 3).suffix(3).map(\.label), ["Cancel", "Show in Finder", "Open Anyway"])
+    }
+
+    func testTheFolderOfASingleArchive() async throws {
+        let form = await ExtractForm.make(for: [file("a.zip")], engine: RustEngine(), defaults: MemoryDefaults()), window = window(form)
+        try await settle(window)
+        XCTAssertTrue(try checkedControls(in: window, atLeast: 6).contains { $0.label == "Put the files in a folder named \"a\"" })
     }
 
     func testTheQuestionAboutANeededArchive() {
@@ -243,6 +263,9 @@ final class MemoryDefaults: UserDefaults {
         form.password = "x"
         form.format = .tar
         try await save(window(form), "tar")
+        form.format = .zip
+        form.level = .maximum
+        try await save(window(form), "zip-advice")
         let long = String(repeating: "a very long name ", count: 12)
         try await save(window(await compressForm([file(long)])), "long-name")
         try await save(window(await compressForm([big], email: true)), "email")
