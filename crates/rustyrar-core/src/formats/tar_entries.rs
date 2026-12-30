@@ -95,7 +95,7 @@ impl OldSparse {
             }
             let end = match (part.offset(), part.length()) {
                 (Ok(start), Ok(len))
-                    if start >= self.end && (len == 0 || self.stored % BLOCK == 0) =>
+                    if start >= self.end && (len == 0 || self.stored.is_multiple_of(BLOCK)) =>
                 {
                     list.push((start, len));
                     start.checked_add(len).zip(self.stored.checked_add(len))
@@ -284,7 +284,7 @@ impl Headers {
     ) -> Result<(), RustyRarError> {
         let Some(stored) = content
             .get(..size)
-            .filter(|_| content.len() as u64 % BLOCK == 0)
+            .filter(|_| (content.len() as u64).is_multiple_of(BLOCK))
         else {
             // The file ends in it. The crate tells what is wrong with that.
             self.next = None;

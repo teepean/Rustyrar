@@ -71,8 +71,11 @@ fn long(form: Form, text: &[u8], is_link: bool) -> Vec<u8> {
     out
 }
 
+/// Gives each part of a file to what it gets.
+type Parts<'a> = &'a dyn Fn(&mut dyn FnMut(&[u8]));
+
 /// All forms of a TAR with these parts, one after the other so that they need no memory.
-fn each_tar(parts: &dyn Fn(&mut dyn FnMut(&[u8])), work: &dyn Fn(&TempDir, &Path)) {
+fn each_tar(parts: Parts<'_>, work: &dyn Fn(&TempDir, &Path)) {
     let suffixes: &[&str] = if cfg!(target_os = "macos") {
         &["tar", "tar.gz", "tar.zst", "tar.bz2", "tar.xz"]
     } else {

@@ -657,9 +657,7 @@ impl Additions {
         }
         let mut places: Vec<Option<&Place>> = vec![None; self.moved.len()];
         for place in &self.places {
-            let Some(index) = by_block.get(&place.target) else {
-                return None;
-            };
+            let index = by_block.get(&place.target)?;
             // libarchive refuses one in the root folder or in the holder.
             let is_allowed = place.depth >= MOVED_DEPTH && Some(place.parent) != self.holder;
             if !is_allowed || places[*index].replace(place).is_some() {
@@ -684,9 +682,7 @@ impl Additions {
                     return None;
                 }
                 around.push(index);
-                let Some(place) = places[index] else {
-                    return None;
-                };
+                let place = places[index]?;
                 next = place.inside;
             }
             for index in around.into_iter().rev() {
@@ -824,7 +820,7 @@ mod tests {
         for level in 0..=depth {
             let at = ROOT + level;
             let start = if level == 0 && has_rock_ridge {
-                &START[..]
+                START
             } else {
                 &[]
             };

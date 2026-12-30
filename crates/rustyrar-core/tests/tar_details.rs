@@ -217,7 +217,7 @@ fn reads_all_pax_forms_of_sparse_files() {
         #[cfg(target_os = "macos")]
         {
             let fx = Fixture::new();
-            let archive = fx.write("t.tar", &tar_of(&[entry.clone()]));
+            let archive = fx.write("t.tar", &tar_of(std::slice::from_ref(&entry)));
             let mut tar = std::process::Command::new("/usr/bin/tar");
             let status = tar
                 .arg("-xf")

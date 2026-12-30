@@ -767,6 +767,7 @@ fn damage(err: &io::Error) -> &'static str {
 
 // ---- Creating ----
 
+#[allow(clippy::too_many_arguments)]
 pub fn create_7z(
     inputs: &[PathBuf],
     output_path: &Path,
@@ -814,6 +815,7 @@ pub fn create_7z(
 }
 
 /// Compress the items and write them after what is there.
+#[allow(clippy::too_many_arguments)]
 fn write_items(
     writer: &mut ArchiveWriter<CancelSink<'_>>,
     mut items: Vec<InputItem>,

@@ -165,6 +165,7 @@ pub fn create_zip(
 }
 
 /// Compress the items and write their entries.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn write_items(
     writer: &mut ZipWriter<ArchiveSink>,
     items: &[InputItem],

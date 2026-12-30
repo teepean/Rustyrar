@@ -2000,12 +2000,14 @@ pub fn preview(
 mod tests {
     use super::*;
 
+    type Trap = fn() -> io::Result<usize>;
+
     /// Reads from memory, a few bytes at a time.
     struct Bytes {
         data: Vec<u8>,
         position: usize,
         /// What happens instead of the read at this position.
-        trap: Option<(usize, fn() -> io::Result<usize>)>,
+        trap: Option<(usize, Trap)>,
     }
 
     impl Input for Bytes {

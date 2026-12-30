@@ -670,7 +670,7 @@ mod unix {
         let ex = fx.open(false, None);
         ex.dir("d/in/", meta(0o755, 0)).unwrap();
         // A folder that cannot be opened, so its details cannot be set.
-        fs::set_permissions(fx.dest.join("d/in"), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(fx.dest.join("d/in"), fs::Permissions::from_mode(0o000)).unwrap();
         let summary = done(ex);
         assert_eq!(skipped(&summary), ["d/in"]);
         fs::set_permissions(fx.dest.join("d/in"), fs::Permissions::from_mode(0o755)).unwrap();

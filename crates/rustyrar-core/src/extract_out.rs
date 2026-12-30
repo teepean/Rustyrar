@@ -11,6 +11,9 @@
 //! - A file of the user that cannot go back to its name is always reported (see `LeftFile`).
 //! - What is made gets the "downloaded from the internet" mark of the archive (see `DownloadMark`).
 
+// `FileId` can only be copied on some systems.
+#![allow(clippy::clone_on_copy)]
+
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};

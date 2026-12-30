@@ -995,7 +995,9 @@ fn check_password(
             None => {
                 verified.all = verified.all.saturating_add(proof.all);
                 verified.selected = verified.selected.saturating_add(proof.selected);
-                done.iter().for_each(|index| drop(left.remove(index)));
+                for index in &done {
+                    left.remove(index);
+                }
                 is_cheap = refusals > 0;
             }
         }
@@ -1086,13 +1088,10 @@ fn test_entries(
             skip_entry(handle)?;
         } else {
             let mut sink = StreamSink::new(&tracker, cancel, None);
-            match process_entry(handle, meta, &mut sink) {
-                Err(e) => {
-                    refused = matches!(e, RustyRarError::InvalidPassword).then_some(index);
-                    // Then the walk makes sure that it is not the disk.
-                    return Err(e);
-                }
-                Ok(()) => {}
+            if let Err(e) = process_entry(handle, meta, &mut sink) {
+                refused = matches!(e, RustyRarError::InvalidPassword).then_some(index);
+                // Then the walk makes sure that it is not the disk.
+                return Err(e);
             }
             if let Some(entry) = chosen.get(&index).filter(|entry| entry.is_checked) {
                 verified.all = verified.all.saturating_add(sink.written);

@@ -44,15 +44,17 @@ impl Drop for Job {
     }
 }
 
+type Callback<'a, T, R> = Box<dyn Fn(&T) -> R + Sync + 'a>;
+
 /// What the callbacks do. A pointer to this is their context.
 #[derive(Default)]
 struct Watcher<'a> {
     events: Mutex<Vec<Value>>,
     questions: Mutex<Vec<PathBuf>>,
-    on_event: Option<Box<dyn Fn(&Value) + Sync + 'a>>,
-    on_question: Option<Box<dyn Fn(&Path) -> i32 + Sync + 'a>>,
+    on_event: Option<Callback<'a, Value, ()>>,
+    on_question: Option<Callback<'a, Path, i32>>,
     /// With this, the call is `rr_call_checked`.
-    on_replace: Option<Box<dyn Fn(&Path) -> bool + Sync + 'a>>,
+    on_replace: Option<Callback<'a, Path, bool>>,
 }
 
 unsafe extern "C" fn progress(ctx: *mut c_void, event: *const c_char) {
@@ -266,7 +268,10 @@ fn every_operation_replies() {
     };
 
     let archive = fx.path("t.7z");
-    let (summary, event) = work("create", create(&[input.clone()], &archive, "seven_z"));
+    let (summary, event) = work(
+        "create",
+        create(std::slice::from_ref(&input), &archive, "seven_z"),
+    );
     assert_eq!(
         (&summary["outputPath"], &summary["filesProcessed"]),
         (&json!(archive), &json!(1))
@@ -332,7 +337,7 @@ fn wrong_password_code() {
     let fx = Fixture::new();
     let input = fx.write("a", b"some data");
     for format in ["zip", "seven_z"] {
-        let archive = fx.pack(format, format, &[input.clone()], Some("right"));
+        let archive = fx.pack(format, format, std::slice::from_ref(&input), Some("right"));
         for (password, code) in [
             (json!(null), "password_required"),
             (json!(""), "password_required"),
@@ -357,7 +362,7 @@ fn wrong_password_code() {
 fn every_problem_has_its_code() {
     let fx = Fixture::new();
     let input = fx.write("a.txt", b"some data");
-    let zip = fx.pack("t.zip", "zip", &[input.clone()], None);
+    let zip = fx.pack("t.zip", "zip", std::slice::from_ref(&input), None);
     fx.write("out/a.txt", b"mine");
     assert_code(&call("extract", fx.extract(&zip)), "already_exists");
     let mut request = fx.extract(&zip);
@@ -378,7 +383,10 @@ fn every_problem_has_its_code() {
     assert_code(&sums(&fx.path("none")), "io");
     assert_code(&call("list", json!({"path": input})), "unsupported");
     assert_code(
-        &call("create", create(&[input.clone()], &fx.path("t.rar"), "rar")),
+        &call(
+            "create",
+            create(std::slice::from_ref(&input), &fx.path("t.rar"), "rar"),
+        ),
         "unsupported",
     );
     assert_code(
@@ -413,7 +421,7 @@ fn damaged_archives_have_their_own_code() {
         ("a.gz", "gz"),
         ("a.zst", "zst"),
     ] {
-        let bytes = fs::read(fx.pack(name, format, &[input.clone()], None)).unwrap();
+        let bytes = fs::read(fx.pack(name, format, std::slice::from_ref(&input), None)).unwrap();
         // TAR has a checksum only for its header.
         let at = if format == "tar" {
             100
@@ -635,7 +643,7 @@ fn create_overwrites_unless_it_is_told_not_to() {
     let input = fx.write("a.txt", b"some data");
     for (volume_size, name) in [(Value::Null, "家.zip"), (json!(4096), "家.zip.001")] {
         let old = fx.write(name, b"old");
-        let mut request = create(&[input.clone()], &fx.path("家.zip"), "zip");
+        let mut request = create(std::slice::from_ref(&input), &fx.path("家.zip"), "zip");
         request["volumeSize"] = volume_size;
         request["overwrite"] = json!(false);
         assert_code(&call("create", request.clone()), "already_exists");
@@ -659,7 +667,7 @@ fn a_missing_volume_is_named() {
         ("t.tar.gz", "tar_gz"),
         ("t.tar.zst", "tar_zst"),
     ] {
-        let mut request = create(&[input.clone()], &fx.path(name), format);
+        let mut request = create(std::slice::from_ref(&input), &fx.path(name), format);
         request["volumeSize"] = json!(4096);
         let summary = ok(call("create", request));
         let count = summary["volumeCount"].as_u64().unwrap();
@@ -776,7 +784,7 @@ fn vint(mut n: usize) -> Vec<u8> {
 fn crc32(data: &[u8]) -> u32 {
     !data.iter().fold(!0, |crc, byte| {
         (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
-            crc >> 1 ^ (crc & 1) * 0xedb8_8320
+            (crc >> 1) ^ ((crc & 1) * 0xedb8_8320)
         })
     })
 }

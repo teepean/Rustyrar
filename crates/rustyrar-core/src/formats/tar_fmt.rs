@@ -28,12 +28,15 @@ use crate::RustyRarError;
 
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
+/// What was read ahead of a member, and the rest of the file.
+type Member<R> = io::Chain<&'static [u8], BufReader<Uninterrupted<R>>>;
+
 /// Decodes all members of a gzip file. `flate2::MultiGzDecoder` does that too, but fails on
 /// anything else that follows the last one. Here zeros are skipped, and other data ends the file.
 pub(crate) struct GzReader<R> {
     /// `None` once the file has ended. The start of a later member is already read when it is
     /// recognised, so it is put back in front.
-    member: Option<GzDecoder<io::Chain<&'static [u8], BufReader<Uninterrupted<R>>>>>,
+    member: Option<GzDecoder<Member<R>>>,
     /// The first error. It is given again if reading goes on, so that it cannot look like the end.
     failed: Option<io::ErrorKind>,
     /// Whether data other than zeros was found after the last member.

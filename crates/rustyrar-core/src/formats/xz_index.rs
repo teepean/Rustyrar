@@ -102,7 +102,7 @@ fn without_padding(
         let zeros = bytes.iter().rev().take_while(|byte| **byte == 0).count() as u64;
         // A stream ends with "YZ".
         if zeros < count {
-            return Ok((zeros % 4 == 0).then_some(end - zeros));
+            return Ok(zeros.is_multiple_of(4).then_some(end - zeros));
         }
         end -= count;
         piece = (piece * 4).min(64 << 10);

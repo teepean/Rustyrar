@@ -236,6 +236,7 @@ pub fn extract_entry_to(
 }
 
 /// Give the selected entries, or all, to `ex`, and return it to be finished.
+#[allow(clippy::too_many_arguments)]
 fn extract_into<'a>(
     ex: Extractor<'a>,
     path: &Path,

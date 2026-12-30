@@ -158,7 +158,7 @@ fn content_size(
         number[..size_len].copy_from_slice(&fields[skipped..skipped + size_len]);
         // With two bytes the count starts at 256. Without any, the frame does not tell its size.
         let told = u64::from_le_bytes(number).saturating_add(if size_len == 2 { 256 } else { 0 });
-        let told = Some(told).filter(|_| size_len > 0);
+        let told = (size_len > 0).then_some(told);
         position += (1 + skipped + size_len) as u64;
         found.stated = found.stated.zip(told).map(|(stated, told)| stated.saturating_add(told));
         is_known &= told.is_some();

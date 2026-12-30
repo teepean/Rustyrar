@@ -279,7 +279,7 @@ fn what_cannot_be_read_is_named() {
     let closed = fx.path("closed");
     fs::create_dir(&closed).unwrap();
     for path in [&secret, &closed] {
-        fs::set_permissions(path, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
     }
     assert_error_names(&[a.clone(), fx.path("d")], &secret, "cannot read");
     assert_error_names(&[a.clone(), closed.clone()], &closed, "cannot read");
@@ -329,7 +329,12 @@ fn a_file_that_changes_its_size_is_named() {
         let path = large(&fx);
         let changed = path.clone();
         let tracker = act_while_reading(move || change(&changed));
-        let result = sums_with(&[path.clone()], &ALL, tracker, &CancelToken::new());
+        let result = sums_with(
+            std::slice::from_ref(&path),
+            &ALL,
+            tracker,
+            &CancelToken::new(),
+        );
         let error = result.unwrap_err().to_string();
         assert!(error.contains(path.to_str().unwrap()), "{error}");
         assert!(error.contains("while it was being read"), "{error}");
@@ -348,7 +353,7 @@ fn cancel_and_pause_react_quickly() {
         *at.lock().unwrap() = Some(Instant::now());
         token.cancel();
     });
-    let result = sums_with(&[path.clone()], &ALL, tracker, &cancel);
+    let result = sums_with(std::slice::from_ref(&path), &ALL, tracker, &cancel);
     assert!(
         matches!(result, Err(RustyRarError::Cancelled)),
         "{result:?}"
