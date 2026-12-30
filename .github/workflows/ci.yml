@@ -152,6 +152,37 @@ jobs:
       - name: Check rustyrar-native
         run: cargo check --locked --manifest-path crates/rustyrar-native/Cargo.toml
 
+  desktop:
+    name: Web pages of the Tauri app
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: desktop
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install packages
+        run: npm ci
+
+      - name: Check types
+        run: npx tsc --noEmit
+
+      - name: Build
+        run: npm run build
+
   swift:
     name: Mac app
     if: ${{ !inputs.skip_macos && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository) }}
