@@ -1110,9 +1110,17 @@ fn a_small_stack_is_enough() {
 #[cfg(target_os = "macos")]
 fn build_c_program(fx: &Fixture) -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    // Cargo puts it beside this test, with a hash in its name. The newest is from this build.
+    // Cargo puts it beside this test, with a hash in its name. The newest is from this build. Newer
+    // versions have a folder `build/rustyrar-ffi/<hash>/out` for each of the two.
     let test = std::env::current_exe().unwrap();
-    let libraries = fs::read_dir(test.parent().unwrap()).unwrap().map(|e| e.unwrap()).filter(|e| {
+    let beside = test.parent().unwrap();
+    let mut folders = vec![beside.to_path_buf()];
+    if beside.ends_with("out") {
+        let all = fs::read_dir(beside.ancestors().nth(2).unwrap()).unwrap();
+        folders.extend(all.map(|e| e.unwrap().path().join("out")));
+    }
+    let files = folders.iter().filter_map(|folder| fs::read_dir(folder).ok()).flatten();
+    let libraries = files.map(|e| e.unwrap()).filter(|e| {
         let name = e.file_name().into_string().unwrap_or_default();
         name.starts_with("librustyrar_ffi") && name.ends_with(".a")
     });

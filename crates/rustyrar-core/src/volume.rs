@@ -1471,6 +1471,8 @@ mod tests {
     #[test]
     fn only_a_file_of_another_program_means_that_the_name_is_taken() {
         let dir = TempDir::new().unwrap();
+        // On Windows, only the time of creation tells the folder and the file apart.
+        std::thread::sleep(std::time::Duration::from_millis(50));
         let path = dir.path().join("a.zip");
         fs::write(&path, "").unwrap();
         let ours = Identity::of(&fs::symlink_metadata(&path).unwrap()).file;
