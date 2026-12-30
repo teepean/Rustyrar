@@ -680,7 +680,7 @@ fn a_read_only_archive_or_folder_is_refused() {
                 assert_refused(&archive, std::slice::from_ref(&new), "denied");
                 if path == archive {
                     // It is not clear otherwise which of the files is meant.
-                    let text = format!("'{}' is read-only", archive.display());
+                    let text = format!("cannot write to '{}'", archive.display());
                     assert_refused(&archive, std::slice::from_ref(&new), &text);
                 }
             }

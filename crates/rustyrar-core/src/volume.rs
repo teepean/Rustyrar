@@ -1315,11 +1315,12 @@ fn check_placeholder(path: &Path, ours: &FileId) -> Result<(), RustyRarError> {
     Ok(())
 }
 
-/// Name the file, if that is why it cannot be written to.
-fn read_only(path: &Path, e: io::Error) -> io::Error {
+/// Name the file that cannot be written to. The reason stays that of the system: on a Mac, it is the
+/// same for a file that is read-only and for one that the app may not touch.
+fn not_writable(path: &Path, e: io::Error) -> io::Error {
     match e.kind() {
         io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
-            io::Error::new(e.kind(), format!("'{}' is read-only: {e}", path.display()))
+            io::Error::new(e.kind(), format!("cannot write to '{}': {e}", path.display()))
         }
         _ => e,
     }
@@ -1353,8 +1354,8 @@ fn create_temp_beside(output_path: &Path) -> Result<(PathBuf, NamedTempFile), Ru
             )));
         }
         Ok(meta) => {
-            // Fail now, not after all the work, when the old archive is read-only.
-            OpenOptions::new().write(true).open(output_path).map_err(|e| read_only(output_path, e))?;
+            // Fail now, not after all the work, when the old archive is not writable.
+            OpenOptions::new().write(true).open(output_path).map_err(|e| not_writable(output_path, e))?;
             Some(meta)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
