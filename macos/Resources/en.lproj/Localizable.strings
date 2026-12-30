@@ -112,6 +112,7 @@
 "Each file must have at least 4 KB. Write a size with its unit, such as 700 MB." = "Each file must have at least 4 KB. Write a size with its unit, such as 700 MB.";
 "Edit" = "Edit";
 "Enclosing Folder" = "Enclosing Folder";
+"Email opens in \"%@\" on this Mac. A browser can't take an attachment from another app. The archive is ready in Finder, so that you can drag it into your message." = "Email opens in \"%@\" on this Mac. A browser can't take an attachment from another app. The archive is ready in Finder, so that you can drag it into your message.";
 "Encrypt File Names" = "Encrypt File Names";
 "Enter Full Screen" = "Enter Full Screen";
 "Enter Password…" = "Enter Password…";

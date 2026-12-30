@@ -5,12 +5,14 @@ import XCTest
 /// Stands in for the system. Nothing opens.
 @MainActor private final class FakeMail: MailService {
     var canTake = true
+    var browserName: String?
     var composed: [[URL]] = []
     var subject: String?
     var ending: MailEnding? = .handedOver
     var end: (@MainActor (MailEnding) -> Void)?
 
     func canCompose(_ files: [URL]) -> Bool { canTake }
+    func browser() -> String? { browserName }
     func compose(_ files: [URL], subject: String, _ end: @escaping @MainActor (MailEnding) -> Void) {
         composed.append(files)
         self.subject = subject
@@ -60,6 +62,30 @@ import XCTest
         await mailer(mail).compose(archive)
         XCTAssertEqual(revealed.count, 3)
         XCTAssertEqual(told, [text, text, text])
+    }
+
+    /// It opens a page, takes no file, and tells nobody.
+    func testABrowserAsTheMailApp() async throws {
+        let id = UUID().uuidString, temporary = folder.folder("email"), place = folder.url.appending(exactName: "kept/Email/\(id)/a.7z")
+        XCTAssertEqual(mkdir(temporary.exactPath + "/" + id, 0o700), 0)
+        let archive = temporary.appending(exactName: id + "/a.7z")
+        XCTAssertTrue(FileManager.default.createFile(atPath: archive.exactPath, contents: Data("x".utf8)))
+        mail.browserName = "Microsoft Edge Beta"
+        await mailer(mail).compose(archive)
+        XCTAssertEqual(mail.composed, [])
+        XCTAssertEqual(revealed, [place])
+        XCTAssertEqual(moves, [[archive, place]])
+        XCTAssertEqual(told, ["Email opens in \"Microsoft Edge Beta\" on this Mac. A browser can't take an attachment from another app. The archive is ready in Finder, so that you can drag it into your message. RustyRAR removes it after a week, so save it elsewhere to keep it."])
+    }
+
+    func testWhichMailAppIsABrowser() {
+        func app(_ identifier: String?, _ name: String) -> DefaultApp { DefaultApp(identifier: identifier, name: name) }
+        let web = [app("com.apple.Safari", "Safari"), app("com.microsoft.edgemac.Beta", "Microsoft Edge Beta"), app(nil, "?")]
+        XCTAssertEqual(browserName(mail: app("com.microsoft.edgemac.beta", "Edge"), web: web), "Edge")
+        XCTAssertNil(browserName(mail: app("com.apple.mail", "Mail"), web: web))
+        XCTAssertNil(browserName(mail: app(nil, "Old"), web: web))
+        XCTAssertNil(browserName(mail: nil, web: web))
+        XCTAssertNil(browserName(mail: app("com.apple.Safari", "Safari"), web: []))
     }
 
     /// The temporary folder is emptied sooner than after a week.
