@@ -363,6 +363,34 @@ fn assert_password_errors(archive: &Path, entry: &str) {
     assert!(!fx.path("out").exists());
 }
 
+#[test]
+fn single_entry_keeps_details_in_tar_bz2_and_tar_xz() {
+    for (name, option) in [("t.tar.bz2", "-cjf"), ("t.tar.xz", "-cJf")] {
+        let fx = Fixture::new();
+        let mut tar = Command::new("/usr/bin/tar");
+        tar.env("COPYFILE_DISABLE", "1")
+            .arg(option)
+            .arg(fx.path(name))
+            .arg("-C")
+            .arg(fx.source());
+        assert!(tar.arg(".").status().unwrap().success());
+        assert_details(&check(&fx.path(name), None, true));
+    }
+}
+
+#[test]
+fn single_entry_keeps_details_in_iso() {
+    let fx = Fixture::new();
+    let mut hdiutil = Command::new("/usr/bin/hdiutil");
+    hdiutil
+        .args(["makehybrid", "-quiet", "-iso", "-joliet", "-o"])
+        .arg(fx.path("t.iso"));
+    assert!(hdiutil.arg(fx.source()).status().unwrap().success());
+    let whole = check(&fx.path("t.iso"), None, true);
+    assert_eq!(whole["d/run.sh"].content, SCRIPT);
+    assert_eq!(whole["d/run.sh"].date, DATE.into());
+}
+
 /// The formats that hold one file, without a name.
 #[test]
 fn single_entry_of_a_compressed_file() {
@@ -372,7 +400,20 @@ fn single_entry_of_a_compressed_file() {
         let name = format!("a [1].txt.{}", format.extension());
         fx.pack_inputs(&name, format, vec![input.clone()], None, None);
     }
-    for ext in ["gz", "zst"] {
+    for (ext, option) in [("bz2", "-cjf"), ("xz", "-cJf")] {
+        let mut tar = Command::new("/usr/bin/tar");
+        tar.args(["--format", "raw", option])
+            .arg(fx.path(&format!("a [1].txt.{ext}")));
+        assert!(
+            tar.arg("-C")
+                .arg(fx.path(""))
+                .arg("a [1].txt")
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    for ext in ["gz", "zst", "bz2", "xz"] {
         let archive = fx.path(&format!("a [1].txt.{ext}"));
         assert_eq!(
             check(&archive, None, false)["a [1].txt"].content,
@@ -517,6 +558,96 @@ fn single_entry_keeps_details_in_rar() {
         b"some data"
     );
     assert_password_errors(&archive, "b");
+}
+
+/// An LHA file with level 0 headers.
+fn lha(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let crc16 = |data: &[u8]| {
+        data.iter().fold(0u16, |crc, byte| {
+            (0..8).fold(crc ^ u16::from(*byte), |crc, _| {
+                (crc >> 1) ^ ((crc & 1) * 0xa001)
+            })
+        })
+    };
+    let mut out = Vec::new();
+    for (name, data) in entries {
+        let len = (data.len() as u32).to_le_bytes();
+        let head = [
+            &b"-lh0-"[..],
+            &len,
+            &len,
+            &0x3e74_54afu32.to_le_bytes(),
+            &[0x20, 0, name.len() as u8],
+            name.as_bytes(),
+            &crc16(data).to_le_bytes(),
+            // The mode, with a date.
+            b"U\0",
+            &DATE.to_le_bytes(),
+            &0o100_750u16.to_le_bytes(),
+            &[0; 4],
+        ]
+        .concat();
+        out.extend([
+            head.len() as u8,
+            head.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)),
+        ]);
+        out.extend(head);
+        out.extend(*data);
+    }
+    out.push(0);
+    out
+}
+
+/// A CAB file with one folder, without compression and with UTF-8 names.
+fn cab(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let table: usize = files.iter().map(|(name, _)| 17 + name.len()).sum();
+    let data: Vec<u8> = files.iter().flat_map(|(_, data)| data.to_vec()).collect();
+    let start = 44 + table;
+    let mut out = b"MSCF\0\0\0\0".to_vec();
+    out.extend(((start + 8 + data.len()) as u32).to_le_bytes());
+    out.extend([0; 4]);
+    out.extend(44u32.to_le_bytes());
+    out.extend([0, 0, 0, 0, 3, 1, 1, 0]);
+    out.extend((files.len() as u16).to_le_bytes());
+    out.extend([0; 6]);
+    out.extend((start as u32).to_le_bytes());
+    out.extend([1, 0, 0, 0]);
+    let mut offset = 0u32;
+    for (name, data) in files {
+        out.extend((data.len() as u32).to_le_bytes());
+        out.extend(offset.to_le_bytes());
+        out.extend([0, 0, 0x74, 0x3e, 0xaf, 0x54, 0xa0, 0]);
+        out.extend(name.as_bytes());
+        out.push(0);
+        offset += data.len() as u32;
+    }
+    out.extend([0; 4]);
+    out.extend((data.len() as u16).to_le_bytes());
+    out.extend((data.len() as u16).to_le_bytes());
+    out.extend(data);
+    out
+}
+
+#[test]
+fn single_entry_keeps_details_in_lha_and_cab() {
+    let files: [(&str, &[u8]); 6] = [
+        ("a", b"a"),
+        ("ab", b"ab"),
+        (ODD, b"odd"),
+        ("d/run.sh", SCRIPT),
+        ("d/in/yy", b"yy"),
+        ("d.txt", b"text"),
+    ];
+    let fx = Fixture::new();
+    assert_details(&check(&fx.write("t.lzh", &lha(&files)), None, true));
+    let whole = check(&fx.write("t.cab", &cab(&files)), None, true);
+    assert_eq!(whole["d/run.sh"].content, SCRIPT);
+    assert_eq!(whole[ODD].content, b"odd");
+    let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/libarchive");
+    for name in ["cab_3.cab", "lha_header2.lzh", "lha_filename_cp932.lzh"] {
+        let copy = fx.write(name, &fs::read(samples.join(name)).unwrap());
+        check(&copy, None, true);
+    }
 }
 
 // ---- What is selected, and where it ends up ----

@@ -76,7 +76,12 @@ type Parts<'a> = &'a dyn Fn(&mut dyn FnMut(&[u8]));
 
 /// All forms of a TAR with these parts, one after the other so that they need no memory.
 fn each_tar(parts: Parts<'_>, work: &dyn Fn(&TempDir, &Path)) {
-    for suffix in ["tar", "tar.gz", "tar.zst"] {
+    let suffixes: &[&str] = if cfg!(target_os = "macos") {
+        &["tar", "tar.gz", "tar.zst", "tar.bz2", "tar.xz"]
+    } else {
+        &["tar", "tar.gz", "tar.zst"]
+    };
+    for suffix in suffixes {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join(format!("t.{suffix}"));
         let file = fs::File::create(&path).unwrap();
@@ -84,17 +89,33 @@ fn each_tar(parts: Parts<'_>, work: &dyn Fn(&TempDir, &Path)) {
             parts(&mut |part| out.write_all(part).unwrap());
             out.write_all(&[0; 1024]).unwrap();
         };
-        match suffix {
+        match *suffix {
             "tar" => write(&mut std::io::BufWriter::new(file)),
             "tar.gz" => {
                 let mut gz = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
                 write(&mut gz);
                 gz.finish().unwrap();
             }
-            _ => {
+            "tar.zst" => {
                 let mut zst = zstd::Encoder::new(file, 1).unwrap();
                 write(&mut zst);
                 zst.finish().unwrap();
+            }
+            _ => {
+                // The tools of macOS take the TAR as one stream.
+                let option = if *suffix == "tar.bz2" { "-cjf" } else { "-cJf" };
+                fs::create_dir(tmp.path().join("plain")).unwrap();
+                write(&mut fs::File::create(tmp.path().join("plain/data")).unwrap());
+                let mut tar = std::process::Command::new("/usr/bin/tar");
+                tar.args(["--format", "raw", option]).arg(&path).arg("-C");
+                assert!(
+                    tar.arg(tmp.path().join("plain"))
+                        .arg("data")
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                fs::remove_file(tmp.path().join("plain/data")).unwrap();
             }
         }
         work(&tmp, &path);
@@ -213,10 +234,14 @@ fn all_names_in_a_listing_of_a_tar_have_a_limit() {
             last(write);
         }
     };
-    // Every way to read an archive goes through the same place, so all of them are tried only once.
+    // Every way to read an archive goes through the same place, so all of them are tried only once
+    // for each library.
     each_tar(&many(false), &|tmp, archive| {
         assert_not_listed(archive, TEXT);
-        if archive.extension().is_some_and(|suffix| suffix == "zst") {
+        if archive
+            .extension()
+            .is_some_and(|suffix| suffix == "zst" || suffix == "xz")
+        {
             for (way, result) in results(tmp, archive).into_iter().skip(1) {
                 result.unwrap_or_else(|e| panic!("{}: {way}: {e}", archive.display()));
             }
