@@ -2,8 +2,9 @@ use std::path::Path;
 
 use rustyrar_core::{ExtractTarget, archive_folder_stem, resolve_extract_destination};
 
+/// The Finder menu reads the same file.
 #[test]
-fn folder_names_are_without_the_ending() {
+fn folder_names_are_the_same_as_in_the_mac_menu() {
     let cases: Vec<(String, String)> =
         serde_json::from_str(include_str!("fixtures/folder_names.json")).unwrap();
     let wrong: Vec<_> = cases
@@ -14,7 +15,8 @@ fn folder_names_are_without_the_ending() {
     assert!(wrong.is_empty(), "(name, expected, found): {wrong:?}");
 }
 
-/// Other endings of GZ and BZ2 files.
+/// Other endings of GZ and BZ2 files. The Finder menu does not know them yet, so they are not in
+/// the file that both read.
 #[test]
 fn the_long_gzip_and_short_bzip_endings_are_removed_too() {
     for (name, folder) in [

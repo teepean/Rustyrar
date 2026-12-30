@@ -241,7 +241,8 @@ fn read_exact_prefix<R: Read>(reader: &mut R, buf: &mut [u8]) -> bool {
 }
 
 /// Strip multi-volume and archive compound extensions for "Extract to [Folder Name]" mode.
-/// The result is always the name of a folder inside the parent.
+/// The result is always the name of a folder inside the parent; the Mac Finder menu gives the
+/// same, see `tests/fixtures/folder_names.json`.
 pub fn archive_folder_stem(path: &Path) -> String {
     let stem = stem_of_name(path);
     // `...zip` would otherwise give `..`, and extracting there would write into the folder above.
