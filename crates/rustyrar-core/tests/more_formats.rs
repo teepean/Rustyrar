@@ -1534,7 +1534,7 @@ fn other_data_after_the_end_is_reported() {
     assert!(fx.extract(&archive).is_err() && fx.test(&archive).is_err());
 }
 
-/// With one damaged byte, libarchive gives the same entries again and again.
+/// One damaged byte can make an entry lead back to an earlier one.
 #[test]
 fn an_iso_that_repeats_its_entries_is_refused() {
     let fx = Fixture::new();

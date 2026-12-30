@@ -1,5 +1,5 @@
-//! ISO files that are small, but whose lists of files point to the same data again and again.
-//! libarchive would read it each time, in one call that cannot be cancelled.
+//! The limits for the folders of an ISO: what is checked before the image is read, and that each check
+//! ends and can be cancelled.
 #![cfg(target_os = "macos")]
 
 use rustyrar_core::{
@@ -169,8 +169,8 @@ fn chain(first: u32, count: u32, text: &[u8]) -> Vec<u8> {
 /// Much longer than any of this takes, also on a slow and busy computer.
 const FOREVER: Duration = Duration::from_secs(600);
 
-/// Do something that would never end if a check were missing. How fast it is does not matter here:
-/// whether libarchive was spared the work shows in the result, and that is what the tests look at.
+/// Do something that has to end. How fast it is does not matter here: the result shows whether the
+/// check was made, and that is what the tests look at.
 fn ends<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || sender.send(work()));
@@ -351,7 +351,7 @@ fn a_chain_that_does_not_end_is_not_followed() {
     assert_plain("two ways", &image(&root, &two), 1);
 }
 
-/// libarchive goes on after such a record, so an endless chain could hide there.
+/// What follows such a record is not read, so the image is refused.
 #[test]
 fn a_record_that_is_too_short_is_refused() {
     let at = ROOT + 1;
@@ -675,7 +675,7 @@ fn moved_folders_are_shown_where_they_belong() {
     assert_eq!(paths(&nested(60, 300)).len(), 1 + 60 + 59 + 300);
 }
 
-/// libarchive looks for the folder above a moved one that is not connected yet, without an end.
+/// Moved folders are used only if they give a tree.
 #[test]
 fn moved_folders_in_a_ring_are_not_used() {
     let (holder_at, a, in_a, b) = (ROOT + 1, ROOT + 2, ROOT + 3, ROOT + 4);
@@ -689,8 +689,7 @@ fn moved_folders_in_a_ring_are_not_used() {
     assert_plain("ring", &ring, 6);
 }
 
-/// libarchive moves all folders in a moved one again for each one around it, and goes through the
-/// folders above each of them.
+/// The work for moved folders grows with their number and depth, so both have a limit.
 #[test]
 fn moved_folders_that_are_too_much_work_are_not_used() {
     assert_plain("deep", &nested(2000, 1), nested_plain(2000, 1));

@@ -1,15 +1,12 @@
-//! Goes through the folders of an ISO before libarchive does, which reads and keeps the same data as
-//! often as something points to it, within one call that cannot be cancelled. So an image of 80 KB
-//! could take forever, or all memory.
+//! Checks the folders of an ISO before libarchive reads them, so that the work for one image has a
+//! limit and can be cancelled.
 //!
-//! That only helps if both read the same. For the plain format this is simple, and whatever is wrong
-//! there is refused. The additions of Rock Ridge (long names, links, moved folders) have many rules,
-//! and libarchive changes its mind about them on the way. So it may use them only if all of them have
-//! the simple form that common programs write. Otherwise it is told to ignore them.
+//! For the plain format this is simple, and whatever is wrong there is refused. The additions of Rock
+//! Ridge (long names, links, moved folders) have many rules, and here only the simple form is
+//! supported that common programs write. An image with any other form is read without them.
 //!
-//! Moved folders are the part where libarchive does more than read: it puts each one where it belongs,
-//! and goes through the folders above it again and again. So this module puts them there first, and
-//! libarchive gets them only if that gives a tree, and one that is not too much work for it.
+//! Moved folders are put where they belong here first. They are used only if that gives a tree, and
+//! one of a limited size.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;

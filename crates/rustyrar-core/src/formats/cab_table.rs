@@ -1,5 +1,5 @@
-//! Checks the file table of a CAB, which has no checksum and which libarchive trusts. With a wrong
-//! size in it, a file would come out cut off, and with a wrong count, files would be missing.
+//! Checks the file table of a CAB before it is read, as the format has no checksum for it. The sizes
+//! and the count in it have to fit the rest of the file.
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};

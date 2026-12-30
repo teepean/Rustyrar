@@ -1,8 +1,7 @@
 //! Reads BZ2, XZ, TAR.BZ2, TAR.XZ, ISO, CAB and LHA with the libarchive that comes with macOS.
 //!
-//! Each archive enables exactly one format and at most one filter. Nothing is guessed, because
-//! libarchive would remove as many layers of compression as it finds, and its complete list of
-//! filters can start other programs.
+//! Each archive enables exactly one format and at most one filter. Nothing is guessed:
+//! one layer of compression is removed, and no filter is used that starts another program.
 //!
 //! A compressed TAR uses two archives: one decompresses, and the other reads the TAR from it. So
 //! the compressed data can be read to its end after the TAR, where its last checksum is.
@@ -126,8 +125,8 @@ mod sys {
 }
 
 const BUFFER_SIZE: usize = 128 * 1024;
-/// The most that is read for one header of an ISO, CAB or LHA file. libarchive keeps what a header
-/// claims to need in memory, without a limit of its own. For a TAR it has one.
+/// The most that is read for one header of an ISO, CAB or LHA file, as it is kept in memory. For a TAR,
+/// libarchive has a limit of its own.
 pub(crate) const MAX_HEADER_BYTES: u64 = 256 * 1024 * 1024;
 
 /// libarchive keeps all entries of an ISO in memory.
@@ -261,9 +260,8 @@ impl Input for FileInput<'_> {
 
 /// Finds the dictionary size of every block in an XZ file, while the file is read.
 ///
-/// The decoder uses as much memory as the header of a block says, up to 4 GB for a file of a few
-/// KB, and libarchive turns its limit off. So a size that is too large is refused here, before the
-/// decoder sees it. Of the compressed data, only the lengths of its chunks are looked at.
+/// The decoder uses as much memory as the header of a block says, up to 4 GB. A size over the limit is
+/// refused here, before the decoder sees it. Of the compressed data, only the lengths of its chunks are looked at.
 struct XzDictionaries {
     limit: u64,
     /// Bytes to pass over before the next part.
@@ -1142,7 +1140,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// A damaged file can make libarchive return entries forever.
+    /// The number of entries has a limit, also in a damaged file.
     fn check_count(&self) -> Result<(), RustyRarError> {
         // The size of the smallest header, and the most entries.
         let (header, most) = match self.job.format {
@@ -1355,8 +1353,8 @@ impl Repetition {
     }
 }
 
-/// libarchive fills a table for LHA checksums on first use, and marks it as filled before it is.
-/// So this must have happened before two threads read LHA files.
+/// libarchive fills a table for LHA checksums on first use. This does it once, before two threads read
+/// LHA files.
 fn prepare_lha() {
     struct Zeros;
     impl Input for Zeros {
@@ -1545,7 +1543,7 @@ impl Ignored {
     }
 }
 
-/// Look for what libarchive would misread. `with_data` is for `cab_table`.
+/// Check the file before libarchive reads it. `with_data` is for `cab_table`.
 fn check_file(job: Job<'_>, with_data: bool) -> Result<Ignored, RustyRarError> {
     /// The descriptors start here, and each has a sector.
     const FIRST: u64 = 16;
