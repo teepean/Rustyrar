@@ -530,6 +530,15 @@ const DELETE_FAILED: &str = "Archive created, but the source was not deleted";
 /// Start of an extraction error that names files that are not where they were.
 const LEFT_FILES: &str = "Some files were left behind";
 
+/// Whether "compress and delete" has to keep the source: why, or `None` if it can go.
+fn source_kept(skipped: &[SkippedEntry], cancel: &CancelToken, lang: Language) -> Option<String> {
+    let kept = i18n::tr_ui(lang, SOURCE_KEPT);
+    match skipped_warning(skipped) {
+        Some(notes) => Some(format!("{kept} {notes}")),
+        None => cancel.is_cancelled().then_some(kept),
+    }
+}
+
 /// What to show for an error after the user has cancelled.
 fn after_cancel(error: String, lang: Language) -> String {
     // A cancel can arrive when the archive is already complete.
@@ -541,7 +550,11 @@ fn after_cancel(error: String, lang: Language) -> String {
 
 /// Whether this is an error that the quick window shows as one also after a cancel.
 fn stays_visible(message: &str, lang: Language) -> bool {
-    message.starts_with(i18n::tr(lang, DELETE_FAILED)) || message.starts_with(LEFT_FILES)
+    // With the reason why the source was kept.
+    let kept = message.strip_prefix(&i18n::tr_ui(lang, SOURCE_KEPT));
+    kept.is_some_and(|notes| !notes.is_empty())
+        || message.starts_with(i18n::tr(lang, DELETE_FAILED))
+        || message.starts_with(LEFT_FILES)
 }
 
 fn extract_error(error: RustyRarError) -> String {
@@ -1957,7 +1970,7 @@ impl RustyRarApp {
             };
             // Check the new archive before the source is removed, when asked.
             let res = match (res, test_after) {
-                (Ok(sum), true) => {
+                (Ok(mut sum), true) => {
                     let tracker = ProgressTracker::noop("verify");
                     match test_archive(
                         &sum.output_path,
@@ -1965,16 +1978,19 @@ impl RustyRarApp {
                         &tracker,
                         &cancel,
                     ) {
-                        Ok(_) => Ok(sum),
+                        Ok(tested) => {
+                            sum.skipped.extend(tested.skipped);
+                            Ok(sum)
+                        }
                         Err(e) => Err(i18n::trf(lang, "Archive test failed: {}", &[&e.to_string()])),
                     }
                 }
                 (other, _) => other,
             };
-            // The source goes away only after the archive is complete.
+            // The source goes away only after the archive is complete, and has all of it.
             let res = match (res, to_delete) {
                 (Ok(sum), Some(paths)) => {
-                    Self::delete_sources(&paths, &cancel, lang).map(|()| sum)
+                    Self::delete_sources(&paths, &sum.skipped, &cancel, lang).map(|()| sum)
                 }
                 (other, _) => other,
             };
@@ -1985,7 +2001,10 @@ impl RustyRarApp {
             if res.is_ok() {
                 s.progress_pct = 100.0;
             }
+            let warning = res.as_ref().ok().and_then(|sum| skipped_warning(&sum.skipped));
+            s.has_warning = warning.is_some();
             s.status = match &res {
+                Ok(_) if warning.is_some() => warning.unwrap_or_default(),
                 Ok(sum) => i18n::trf(
                     lang,
                     "Created {} ({} files, {}) in {}s",
@@ -2006,10 +2025,16 @@ impl RustyRarApp {
     }
 
     /// Removes the source files and folders of a finished "compress and delete" job.
-    /// A job that is cancelled by then keeps them all.
-    fn delete_sources(inputs: &[PathBuf], cancel: &CancelToken, lang: Language) -> Result<(), String> {
-        if cancel.is_cancelled() {
-            return Err(i18n::tr_ui(lang, SOURCE_KEPT).to_owned());
+    /// A job that is cancelled by then keeps them all, and so does one with notes: then something
+    /// is not in the archive, or not as it is on the disk.
+    fn delete_sources(
+        inputs: &[PathBuf],
+        skipped: &[SkippedEntry],
+        cancel: &CancelToken,
+        lang: Language,
+    ) -> Result<(), String> {
+        if let Some(message) = source_kept(skipped, cancel, lang) {
+            return Err(message);
         }
         for p in inputs {
             let res = if p.is_dir() {
@@ -2093,7 +2118,10 @@ impl RustyRarApp {
             if res.is_ok() {
                 s.progress_pct = 100.0;
             }
+            let warning = res.as_ref().ok().and_then(|sum| skipped_warning(&sum.skipped));
+            s.has_warning = warning.is_some();
             s.status = match &res {
+                Ok(_) if warning.is_some() => warning.unwrap_or_default(),
                 Ok(sum) => i18n::trf(
                     lang,
                     "Integrity OK: {} files verified ({})",
@@ -2190,6 +2218,9 @@ impl RustyRarApp {
                     ));
                     self.close_create();
                     self.open_archive(sum.output_path);
+                    if let Some(notes) = skipped_warning(&sum.skipped) {
+                        self.last_error = Some(notes);
+                    }
                 }
                 OpResult::Create(Err(e)) => self.last_error = Some(e),
                 OpResult::Test(Ok(sum)) => {
@@ -2198,7 +2229,7 @@ impl RustyRarApp {
                         "Integrity OK: {} files verified ({})",
                         &[&sum.files_tested.to_string(), &fmt_bytes(sum.bytes_verified)],
                     ));
-                    self.last_error = None;
+                    self.last_error = skipped_warning(&sum.skipped);
                 }
                 #[cfg(windows)]
                 OpResult::Update(Ok(info)) => {
@@ -4908,8 +4939,7 @@ fn unmarked_warning(lang: Language, unmarked: u64) -> Option<String> {
     (unmarked > 0).then(|| i18n::trf(lang, key, &[&unmarked.to_string()]))
 }
 
-/// Files that were extracted before an error or a cancel can remain, so both texts are needed.
-/// What the user has to know about entries that are not extracted, or not as they are in the archive.
+/// What the user has to know about entries that were left out or altered.
 fn skipped_warning(skipped: &[SkippedEntry]) -> Option<String> {
     let first = skipped.first()?;
     let more = match skipped.len() - 1 {
@@ -4919,6 +4949,7 @@ fn skipped_warning(skipped: &[SkippedEntry]) -> Option<String> {
     Some(format!("{}: {}{more}", rustyrar_core::visible_name(&first.path), first.reason))
 }
 
+/// Files that were extracted before an error or a cancel can remain, so both texts are needed.
 fn add_warning(message: String, warning: Option<String>) -> String {
     match warning {
         Some(warning) => format!("{message}. {warning}"),
@@ -5309,7 +5340,7 @@ mod dir_view_tests {
         let file = std::env::temp_dir().join(format!("rustyrar-keep-{}.txt", std::process::id()));
         std::fs::write(&file, "data").unwrap();
         let delete = |cancel: &CancelToken| {
-            RustyRarApp::delete_sources(std::slice::from_ref(&file), cancel, Language::En)
+            RustyRarApp::delete_sources(std::slice::from_ref(&file), &[], cancel, Language::En)
         };
 
         let cancel = CancelToken::new();
@@ -5321,6 +5352,35 @@ mod dir_view_tests {
         assert!(!file.exists());
         // It is gone now, so the real error is reported.
         assert!(delete(&CancelToken::new()).unwrap_err().starts_with(DELETE_FAILED));
+    }
+
+    /// Something that is not in the archive, or not as it is on the disk, must not be lost.
+    #[test]
+    fn a_job_with_notes_keeps_the_source() {
+        let file = std::env::temp_dir().join(format!("rustyrar-notes-{}.txt", std::process::id()));
+        std::fs::write(&file, "data").unwrap();
+        let note = |path: &str| SkippedEntry {
+            path: path.to_owned(),
+            reason: "not a regular file".to_owned(),
+        };
+        let notes = [note("pipe"), note("socket")];
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        for cancel in [CancelToken::new(), cancelled] {
+            for lang in [Language::En, Language::ZhHant] {
+                let inputs = std::slice::from_ref(&file);
+                let error = RustyRarApp::delete_sources(inputs, &notes, &cancel, lang).unwrap_err();
+                assert_eq!(
+                    error,
+                    format!("{} pipe: not a regular file (+1)", i18n::tr_ui(lang, SOURCE_KEPT))
+                );
+                assert!(file.exists());
+                assert_eq!(after_cancel(error.clone(), lang), error);
+                assert!(stays_visible(&error, lang));
+            }
+        }
+        assert_eq!(source_kept(&[], &CancelToken::new(), Language::En), None);
+        std::fs::remove_file(&file).unwrap();
     }
 }
 
