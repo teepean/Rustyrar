@@ -153,7 +153,7 @@ import Foundation
         self.showFile = showFile
         self.freeSpace = freeSpace
         self.searchDelay = searchDelay
-        folderName = (try? engine.destination(of: archive, target: .toFolder).lastPathComponent) ?? ""
+        folderName = (try? engine.ownFolder(of: archive).lastPathComponent) ?? ""
     }
 
     // ---- Reading the archive ----

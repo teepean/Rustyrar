@@ -30,7 +30,7 @@ final class CouldRunTests: XCTestCase {
     func testWhatCouldRun() throws {
         let names = ["command", "tool", "COMMAND", "terminal", "term", "workflow", "action", "scpt", "applescript", "sh", "zsh", "fish", "py", "rb", "pl", "js", "jar", "class", "jnlp",
                      "pkg", "mpkg", "mobileconfig", "configprofile", "webloc", "inetloc", "fileloc", "url", "vncloc", "dmg", "iso", "img", "sparseimage", "cdr", "app", "prefPane",
-                     "shortcut", "exe", "msi", "bat", "cmd", "ps1", "vbs", "lnk", "safariextz"]
+                     "shortcut", "exe", "msi", "bat", "cmd", "ps1", "vbs", "lnk", "safariextz", "atloc", "nslloc", "ica", "rdp"]
         for (number, name) in names.enumerated() { XCTAssertTrue(try couldRun(file("\(number).\(name)")), name) }
     }
 

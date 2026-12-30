@@ -370,6 +370,23 @@ final class JobQueueTests: XCTestCase {
         XCTAssertEqual(lists.value, 3)
     }
 
+    /// The engine also puts entries into `skipped` that it has extracted under another name.
+    func testTheHeadingFitsAnEntryWithAnotherName() async throws {
+        let archive = try folder.file("a.zip")
+        for count in 1...2 {
+            engine.onExtract = { request, _ in
+                var result = summary(request.archivePath)
+                result.skipped = (1...count).map { SkippedEntry(path: "X\($0).txt", reason: "extracted as 'X\($0) 2.txt': another entry has this name on this disk") }
+                return result
+            }
+            queue.add(extraction(archive, .here))
+            await queue.waitUntilFinished()
+            guard case .done(let text)? = queue.jobs.last?.state else { return XCTFail() }
+            XCTAssertTrue(text.hasSuffix(count == 1 ? "1 item was skipped or changed." : "2 items were skipped or changed."), text)
+            XCTAssertEqual(queue.jobs.last?.details.count, count)
+        }
+    }
+
     func testCancelAtPasswordLeavesNothing() async throws {
         let source = try folder.file("a.txt")
         for format in [ArchiveFormat.zip, .sevenZ] {
@@ -551,6 +568,41 @@ final class JobQueueTests: XCTestCase {
         XCTAssertEqual(queue.jobs.suffix(2).map(\.state), [.cancelled, .cancelled])
         XCTAssertEqual(engine.extracted.value.count, 2)
         XCTAssertEqual(engine.created.value.count, 1)
+    }
+
+    /// The folder of a form was fine when the user agreed, but is not any more.
+    func testAnotherPlaceKeepsTheNameOfTheFolder() async throws {
+        let locked = folder.folder("locked"), other = folder.folder("other"), archive = try folder.file("a.zip")
+        chmod(locked.exactPath, 0o555)
+        defer { chmod(locked.exactPath, 0o755) }
+        prompter.onDestination = { other }
+        let form = await ExtractForm.make(for: [archive], engine: engine, defaults: MemoryDefaults())
+        form.folder = locked
+        for (isOn, target) in [(true, other.appending(exactName: "a")), (false, other)] {
+            form.usesOwnFolders = isOn
+            queue.add(form.jobs()[0].work)
+            await queue.waitUntilFinished()
+            XCTAssertEqual(engine.extracted.value.last?.target, .custom(target))
+        }
+        // From the window of an archive.
+        queue.add(extraction(archive, .here).with(target: .custom(locked.appending(exactName: "a")), ownFolder: "a", password: ""))
+        await queue.waitUntilFinished()
+        XCTAssertEqual(engine.extracted.value.last?.target, .custom(other.appending(exactName: "a")))
+    }
+
+    /// The Finder menu and the window say the same name.
+    func testTheFolderIsNoPackage() async throws {
+        let archive = try folder.file("Foo.app.zip"), place = folder.url.appending(exactName: "Foo")
+        queue.add(extraction(archive, .toFolder))
+        await queue.waitUntilFinished()
+        XCTAssertEqual(engine.extracted.value.last?.target, .custom(place))
+        let form = await ExtractForm.make(for: [archive], engine: engine, defaults: MemoryDefaults())
+        XCTAssertEqual(form.target, place)
+        XCTAssertEqual(extractFolderName(archive), "Foo")
+        let browser = ArchiveBrowser(archive: archive, engine: engine, temporary: TemporaryFolders(in: folder.url), order: .init(), askPassword: { _ in nil }, confirmLarge: { _ in false },
+                                     confirmOpen: { _ in .cancel }, openFile: { _ in false }, showFile: { _ in })
+        XCTAssertEqual(browser.folderName, "Foo")
+        browser.close()
     }
 
     func testAFileInTheWayOfTheFolder() async throws {

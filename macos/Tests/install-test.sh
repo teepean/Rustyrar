@@ -188,9 +188,13 @@ check "ends well" [ "$code" -eq 0 ]
 check "names the settings that stay" said "~/Library/Preferences/dev.rustyrar.native.plist"
 check "names the archives for emails" said "~/Library/Application Support/dev.rustyrar.native"
 check "names the temporary copies" said "/dev.rustyrar.native.*"
+check "names the folder of the Finder extension" said "~/Library/Containers/dev.rustyrar.native.FinderSync"
+check "names its folder for scripts" said "~/Library/Application Scripts/dev.rustyrar.native.FinderSync"
 check "unregisters its own path" called "launch_services -u $CASE/Applications/RustyRAR.app"
 run "$CASE" 'main uninstall'; code=$?
 check "a second time is fine" [ "$code" -eq 0 ]
+check "then it still names what stays" said "~/Library/Containers/dev.rustyrar.native.FinderSync"
+check "and the settings" said "~/Library/Preferences/dev.rustyrar.native.plist"
 
 new_case guard
 mkdir "$CASE/Applications/.RustyRAR.new.1"

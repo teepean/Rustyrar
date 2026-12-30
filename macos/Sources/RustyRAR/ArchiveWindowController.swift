@@ -396,7 +396,7 @@ import SwiftUI
             }
             guard isAgreed else { return }
             form.save()
-            queue.add(work.with(target: .custom(form.target), password: form.password), known: browser.passwords, existing: form.existing.choice)
+            queue.add(work.with(target: .custom(form.target), ownFolder: form.usesOwnFolders ? form.ownFolderName : nil, password: form.password), known: browser.passwords, existing: form.existing.choice)
         }
     }
 

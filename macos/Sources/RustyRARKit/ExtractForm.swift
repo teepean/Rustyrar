@@ -63,7 +63,7 @@ import Foundation
     }
 
     private static func folderName(of archive: URL, _ engine: ArchiveEngine) -> String? {
-        try? engine.destination(of: archive, target: .toFolder).lastPathComponent
+        try? engine.ownFolder(of: archive).lastPathComponent
     }
 
     /// The folder that the first archive is in.
@@ -90,7 +90,7 @@ import Foundation
     public func jobs() -> [Extraction] {
         var used: Set<String> = []
         return archives.map { archive in
-            var target = folder
+            var target = folder, ownFolder: String?
             if usesOwnFolders, let name = Self.folderName(of: archive, engine) {
                 // Archives with the same name get folders of their own too.
                 var number = 1
@@ -98,8 +98,9 @@ import Foundation
                     target = folder.appending(exactName: number == 1 ? name : "\(name) \(number)")
                     number += 1
                 } while !used.insert(target.exactPath.lowercased()).inserted
+                ownFolder = target.lastPathComponent
             }
-            return Extraction(work: .extract(ExtractRequest(archivePath: archive, target: .custom(target), password: password.isEmpty ? nil : password)),
+            return Extraction(work: .extract(ExtractRequest(archivePath: archive, target: .custom(target), password: password.isEmpty ? nil : password, ownFolder: ownFolder)),
                               existing: existing.choice)
         }
     }

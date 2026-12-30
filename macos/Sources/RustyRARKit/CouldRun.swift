@@ -62,7 +62,9 @@ private let riskySuffixes: Set<String> = [
     // Settings that change what the Mac does.
     "mobileconfig", "configprofile", "mobileprovision", "provisionprofile",
     // Links, which can also lead to a program.
-    "webloc", "inetloc", "fileloc", "afploc", "ftploc", "vncloc", "url", "desktop",
+    "webloc", "inetloc", "fileloc", "afploc", "atloc", "ftploc", "nslloc", "vncloc", "url", "desktop",
+    // Connections to other computers, which can start a program there or share the disks of this one.
+    "ica", "rdp",
     "dmg", "iso", "img", "cdr", "smi", "toast", "sparseimage", "sparsebundle", "udif",
     // For Windows, as some Macs have a program that runs these.
     "exe", "msi", "bat", "cmd", "com", "scr", "pif", "ps1", "vbs", "vbe", "jse", "wsf", "hta", "lnk",

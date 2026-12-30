@@ -52,6 +52,15 @@ extension ArchiveEngine {
     }
 }
 
+extension ArchiveEngine {
+    /// The folder with the name of the archive, for all of the app. The same name as in the Finder menu, see
+    /// `extractFolderName`.
+    func ownFolder(of archive: URL) throws -> URL {
+        let folder = try destination(of: archive, target: .toFolder)
+        return folder.folder.appending(exactName: withoutPackageSuffix(folder.lastPathComponent))
+    }
+}
+
 public final class RustEngine: ArchiveEngine {
     // The calls block, so they must not use Swift's own threads. Concurrent, so that a listing does
     // not wait for a long job.

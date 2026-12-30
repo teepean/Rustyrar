@@ -134,6 +134,9 @@ import XCTest
         XCTAssertTrue(aboutOptions(notices: file).isEmpty, "it is not there")
         try Data("# zstd – BSD".utf8).write(to: file)
         XCTAssertEqual((aboutOptions(notices: file)[.credits] as? NSAttributedString)?.string, "# zstd – BSD")
+        // The real one, which `build-app.sh` copies.
+        let real = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../../THIRD-PARTY-NOTICES.md").standardizedFileURL
+        XCTAssertEqual((aboutOptions(notices: real)[.credits] as? NSAttributedString)?.string, try String(contentsOf: real, encoding: .utf8))
         let about = try XCTUnwrap(menu().items[0].submenu?.items.first)
         XCTAssertEqual(about.title, "About RustyRAR")
         XCTAssertEqual(about.action, #selector(AppDelegate.showAbout(_:)))

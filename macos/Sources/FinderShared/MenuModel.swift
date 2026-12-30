@@ -17,7 +17,7 @@ public func menuModel(for urls: [URL], isDirectory: (URL) -> Bool, settings: Fin
 
     var extract: [MenuNode] = []
     if urls.allSatisfy({ !isDirectory($0) && isArchive($0) }) {
-        let folder = urls.count == 1 ? menuName(archiveFolderStem(urls[0])) : "*"
+        let folder = urls.count == 1 ? menuName(extractFolderName(urls[0])) : "*"
         if urls.count == 1 {
             extract += item(.open, L("Open Archive"))
         }

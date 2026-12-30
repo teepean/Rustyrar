@@ -449,11 +449,11 @@ import Foundation
         }
         try stopIfCancelled(running)
 
-        let destination = try engine.destination(of: archive, target: request.target)
-        let folder = try await writableFolder(destination, running) { [target = request.target] chosen in
-            target == .toFolder ? chosen.appending(exactName: destination.lastPathComponent) : chosen
-        }
-        if folder != destination { request.target = .custom(folder) }
+        let usual = try engine.destination(of: archive, target: request.target)
+        let destination = request.target == .toFolder ? try engine.ownFolder(of: archive) : usual
+        let ownFolder = request.target == .toFolder ? destination.lastPathComponent : request.ownFolder
+        let folder = try await writableFolder(destination, running) { chosen in ownFolder.map { chosen.appending(exactName: $0) } ?? chosen }
+        if folder != usual { request.target = .custom(folder) }
 
         // Not on the main thread, as there can be very many entries.
         let need = try await onDisk { [selected = request.selectedEntries] in SpaceNeed(listing, selected: selected) }

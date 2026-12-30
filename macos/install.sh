@@ -220,10 +220,21 @@ install_app() {
 # With a slash at the end. The copies of files that were opened from archives are there.
 temporary_folder() { getconf DARWIN_USER_TEMP_DIR 2>/dev/null || printf '%s\n' "${TMPDIR:-/tmp}/"; }
 
+# Only names them. macOS makes the two folders of the Finder extension.
+print_what_stays() {
+  say "These stay if they are there. You can delete them yourself if you don't need them:"
+  say "  settings:             ~/Library/Preferences/$APP_ID.plist"
+  say "  archives for emails:  ~/Library/Application Support/$APP_ID"
+  say "  temporary copies:     $(temporary_folder)$APP_ID.*"
+  say "  Finder extension:     ~/Library/Containers/$EXTENSION_ID"
+  say "                        ~/Library/Application Scripts/$EXTENSION_ID"
+}
+
 uninstall_app() {
   local target="$APPLICATIONS/RustyRAR.app" old="$APPLICATIONS/.RustyRAR.old.$$"
   if ! exists "$target"; then
     say "There is no $target. Nothing to do."
+    print_what_stays
     return 0
   fi
   require_ours "$target"
@@ -231,10 +242,7 @@ uninstall_app() {
   say "  1. quit RustyRAR if it is running"
   say "  2. turn off and unregister its Finder menu"
   say "  3. remove $target"
-  say "These stay. You can delete them yourself if you don't need them:"
-  say "  settings:             ~/Library/Preferences/$APP_ID.plist"
-  say "  archives for emails:  ~/Library/Application Support/$APP_ID"
-  say "  temporary copies:     $(temporary_folder)$APP_ID.*"
+  print_what_stays
   say ""
   quit_app "$target"
   if exists "$old"; then fail "$old is in the way. Nothing was changed."; fi

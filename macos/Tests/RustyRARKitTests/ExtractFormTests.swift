@@ -50,7 +50,7 @@ import XCTest
         XCTAssertEqual(form.ownFolderName, "my photos")
         let proposed = folder.url.appending(exactName: "my photos")
         XCTAssertEqual(form.target, proposed)
-        XCTAssertEqual(form.jobs().map(\.work), [.extract(ExtractRequest(archivePath: archive, target: .custom(proposed)))])
+        XCTAssertEqual(form.jobs().map(\.work), [.extract(ExtractRequest(archivePath: archive, target: .custom(proposed), ownFolder: "my photos"))])
         // Remembered without the name, which is about this archive only.
         form.folder = folder.folder("t")
         XCTAssertEqual(form.target, folder.url.appending(exactName: "t").appending(exactName: "my photos"))

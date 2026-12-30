@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 
 // The formats the engine reads; see `detect.rs` in rustyrar-core. It opens `.gzip` and `.bz` by their
 // content. To macOS they are the same types as `.gz` and `.bz2`.
@@ -39,6 +40,32 @@ public func archiveFolderStem(_ url: URL) -> String {
     let isHidden = stem.unicodeScalars.allSatisfy { $0 == "." || $0 == " " }
     return isHidden || stem.utf8.contains(UInt8(ascii: "/")) ? "archive" : stem
 }
+
+/// The name of the folder that "Extract to" makes, also for the title of the menu item.
+public func extractFolderName(_ archive: URL) -> String { withoutPackageSuffix(archiveFolderStem(archive)) }
+
+/// Finder shows a folder like `Foo.app` as an app, which does not work with the wrong files in it. In the Applications
+/// folder it could also be an installed one.
+public func withoutPackageSuffix(_ name: String) -> String {
+    var name = name
+    while let dot = name.unicodeScalars.lastIndex(of: "."), isPackageSuffix(String(name.unicodeScalars[dot...].dropFirst())) {
+        name = String(name.unicodeScalars[..<dot])
+    }
+    return name.unicodeScalars.allSatisfy { $0 == "." || $0 == " " } ? "archive" : name
+}
+
+private func isPackageSuffix(_ suffix: String) -> Bool {
+    if packageSuffixes.contains(suffix.lowercased()) { return true }
+    // macOS makes up a type for what it does not know.
+    guard !suffix.isEmpty, let type = UTType(filenameExtension: suffix, conformingTo: .package) else { return false }
+    return !type.isDynamic
+}
+
+/// Also where macOS does not know the type.
+private let packageSuffixes: Set<String> = [
+    "app", "appex", "bundle", "framework", "xcframework", "pkg", "mpkg", "plugin", "prefpane", "kext", "dext", "systemextension", "xpc", "saver", "qlgenerator",
+    "mdimporter", "component", "osax", "service", "workflow", "action", "scptd", "wdgt", "colorpicker", "driver", "sparsebundle",
+]
 
 /// `a.7z.001` is `a.7z`; `a.part2.rar` and `a.r00` are `a.rar`.
 private func stripVolumeSuffix(_ name: String) -> String {

@@ -85,4 +85,19 @@ final class NamingTests: XCTestCase {
         for file in no { XCTAssertFalse(isArchive(url("/x/" + file)), file) }
         XCTAssertFalse(isArchive(URL(fileURLWithPath: "/x/a.zip", isDirectory: true)))
     }
+
+    /// Finder shows a folder with such a name as an app that does not work, and the files could go into an installed one.
+    func testTheFolderIsNoPackage() {
+        for (name, folder) in [("Foo.app.zip", "Foo"), ("Foo.APP.tar.gz", "Foo"), ("Foo.app.7z.001", "Foo"), ("a b.framework.7z", "a b"), ("x.prefPane.zip", "x"),
+                               ("x.pkg.zip", "x"), ("x.bundle.app.zip", "x"), ("x.appex.zip", "x"), ("x.kext.zip", "x"), ("notes.rtfd.zip", "notes"),
+                               ("a\u{301}.app.zip", "a\u{301}"), (".app.zip", "archive"),
+                               // No packages.
+                               ("Foo.zip", "Foo"), ("v1.2.zip", "v1.2"), ("a.txt.zip", "a.txt"), ("a.xyzzy.zip", "a.xyzzy"), ("app.zip", "app"), ("Foo.app 2.zip", "Foo.app 2")] {
+            let archive = url("/x/" + name)
+            XCTAssertEqual(Array(extractFolderName(archive).utf8), Array(folder.utf8), name)
+            // The title in Finder says the same.
+            let titles = menuModel(for: [archive], isDirectory: { _ in false }, settings: FinderMenuSettings(useSubmenu: false))
+            XCTAssertTrue(titles.contains { if case .item("Extract to \"\(folder)/\"", _, _) = $0 { return true } else { return false } }, name)
+        }
+    }
 }

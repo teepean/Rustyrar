@@ -662,16 +662,16 @@ import XCTest
         }
     }
 
-    /// Windows reserves the name. The engine lists it and refuses it, and its reason is shown.
-    func testAReservedNameShowsTheReason() async throws {
+    /// The engine can refuse what it has listed, and its reason is shown. The text is from `security.rs`.
+    func testARefusedNameShowsTheReason() async throws {
         await load()
         engine.onEntry = { _, _, _, _ in
-            throw EngineError(code: "unsafe_path", message: "reserved Windows device name 'CON'")
+            throw EngineError(code: "unsafe_path", message: "contains NUL byte")
         }
         browser.open(try node("c.txt"))
         await wait(browser.$activities) { $0.isEmpty }
         let message = try XCTUnwrap(browser.message)
-        XCTAssertTrue(message.contains("reserved Windows device name 'CON'"), message)
+        XCTAssertTrue(message.contains("contains NUL byte"), message)
         XCTAssertFalse(message.contains("outside"), message)
     }
 

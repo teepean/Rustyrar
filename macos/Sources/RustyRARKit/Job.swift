@@ -13,9 +13,10 @@ public enum JobWork: Equatable, Sendable {
 
 extension JobWork {
     /// An extraction to another place, that tries this password first. An empty one is none.
-    public func with(target: ExtractTarget, password: String) -> JobWork {
+    public func with(target: ExtractTarget, ownFolder: String?, password: String) -> JobWork {
         guard case .extract(var request) = self else { return self }
         request.target = target
+        request.ownFolder = ownFolder
         if !password.isEmpty { request.password = password }
         return .extract(request)
     }

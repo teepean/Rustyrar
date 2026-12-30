@@ -173,9 +173,16 @@ public struct ExtractRequest: Codable, Equatable, Sendable {
     public var selectedEntries: [String]
     /// In a job: replace existing files without asking.
     public var overwrite: Bool
+    /// In a job: the last part of a custom target, if that is a folder of its own for the archive. It is kept if the
+    /// user has to choose another place.
+    public var ownFolder: String?
+
+    /// The engine does not know `ownFolder`.
+    private enum CodingKeys: String, CodingKey { case archivePath, target, password, selectedEntries, overwrite }
 
     public init(archivePath: URL, target: ExtractTarget, password: String? = nil, selectedEntries: [String] = [],
-                overwrite: Bool = false) {
+                overwrite: Bool = false, ownFolder: String? = nil) {
+        self.ownFolder = ownFolder
         self.archivePath = archivePath
         self.target = target
         self.password = password
