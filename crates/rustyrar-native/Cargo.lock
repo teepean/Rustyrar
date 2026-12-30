@@ -2558,6 +2558,7 @@ name = "rustyrar-core"
 version = "0.3.1"
 dependencies = [
  "base64",
+ "bzip2",
  "chrono",
  "crc32fast",
  "flate2",
