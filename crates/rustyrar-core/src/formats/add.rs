@@ -18,7 +18,8 @@ use crate::volume::{ArchiveSink, Unchanged};
 /// The new entries for the archive at `path`, which has the entries `old`, given as name and whether
 /// it is a folder. A name that is there already is an error, as one of the two would be lost when the
 /// archive is extracted. That is so on many disks if they differ only in case or Unicode form, too.
-/// Only a folder joins the one that is there, if its name is exactly the same.
+/// Only a folder joins one that is there: with exactly the same name it is not added again, and with
+/// one that is only alike it is, but on such a disk the two become one and nothing is lost.
 pub(super) fn new_items<'a>(
     path: &Path,
     inputs: &[PathBuf],
@@ -100,6 +101,7 @@ pub(super) fn new_items<'a>(
 }
 
 /// The first new item whose name is not in the archive, but one that many disks take for the same.
+/// Two folders are no problem.
 fn like_an_old_one<'a>(
     items: &'a [InputItem],
     old: &'a HashMap<String, Known>,
@@ -107,12 +109,17 @@ fn like_an_old_one<'a>(
     let mut new = HashMap::new();
     for (i, item) in items.iter().enumerate() {
         if !old.contains_key(&item.archive_path) {
-            new.entry(folded(&item.archive_path)).or_insert(i);
+            let key = (folded(&item.archive_path), item.is_dir());
+            new.entry(key).or_insert(i);
         }
     }
-    let alike = old
-        .keys()
-        .filter_map(|name| Some((*new.get(&folded(name))?, name)));
+    let alike = old.iter().filter_map(|(name, known)| {
+        let name_folded = folded(name);
+        let dir = new.get(&(name_folded.clone(), true));
+        let dir = dir.filter(|_| *known == Known::File);
+        let file = new.get(&(name_folded, false));
+        Some((*dir.or(file)?, name))
+    });
     let (i, name) = alike.min()?;
     Some((&items[i].archive_path, name))
 }

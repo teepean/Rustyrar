@@ -387,8 +387,8 @@ pub fn save_with_utf8_names(
 /// nothing of them is written to another place and nothing is lost, like comments, links, dates and
 /// modes. What cannot be kept is an error before anything is changed, and so are an archive that is
 /// encrypted or split, one that is not writable, and an input whose name is in the archive already,
-/// or differs from one there only in case or Unicode form. Only a folder with exactly the same name
-/// joins the one that is there.
+/// or differs from one there only in case or Unicode form. Only a folder may be like one that is
+/// there: the two become one when they are extracted, on many disks also if the names are only alike.
 ///
 /// The new archive is written next to the old one and then takes its place. Before that, the new
 /// entries are read back and compared with their checksums. Of the old ones, only the list is read

@@ -77,6 +77,10 @@ impl Fixture {
     }
 
     fn extract(&self, archive: &Path) -> PathBuf {
+        self.extract_with_summary(archive).0
+    }
+
+    fn extract_with_summary(&self, archive: &Path) -> (PathBuf, OperationSummary) {
         let out = self.path("out");
         let opts = ExtractOptions {
             archive_path: archive.to_owned(),
@@ -86,14 +90,14 @@ impl Fixture {
             overwrite: false,
             name_encoding: Default::default(),
         };
-        extract_archive(
+        let summary = extract_archive(
             &opts,
             1,
             &ProgressTracker::noop("extract"),
             &CancelToken::new(),
         )
         .unwrap();
-        out
+        (out, summary)
     }
 }
 
@@ -349,20 +353,18 @@ fn a_name_in_another_case_or_unicode_form_is_refused() {
             ("tree/CAF\u{c9}.TXT", "tree/Cafe\u{301}.txt"),
             ("tree/\u{3c3}\u{3b1}\u{3c2}", "tree/\u{3a3}\u{391}\u{3a3}"),
             ("tree/Sub/X", "tree/Sub/x"),
-            // A folder too, and one that is only a part of a path.
-            ("tree/sub/new", "tree/Sub"),
-            ("TREE/new", "tree"),
+            // The whole path counts, not only the last name.
+            ("tree/sub/x", "tree/Sub/x"),
+            ("TREE/SUB/X", "tree/Sub/x"),
+            // A file and a folder cannot become one.
+            ("tree/sub", "tree/Sub"),
+            ("Tree", "tree"),
+            ("tree/sub/X/new", "tree/Sub/x"),
         ] {
             let other = Fixture::new();
             other.write(name, "new");
             let top = other.path(name.split('/').next().unwrap());
-            let new = if old.contains("Sub") && name.starts_with("tree/sub") {
-                "tree/sub"
-            } else if old == "tree" {
-                "TREE"
-            } else {
-                name
-            };
+            let new = name.strip_suffix("/new").unwrap_or(name);
             let text = format!("'{new}' is already in the archive as '{old}'");
             assert_refused(&archive, &[top], &text);
         }
@@ -375,6 +377,63 @@ fn a_name_in_another_case_or_unicode_form_is_refused() {
         let other = Fixture::new();
         other.write("tree/Sub/z", "new");
         add(&archive, &[other.path("tree")]).unwrap();
+    }
+}
+
+/// Two folders become one on such disks, and nothing is lost. The new entries keep their own names.
+#[test]
+fn a_folder_in_another_case_or_unicode_form_is_added() {
+    for format in BOTH {
+        let fx = Fixture::new();
+        fx.write("tree/Sub/old", "old");
+        fx.write("tree/Cafe\u{301}/old", "old");
+        let mut archives = vec![fx.create(format, None, None)];
+        if format == ArchiveFormat::Zip {
+            // Here the folders are only parts of the paths.
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            for name in ["tree/Sub/old", "tree/Cafe\u{301}/old"] {
+                zip.start_file(name, SimpleFileOptions::default()).unwrap();
+                zip.write_all(b"old").unwrap();
+            }
+            let bytes = zip.finish().unwrap().into_inner();
+            archives.push(fx.write("parts/a.zip", bytes));
+        }
+        for archive in archives {
+            let other = Fixture::new();
+            other.write("tree/sub/new", "new 1");
+            other.write("tree/Caf\u{e9}/new", "new 2");
+            add(&archive, &[other.path("tree")]).unwrap();
+            let other = Fixture::new();
+            other.write("TREE/SUB/top", "new 3");
+            add(&archive, &[other.path("TREE")]).unwrap();
+
+            let entries = list_archive(&archive, None).unwrap().entries;
+            let names: Vec<_> = entries
+                .iter()
+                .map(|e| e.path.trim_end_matches('/'))
+                .collect();
+            for name in ["tree/sub", "tree/Caf\u{e9}", "TREE", "TREE/SUB"] {
+                assert!(names.contains(&name), "{name:?}: {names:?}");
+            }
+            let (out, summary) = other.extract_with_summary(&archive);
+            assert!(summary.skipped.is_empty(), "{:?}", summary.skipped);
+            for (name, data) in [
+                ("tree/Sub/old", "old"),
+                ("tree/Cafe\u{301}/old", "old"),
+                ("tree/sub/new", "new 1"),
+                ("tree/Caf\u{e9}/new", "new 2"),
+                ("TREE/SUB/top", "new 3"),
+            ] {
+                assert!(names.contains(&name), "{name:?}: {names:?}");
+                assert_eq!(fs::read_to_string(out.join(name)).unwrap(), data);
+            }
+            // Whether this disk takes such names for the same.
+            if other.path("tree").exists() {
+                assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+                assert_eq!(fs::read_dir(out.join("tree")).unwrap().count(), 2);
+                assert_eq!(fs::read_dir(out.join("tree/Sub")).unwrap().count(), 3);
+            }
+        }
     }
 }
 
