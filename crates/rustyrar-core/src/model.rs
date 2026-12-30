@@ -264,7 +264,7 @@ pub struct ArchiveListing {
     pub folder_count: usize,
     pub has_encrypted_entries: bool,
     /// How the names without a UTF-8 mark were read. `None` when there are no such names.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_encoding: Option<NameEncoding>,
     pub entries: Vec<ArchiveEntry>,
     /// The paths of entries that are not in `entries`, because they lead outside of the destination.
@@ -415,8 +415,12 @@ pub struct OperationSummary {
     #[serde(default)]
     pub skipped: Vec<SkippedEntry>,
     /// Extracted files that could not get the "downloaded from the internet" mark of the archive.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub unmarked_files: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Result of extracting one entry.

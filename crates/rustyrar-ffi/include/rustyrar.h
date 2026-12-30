@@ -146,6 +146,8 @@
  *   and sums. As long as there is one, `extract`, `extract_entry` and `test` refuse the archive with
  *   `unsafe_path`. There are at most 1000 paths, and one of more than 1024 bytes has "…" instead of
  *   its middle. `unsafeEntryCount` is the number of all.
+ *   `nameEncoding` is there only for a ZIP with names that are not marked as UTF-8. It is the encoding
+ *   that was detected from them, such as "shift-jis".
  *   `zipBombRatio` is there only if the archive unpacks to so much more than its size that the user
  *   should be warned. Entries with an unknown size do not count, but a ZST can state a size that could
  *   not be confirmed, and that one does.
@@ -171,6 +173,8 @@
  *   second one. That is no `already_exists`.
  *   Permissions from the archive are limited by the umask of the process.
  *   If any volume has the mark of a download (com.apple.quarantine), all that is extracted gets it.
+ *   `unmarkedFiles` is there only if some files could not get it, and is their number. `skipped` has
+ *   a note about it then.
  *   In the reply, `skipped` has everything that was left out or altered. It also has notes about the
  *   whole archive, with the name of the archive as `path`, see `test`. If a RAR 5 ends too early,
  *   what is there is extracted, and `skipped` has the name of the archive with that reason. But if
