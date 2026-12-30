@@ -115,13 +115,13 @@ is proprietary. The whole licence is below, under "UnRAR".
 | [hmac 0.13.0](https://github.com/RustCrypto/MACs) | MIT OR Apache-2.0 | MIT | Mac app, command-line tool, Explorer extension, Windows app |
 | [hybrid-array 0.4.16](https://github.com/RustCrypto/hybrid-array) | MIT OR Apache-2.0 | MIT | Mac app, command-line tool, Explorer extension, Windows app |
 | [iana-time-zone 0.1.65](https://github.com/strawlab/iana-time-zone) | MIT OR Apache-2.0 | MIT | Mac app |
-| [icu_collections 2.4.0](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Windows app |
-| [icu_locale_core 2.4.0](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Windows app |
-| [icu_normalizer 2.4.0](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Windows app |
-| [icu_normalizer_data 2.4.0](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Windows app |
+| [icu_collections 2.4.0](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Mac app, command-line tool, Explorer extension, Windows app |
+| [icu_locale_core 2.4.0](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Mac app, command-line tool, Explorer extension, Windows app |
+| [icu_normalizer 2.4.0](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Mac app, command-line tool, Explorer extension, Windows app |
+| [icu_normalizer_data 2.4.0](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Mac app, command-line tool, Explorer extension, Windows app |
 | [icu_properties 2.4.0](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Windows app |
 | [icu_properties_data 2.4.0](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Windows app |
-| [icu_provider 2.4.0](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Windows app |
+| [icu_provider 2.4.0](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Mac app, command-line tool, Explorer extension, Windows app |
 | [idna 1.1.0](https://github.com/servo/rust-url/) | MIT OR Apache-2.0 | MIT | Windows app |
 | [idna_adapter 1.2.2](https://github.com/hsivonen/idna_adapter) | Apache-2.0 OR MIT | MIT | Windows app |
 | [image 0.25.10](https://github.com/image-rs/image) | MIT OR Apache-2.0 | MIT | Windows app |
@@ -133,7 +133,7 @@ is proprietary. The whole licence is below, under "UnRAR".
 | [libc 0.2.192](https://github.com/rust-lang/libc) | MIT OR Apache-2.0 | MIT | Mac app, command-line tool, Explorer extension, Windows app |
 | [libloading 0.8.9](https://github.com/nagisa/rust_libloading/) | ISC | ISC | Windows app |
 | libzstd-rs-sys 0.0.1-prerelease.2 | BSD-3-Clause | BSD-3-Clause | Mac app, command-line tool, Explorer extension, Windows app |
-| [litemap 0.8.3](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Windows app |
+| [litemap 0.8.3](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Mac app, command-line tool, Explorer extension, Windows app |
 | [lock_api 0.4.14](https://github.com/Amanieu/parking_lot) | MIT OR Apache-2.0 | MIT | Windows app |
 | [log 0.4.35](https://github.com/rust-lang/log) | MIT OR Apache-2.0 | MIT | Windows app |
 | [lzma-rust2 0.26.1](https://github.com/hasenbanck/lzma-rust2/) | Apache-2.0 | Apache-2.0 | Mac app, command-line tool, Explorer extension, Windows app |
@@ -157,7 +157,7 @@ is proprietary. The whole licence is below, under "UnRAR".
 | [percent-encoding 2.3.2](https://github.com/servo/rust-url/) | MIT OR Apache-2.0 | MIT | Windows app |
 | [pin-project-lite 0.2.19](https://github.com/taiki-e/pin-project-lite) | Apache-2.0 OR MIT | MIT | Windows app |
 | [png 0.18.1](https://github.com/image-rs/image-png) | MIT OR Apache-2.0 | MIT | Windows app |
-| [potential_utf 0.1.6](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Windows app |
+| [potential_utf 0.1.6](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Mac app, command-line tool, Explorer extension, Windows app |
 | [powerfmt 0.2.1](https://github.com/jhpratt/powerfmt) | MIT OR Apache-2.0 | MIT | Mac app, command-line tool, Explorer extension, Windows app |
 | [ppmd-rust 1.6.0](https://github.com/hasenbanck/ppmd-rust) | CC0-1.0 OR MIT-0 | MIT-0 | Mac app, command-line tool, Explorer extension, Windows app |
 | [pxfm 0.2.3](https://github.com/awxkee/pxfm) | BSD-3-Clause OR Apache-2.0 | BSD-3-Clause | Windows app |
@@ -184,9 +184,9 @@ is proprietary. The whole licence is below, under "UnRAR".
 | [sha2 0.11.3](https://github.com/RustCrypto/hashes) | MIT OR Apache-2.0 | MIT | Mac app, command-line tool, Explorer extension, Windows app |
 | [simd-adler32 0.3.10](https://github.com/mcountryman/simd-adler32) | MIT | MIT | Mac app, command-line tool, Explorer extension, Windows app |
 | [simdutf8 0.1.5](https://github.com/rusticstuff/simdutf8) | MIT OR Apache-2.0 | MIT | Mac app, command-line tool, Explorer extension, Windows app |
-| [smallvec 1.16.7](https://github.com/smallvec/smallvec) | MIT OR Apache-2.0 | MIT | Windows app |
+| [smallvec 1.16.7](https://github.com/smallvec/smallvec) | MIT OR Apache-2.0 | MIT | Mac app, command-line tool, Explorer extension, Windows app |
 | [smol_str 0.2.2](https://github.com/rust-analyzer/smol_str) | MIT OR Apache-2.0 | MIT | Windows app |
-| [stable_deref_trait 1.2.1](https://github.com/storyyeller/stable_deref_trait) | MIT OR Apache-2.0 | MIT | Windows app |
+| [stable_deref_trait 1.2.1](https://github.com/storyyeller/stable_deref_trait) | MIT OR Apache-2.0 | MIT | Mac app, command-line tool, Explorer extension, Windows app |
 | [static_assertions 1.1.0](https://github.com/nvzqz/static-assertions-rs) | MIT OR Apache-2.0 | MIT | Windows app |
 | [strsim 0.11.1](https://github.com/rapidfuzz/strsim-rs) | MIT | MIT | command-line tool |
 | [subtle 2.6.1](https://github.com/dalek-cryptography/subtle) | BSD-3-Clause | BSD-3-Clause | Windows app |
@@ -196,7 +196,7 @@ is proprietary. The whole licence is below, under "UnRAR".
 | [thiserror 2.0.23](https://github.com/dtolnay/thiserror) | MIT OR Apache-2.0 | MIT | Windows app |
 | [time 0.3.55](https://github.com/time-rs/time) | MIT OR Apache-2.0 | MIT | Mac app, command-line tool, Explorer extension, Windows app |
 | [time-core 0.1.9](https://github.com/time-rs/time) | MIT OR Apache-2.0 | MIT | Mac app, command-line tool, Explorer extension, Windows app |
-| [tinystr 0.8.5](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Windows app |
+| [tinystr 0.8.5](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Mac app, command-line tool, Explorer extension, Windows app |
 | [tracing 0.1.45](https://github.com/tokio-rs/tracing) | MIT | MIT | Windows app |
 | [tracing-core 0.1.37](https://github.com/tokio-rs/tracing) | MIT | MIT | Windows app |
 | [ttf-parser 0.25.1](https://github.com/harfbuzz/ttf-parser) | MIT OR Apache-2.0 | MIT | Windows app |
@@ -208,9 +208,9 @@ is proprietary. The whole licence is below, under "UnRAR".
 | [untrusted 0.9.0](https://github.com/briansmith/untrusted) | ISC | ISC | Windows app |
 | [ureq 2.12.1](https://github.com/algesten/ureq) | MIT OR Apache-2.0 | MIT | Windows app |
 | [url 2.5.9](https://github.com/servo/rust-url) | MIT OR Apache-2.0 | MIT | Windows app |
-| [utf8_iter 1.1.0](https://github.com/hsivonen/utf8_iter) | Apache-2.0 OR MIT | MIT | Windows app |
+| [utf8_iter 1.1.0](https://github.com/hsivonen/utf8_iter) | Apache-2.0 OR MIT | MIT | Mac app, command-line tool, Explorer extension, Windows app |
 | [utf8parse 0.2.2](https://github.com/alacritty/vte) | Apache-2.0 OR MIT | MIT | command-line tool |
-| [utf_types 1.0.0](https://github.com/hsivonen/utf_types) | Apache-2.0 OR MIT | MIT | Windows app |
+| [utf_types 1.0.0](https://github.com/hsivonen/utf_types) | Apache-2.0 OR MIT | MIT | Mac app, command-line tool, Explorer extension, Windows app |
 | [walkdir 2.5.1](https://github.com/BurntSushi/walkdir) | Unlicense OR MIT | MIT | Mac app, command-line tool, Explorer extension, Windows app |
 | [web-time 1.1.0](https://github.com/daxpedda/web-time) | MIT OR Apache-2.0 | MIT | Windows app |
 | [webbrowser 1.2.8](https://github.com/amodm/webbrowser-rs) | MIT OR Apache-2.0 | MIT | Windows app |
@@ -230,14 +230,14 @@ is proprietary. The whole licence is below, under "UnRAR".
 | [windows_x86_64_msvc 0.52.6](https://github.com/microsoft/windows-rs) | MIT OR Apache-2.0 | MIT | command-line tool, Explorer extension, Windows app |
 | [winit 0.30.13](https://github.com/rust-windowing/winit) | Apache-2.0 | Apache-2.0 | Windows app |
 | [winreg 0.55.0](https://github.com/gentoo90/winreg-rs) | MIT | MIT | Windows app |
-| [writeable 0.6.4](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Windows app |
+| [writeable 0.6.4](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Mac app, command-line tool, Explorer extension, Windows app |
 | [xattr 1.7.0](https://github.com/Stebalien/xattr) | MIT OR Apache-2.0 | MIT | Mac app |
-| [yoke 0.8.4](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Windows app |
+| [yoke 0.8.4](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Mac app, command-line tool, Explorer extension, Windows app |
 | [zerocopy 0.8.66](https://github.com/google/zerocopy) | BSD-2-Clause OR Apache-2.0 OR MIT | MIT | Windows app |
-| [zerofrom 0.1.8](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Windows app |
+| [zerofrom 0.1.8](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Mac app, command-line tool, Explorer extension, Windows app |
 | [zeroize 1.9.2](https://github.com/RustCrypto/utils) | Apache-2.0 OR MIT | MIT | Mac app, command-line tool, Explorer extension, Windows app |
-| [zerotrie 0.2.5](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Windows app |
-| [zerovec 0.11.9](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Windows app |
+| [zerotrie 0.2.5](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Mac app, command-line tool, Explorer extension, Windows app |
+| [zerovec 0.11.9](https://github.com/unicode-org/icu4x) | Unicode-3.0 | Unicode-3.0 | Mac app, command-line tool, Explorer extension, Windows app |
 | [zip 9.10.0](https://github.com/zip-rs/zip2) | MIT | MIT | Mac app, command-line tool, Explorer extension |
 | [zip 9.10.1](https://github.com/zip-rs/zip2) | MIT | MIT | Windows app |
 | [zlib-rs 0.6.10](https://github.com/trifectatechfoundation/zlib-rs) | Zlib | Zlib | Mac app, command-line tool, Explorer extension, Windows app |

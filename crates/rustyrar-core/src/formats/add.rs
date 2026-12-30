@@ -5,16 +5,19 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use icu_normalizer::DecomposingNormalizerBorrowed;
+
 use crate::RustyRarError;
 use crate::download_mark;
-use crate::formats::{Inputs, collect_input_items, report};
+use crate::formats::{InputItem, Inputs, collect_input_items, report};
 use crate::progress::ProgressTracker;
 use crate::security::normalize_archive_entry_path;
 use crate::volume::{ArchiveSink, Unchanged};
 
 /// The new entries for the archive at `path`, which has the entries `old`, given as name and whether
 /// it is a folder. A name that is there already is an error, as one of the two would be lost when the
-/// archive is extracted. Only a folder joins the one that is there.
+/// archive is extracted. That is so on many disks if they differ only in case or Unicode form, too.
+/// Only a folder joins the one that is there, if its name is exactly the same.
 pub(super) fn new_items<'a>(
     path: &Path,
     inputs: &[PathBuf],
@@ -81,12 +84,55 @@ pub(super) fn new_items<'a>(
             "'{name}' is already in the archive, and nothing was added"
         )));
     }
+    if let Some((new, old)) = like_an_old_one(&found.items, &names) {
+        return Err(RustyRarError::InvalidInput(format!(
+            "'{new}' is already in the archive as '{old}', and nothing was added: names that differ \
+             only in upper and lower case, or in how accents are stored, are the same on many disks"
+        )));
+    }
     if found.items.is_empty() {
         return Err(RustyRarError::InvalidInput(
             "there is nothing to add: the archive has these folders already".to_owned(),
         ));
     }
     Ok(found)
+}
+
+/// The first new item whose name is not in the archive, but one that many disks take for the same.
+fn like_an_old_one<'a>(
+    items: &'a [InputItem],
+    old: &'a HashMap<String, Known>,
+) -> Option<(&'a str, &'a str)> {
+    let mut new = HashMap::new();
+    for (i, item) in items.iter().enumerate() {
+        if !old.contains_key(&item.archive_path) {
+            new.entry(folded(&item.archive_path)).or_insert(i);
+        }
+    }
+    let alike = old
+        .keys()
+        .filter_map(|name| Some((*new.get(&folded(name))?, name)));
+    let (i, name) = alike.min()?;
+    Some((&items[i].archive_path, name))
+}
+
+/// Equal for names that differ only in case or Unicode form. Like on a disk, each letter stays one, so
+/// `ß` is not `ss`.
+fn folded(name: &str) -> String {
+    fn only(mut letters: impl Iterator<Item = char>) -> Option<char> {
+        letters.next().filter(|_| letters.next().is_none())
+    }
+    // Some letters have two small forms, but only one capital, like the Greek sigma. The `ı` without a
+    // dot has that of `i`, but is another letter.
+    let fold = |letter: char| {
+        if letter == 'ı' {
+            return letter;
+        }
+        let capital = only(letter.to_uppercase()).unwrap_or(letter);
+        only(capital.to_lowercase()).unwrap_or(capital)
+    };
+    let nfd = DecomposingNormalizerBorrowed::new_nfd();
+    nfd.normalize(name).chars().map(fold).collect()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -137,4 +183,32 @@ pub(super) fn pass_on_mark(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::folded;
+
+    #[test]
+    fn names_are_folded_like_on_a_disk() {
+        for (a, b) in [
+            ("a/B.txt", "A/b.TXT"),
+            ("\u{e9}", "E\u{301}"),
+            // Two marks in another order, a letter of Korean, and the sign for Kelvin.
+            ("a\u{323}\u{307}", "A\u{307}\u{323}"),
+            ("\u{ac00}", "\u{1100}\u{1161}"),
+            ("k", "\u{212a}"),
+            ("\u{3c3}\u{3c2}", "\u{3a3}\u{3a3}"),
+        ] {
+            assert_eq!(folded(a), folded(b), "{a} {b}");
+        }
+        for (a, b) in [
+            ("e", "\u{e9}"),
+            ("ss", "\u{df}"),
+            ("i", "\u{131}"),
+            ("a", "\u{ff41}"),
+        ] {
+            assert_ne!(folded(a), folded(b), "{a} {b}");
+        }
+    }
 }

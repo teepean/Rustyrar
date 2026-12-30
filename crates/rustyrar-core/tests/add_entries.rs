@@ -330,6 +330,52 @@ fn a_name_that_is_taken_is_refused() {
     }
 }
 
+/// On many disks, such names lead to the same file, so one of the two would be numbered or lost when
+/// the archive is extracted.
+#[test]
+fn a_name_in_another_case_or_unicode_form_is_refused() {
+    for format in BOTH {
+        let fx = Fixture::new();
+        // The accent is a letter of its own here.
+        fx.write("tree/Cafe\u{301}.txt", "old");
+        fx.write("tree/\u{3a3}\u{391}\u{3a3}", "old");
+        fx.write("tree/Sub/x", "old");
+        let archive = fx.create(format, None, None);
+        for (name, old) in [
+            ("tree/CAFE\u{301}.txt", "tree/Cafe\u{301}.txt"),
+            ("tree/Caf\u{e9}.txt", "tree/Cafe\u{301}.txt"),
+            ("tree/CAF\u{c9}.TXT", "tree/Cafe\u{301}.txt"),
+            ("tree/\u{3c3}\u{3b1}\u{3c2}", "tree/\u{3a3}\u{391}\u{3a3}"),
+            ("tree/Sub/X", "tree/Sub/x"),
+            // A folder too, and one that is only a part of a path.
+            ("tree/sub/new", "tree/Sub"),
+            ("TREE/new", "tree"),
+        ] {
+            let other = Fixture::new();
+            other.write(name, "new");
+            let top = other.path(name.split('/').next().unwrap());
+            let new = if old.contains("Sub") && name.starts_with("tree/sub") {
+                "tree/sub"
+            } else if old == "tree" {
+                "TREE"
+            } else {
+                name
+            };
+            let text = format!("'{new}' is already in the archive as '{old}'");
+            assert_refused(&archive, &[top], &text);
+        }
+        // Without its accent it is another name.
+        let other = Fixture::new();
+        other.write("tree/Cafe.txt", "new");
+        other.write("tree/Sub/y", "new");
+        add(&archive, &[other.path("tree")]).unwrap();
+        // And if both are there already, a folder still joins its own.
+        let other = Fixture::new();
+        other.write("tree/Sub/z", "new");
+        add(&archive, &[other.path("tree")]).unwrap();
+    }
+}
+
 #[test]
 fn what_cannot_be_kept_is_refused() {
     for format in BOTH {
