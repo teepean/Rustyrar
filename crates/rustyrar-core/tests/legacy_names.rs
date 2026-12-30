@@ -213,10 +213,11 @@ fn a_file_that_is_there_is_asked_about_by_its_decoded_name() {
 fn a_chosen_encoding_is_used_for_chosen_entries() {
     let tmp = TempDir::new().unwrap();
     let archive = tmp.path().join("a.zip");
-    let (one, two) = (format!("{LONG}1.txt"), format!("{LONG}2.txt"));
+    // Without 會: its second byte is a `|`, which no file name on Windows can have.
+    let (one, two) = ("紀錄報價單1.txt", "紀錄報價單2.txt");
     legacy_zip(
         &archive,
-        &[(&one, Entry::File("1")), (&two, Entry::File("2"))],
+        &[(one, Entry::File("1")), (two, Entry::File("2"))],
     );
     let listing = list_archive_with(&archive, None, NameEncoding::Cp437).unwrap();
     let garbled = listing.entries[1].path.clone();
