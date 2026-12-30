@@ -95,6 +95,12 @@ pub fn palette(dark: bool) -> Palette {
 const SYSTEM_BACKDROP_TYPE: u32 = 38;
 #[cfg(windows)]
 const NO_BACKDROP: i32 = 1;
+/// Colour of the 1 px frame that Windows draws around a window.
+#[cfg(windows)]
+const BORDER_COLOR: u32 = 34;
+/// Tells Windows to draw no window frame.
+#[cfg(windows)]
+const COLOR_NONE: i32 = -2;
 
 /// Mica backdrop of a window (Windows 11 22H2 or later).
 #[cfg(windows)]
@@ -112,7 +118,11 @@ impl Backdrop {
             Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
             _ => 0,
         };
+        install_frame_handler(hwnd);
         let mut backdrop = Self::apply(hwnd, dark);
+        // Windows draws a pale frame around the window after a file or folder
+        // dialog opens and closes. The app draws its own edge, so that frame is off.
+        backdrop.set(BORDER_COLOR, COLOR_NONE);
         // Lets the plain background be checked on Windows 11 too.
         if std::env::var_os("RUSTYRAR_NO_MICA").is_some() {
             backdrop.set(SYSTEM_BACKDROP_TYPE, NO_BACKDROP);
@@ -129,6 +139,7 @@ impl Backdrop {
         let mut backdrop = Self { hwnd, active: false };
         backdrop.set_dark(dark);
         backdrop.set(CORNER_PREFERENCE, ROUND);
+        backdrop.set(BORDER_COLOR, COLOR_NONE);
         backdrop.active = backdrop.set(SYSTEM_BACKDROP_TYPE, MICA);
         backdrop
     }
@@ -177,6 +188,7 @@ impl Backdrop {
         {
             return Self { hwnd, active };
         }
+        install_frame_handler(hwnd);
         // SAFETY: both windows belong to this process.
         unsafe { SetWindowLongPtrW(hwnd, OWNER, self.hwnd) };
         let child = if self.active {
@@ -274,6 +286,48 @@ struct MonitorInfo {
     rc_monitor: WinRect,
     rc_work: WinRect,
     dw_flags: u32,
+}
+
+/// Windows can paint a classic caption during activation, before egui draws its next frame.
+#[cfg(windows)]
+fn install_frame_handler(hwnd: isize) {
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        UI::{
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::{IsIconic, WM_NCACTIVATE, WM_NCDESTROY},
+        },
+    };
+
+    unsafe extern "system" fn frame_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        // SAFETY: comctl32 supplies the live window and subclass ID on its UI thread.
+        unsafe {
+            if msg == WM_NCDESTROY {
+                RemoveWindowSubclass(hwnd, Some(frame_proc), id);
+            }
+            // winit needs WM_NCACTIVATE for focus. -1 tells DefWindowProc to skip
+            // only the non-client repaint. Leave minimized windows to Windows.
+            let lparam = if msg == WM_NCACTIVATE && IsIconic(hwnd) == 0 {
+                -1
+            } else {
+                lparam
+            };
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+    }
+
+    if hwnd != 0 {
+        // SAFETY: called on the window's UI thread. Reusing the same callback and
+        // ID updates the existing subclass if the theme changes.
+        unsafe { SetWindowSubclass(hwnd as HWND, Some(frame_proc), 1, 0) };
+    }
 }
 
 /// Removes the caption and border so the drawn surface and the pointer share
@@ -521,13 +575,16 @@ pub const SUBTLE_PAD: f32 = 11.0;
 pub fn named_button(
     ui: &mut Ui,
     p: &Palette,
-    label: &str,
+    label: impl AsRef<str>,
     glyph: Option<Icon>,
     kind: Kind,
     enabled: bool,
     width: f32,
-    name: &str,
+    name: impl AsRef<str>,
 ) -> Response {
+    let name = name.as_ref();
+    let label = crate::rtl::display(label.as_ref());
+    let label = label.as_ref();
     let font = if kind == Kind::Primary {
         semibold(14.0)
     } else {
@@ -581,13 +638,14 @@ pub fn named_button(
 pub fn button(
     ui: &mut Ui,
     p: &Palette,
-    label: &str,
+    label: impl AsRef<str>,
     glyph: Option<Icon>,
     kind: Kind,
     enabled: bool,
     width: f32,
 ) -> Response {
-    named_button(ui, p, label, glyph, kind, enabled, width, label)
+    let text = crate::rtl::display(label.as_ref()).into_owned();
+    named_button(ui, p, text.as_str(), glyph, kind, enabled, width, label.as_ref())
 }
 
 /// Area that moves the window. Call it before the controls that go on top of it.
@@ -607,7 +665,7 @@ fn toggle_maximized(ctx: &egui::Context) {
 
 /// Buttons of each kind of window, from right to left.
 pub const MAIN_CAPTION: &[&str] = &["Close", "Maximize", "Minimize"];
-pub const QUICK_CAPTION: &[&str] = &["Close", "Minimize"];
+pub const QUICK_CAPTION: &[&str] = &["Close", "Maximize", "Minimize"];
 const DIALOG_CAPTION: &[&str] = &["Close"];
 
 /// Minimize, maximize and close, drawn on the window itself.
@@ -731,9 +789,17 @@ fn text_top(ui: &Ui, font: &FontId, center: f32) -> f32 {
 }
 
 /// Single line of text, cut with an ellipsis if it does not fit. Returns the width used.
-pub fn text_in(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32, align: Align2) -> f32 {
+pub fn text_in(
+    ui: &Ui,
+    rect: Rect,
+    text: impl AsRef<str>,
+    font: FontId,
+    color: Color32,
+    align: Align2,
+) -> f32 {
+    let text = crate::rtl::display(text.as_ref());
     let line_font = font.clone();
-    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    let mut job = egui::text::LayoutJob::simple_singleline(text.into_owned(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
     let galley = ui.painter().layout_job(job);
     let mut pos = align.align_size_within_rect(galley.size(), rect).min;
@@ -762,7 +828,14 @@ pub fn dialog(
 ) -> bool {
     let height_id = Id::new(("dialog_height", id));
     let pos_id = Id::new(("dialog_pos", id));
-    let height = ctx.data(|d| d.get_temp::<f32>(height_id)).unwrap_or(initial.y);
+    // Never taller than the monitor, or the footer buttons fall off the screen.
+    let monitor = ctx.input(|i| i.viewport().monitor_size);
+    let max_h = monitor.map(|m| m.y - 48.0).unwrap_or(f32::INFINITY);
+    let height = ctx
+        .data(|d| d.get_temp::<f32>(height_id))
+        .unwrap_or(initial.y)
+        .min(max_h)
+        .max(initial.y.min(max_h));
     let size = vec2(initial.x, height);
     let mut builder = egui::ViewportBuilder::default()
         .with_title(title)
@@ -773,14 +846,25 @@ pub fn dialog(
         .with_maximize_button(false)
         .with_minimize_button(false);
     // It opens centred on the program and then stays where the user leaves it.
+    // The position is clamped to the monitor, or the dialog can open partly off-screen.
+    let clamp = |p: Pos2| -> Pos2 {
+        match monitor {
+            Some(m) => Pos2::new(
+                p.x.clamp(0.0, (m.x - size.x).max(0.0)),
+                p.y.clamp(0.0, (m.y - size.y).max(0.0)),
+            ),
+            None => p,
+        }
+    };
     let pos = ctx.data(|d| d.get_temp::<Pos2>(pos_id)).or_else(|| {
         let outer = ctx.input(|i| i.viewport().outer_rect)?;
         let pos = outer.center() - size / 2.0;
+        let pos = clamp(pos);
         ctx.data_mut(|d| d.insert_temp(pos_id, pos));
         Some(pos)
     });
     if let Some(pos) = pos {
-        builder = builder.with_position(pos);
+        builder = builder.with_position(clamp(pos));
     }
 
     let mut open = true;
@@ -807,11 +891,32 @@ pub fn dialog(
                     text_in(ui, text, title, FontId::proportional(12.0), p.sub, Align2::LEFT_CENTER);
                     caption_buttons(ui, p, lang, DIALOG_CAPTION);
                 }
-                // The panel itself always fills the window, so only the content is measured.
-                let used = ui.scope(|ui| content(ui)).response.rect.bottom().ceil();
-                if (used - height).abs() > 0.5 {
-                    ctx.data_mut(|d| d.insert_temp(height_id, used));
-                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                // When the window hit the monitor cap, the content may be taller than it, so scroll.
+                let clipped = height >= max_h;
+                let mut min_rect = egui::Rect::NOTHING;
+                let mut draw = |ui: &mut Ui| {
+                    content(ui);
+                    min_rect = ui.min_rect();
+                };
+                if clipped {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, &mut draw);
+                } else {
+                    ui.scope(&mut draw);
+                }
+                if !clipped {
+                    let used = min_rect.bottom().ceil().min(max_h);
+                    if (used - height).abs() > 0.5 {
+                        ctx.data_mut(|d| d.insert_temp(height_id, used));
+                        ctx.request_repaint();
+                    }
+                    // A grown window needs another frame, or the new area stays black.
+                    let seen_id = Id::new(("dialog_seen_height", id));
+                    let seen = ctx.data(|d| d.get_temp::<f32>(seen_id));
+                    let now = ctx.screen_rect().height();
+                    if seen != Some(now) {
+                        ctx.data_mut(|d| d.insert_temp(seen_id, now));
+                        ctx.request_repaint();
+                    }
                 }
             });
         outline(ctx, p, backdrop);
@@ -877,7 +982,7 @@ pub fn segmented<T: Copy + PartialEq>(
         } else {
             (FontId::proportional(13.0), p.text)
         };
-        text_in(ui, cell, label, font, color, Align2::CENTER_CENTER);
+        text_in(ui, cell, *label, font, color, Align2::CENTER_CENTER);
     }
 }
 
@@ -954,4 +1059,71 @@ pub fn text_field(
         ui.painter().rect_filled(line, Rounding::same(1.0), ACCENT);
     }
     resp
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn frame_handler_forwards_focus_and_clicks_without_caption_repaint() {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        UI::{
+            Shell::{DefSubclassProc, SetWindowSubclass},
+            WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, HWND_MESSAGE, SendMessageW, WM_LBUTTONDOWN,
+                WM_LBUTTONUP, WM_NCACTIVATE,
+            },
+        },
+    };
+
+    // Use distinct replies so returning TRUE, FALSE or wParam without forwarding fails.
+    const ACTIVATED: LRESULT = 0xA1;
+    const DEACTIVATED: LRESULT = 0xA0;
+
+    // Stand in for winit and report the parameters that reach its window procedure.
+    unsafe extern "system" fn observe(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        match (msg, wparam, lparam) {
+            (WM_NCACTIVATE, 1, -1) => ACTIVATED,
+            (WM_NCACTIVATE, 0, -1) => DEACTIVATED,
+            (WM_NCACTIVATE, _, _) => -1,
+            (WM_LBUTTONDOWN, 1, _) | (WM_LBUTTONUP, 0, _) => lparam,
+            // SAFETY: forward all other messages unchanged down the subclass chain.
+            _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    // SAFETY: this thread creates, uses and destroys a private message-only window.
+    unsafe {
+        let hwnd = CreateWindowExW(
+            0,
+            windows_sys::w!("STATIC"),
+            null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            null_mut(),
+            null_mut(),
+            null(),
+        );
+        assert!(!hwnd.is_null());
+        assert_ne!(SetWindowSubclass(hwnd, Some(observe), 1, 0), 0);
+        install_frame_handler(hwnd as isize);
+        let active = SendMessageW(hwnd, WM_NCACTIVATE, 1, 0);
+        let inactive = SendMessageW(hwnd, WM_NCACTIVATE, 0, 0);
+        let down = SendMessageW(hwnd, WM_LBUTTONDOWN, 1, 0x0020_0010);
+        let up = SendMessageW(hwnd, WM_LBUTTONUP, 0, 0x0020_0011);
+        DestroyWindow(hwnd);
+        assert_eq!((active, inactive), (ACTIVATED, DEACTIVATED));
+        assert_eq!((down, up), (0x0020_0010, 0x0020_0011));
+    }
 }

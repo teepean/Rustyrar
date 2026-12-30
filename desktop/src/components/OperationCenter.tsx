@@ -11,7 +11,7 @@ import type { JobFinishedPayload, ProgressEvent } from "@/types/archive";
 gsap.registerPlugin(useGSAP);
 
 export interface ActiveJobMeta {
-  operation: "extract" | "create" | "test";
+  operation: "extract" | "create" | "add" | "test";
   sourcePath: string;
   destinationLabel?: string;
 }
@@ -79,16 +79,20 @@ export function OperationCenter({
   const windowTitle =
     op === "create"
       ? `Creating ${targetName}`
-      : op === "test"
-        ? `Testing ${targetName}`
-        : `Extracting from ${targetName}`;
+      : op === "add"
+        ? `Adding to ${targetName}`
+        : op === "test"
+          ? `Testing ${targetName}`
+          : `Extracting from ${targetName}`;
   const actionVerb = progress?.paused
     ? "paused"
     : op === "create"
       ? "compressing"
-      : op === "test"
-        ? "testing"
-        : "extracting";
+      : op === "add"
+        ? "adding"
+        : op === "test"
+          ? "testing"
+          : "extracting";
 
   const pct = Math.min(100, Math.max(0, Math.round(progress?.percent ?? 0)));
   const isPaused = Boolean(progress?.paused);

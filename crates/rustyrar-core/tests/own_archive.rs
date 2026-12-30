@@ -53,6 +53,7 @@ fn extract(
         password: None,
         selected_entries: Vec::new(),
         overwrite: true,
+        name_encoding: Default::default(),
     };
     let (tracker, cancel) = (ProgressTracker::noop("extract"), CancelToken::new());
     extract_archive_checked(&opts, 2, &tracker, &cancel, ask, check).unwrap()

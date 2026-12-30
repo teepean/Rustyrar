@@ -157,6 +157,56 @@ pub enum LinkKind {
     Hard,
 }
 
+/// Encoding of ZIP entry names that are not marked as UTF-8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NameEncoding {
+    /// Detected from the names.
+    #[default]
+    Auto,
+    Utf8,
+    /// Big5 with the Hong Kong characters (HKSCS).
+    Big5,
+    /// Big5 with the characters of Unicode-At-On (Unicode 補完計畫), which many computers in Taiwan
+    /// used for Japanese and Simplified Chinese names. It gives other characters to codes that
+    /// HKSCS uses too, so the bytes do not tell which of the two is right.
+    Big5Uao,
+    Gbk,
+    ShiftJis,
+    EucKr,
+    Cp866,
+    Cp437,
+}
+
+impl NameEncoding {
+    pub const ALL: [NameEncoding; 9] = [
+        Self::Auto,
+        Self::Utf8,
+        Self::Big5,
+        Self::Big5Uao,
+        Self::Gbk,
+        Self::ShiftJis,
+        Self::EucKr,
+        Self::Cp866,
+        Self::Cp437,
+    ];
+
+    /// Short name for menus and messages.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatic",
+            Self::Utf8 => "UTF-8",
+            Self::Big5 => "Big5",
+            Self::Big5Uao => "Big5-UAO",
+            Self::Gbk => "GBK",
+            Self::ShiftJis => "Shift_JIS",
+            Self::EucKr => "EUC-KR",
+            Self::Cp866 => "CP866",
+            Self::Cp437 => "CP437",
+        }
+    }
+}
+
 /// Single entry inside an archive.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -213,6 +263,9 @@ pub struct ArchiveListing {
     pub entry_count: usize,
     pub folder_count: usize,
     pub has_encrypted_entries: bool,
+    /// How the names without a UTF-8 mark were read. `None` when there are no such names.
+    #[serde(default)]
+    pub name_encoding: Option<NameEncoding>,
     pub entries: Vec<ArchiveEntry>,
     /// The paths of entries that are not in `entries`, because they lead outside of the destination.
     /// Extracting the archive is refused because of them. They are as the archive has them, but only
@@ -301,6 +354,9 @@ pub struct ExtractOptions {
     /// Optional subset of normalized archive entry paths; empty means extract all.
     pub selected_entries: Vec<String>,
     pub overwrite: bool,
+    /// Must be the one the archive was listed with, or the selected entries are not found.
+    #[serde(default)]
+    pub name_encoding: NameEncoding,
 }
 
 /// What to do with an entry whose target already exists.
@@ -358,6 +414,9 @@ pub struct OperationSummary {
     /// Entries that were skipped or altered.
     #[serde(default)]
     pub skipped: Vec<SkippedEntry>,
+    /// Extracted files that could not get the "downloaded from the internet" mark of the archive.
+    #[serde(default)]
+    pub unmarked_files: u64,
 }
 
 /// Result of extracting one entry.

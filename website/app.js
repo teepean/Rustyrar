@@ -1,7 +1,7 @@
 const INSTALL_TABS = {
   installer: {
-    cmd: 'iwr "https://github.com/Sujalx77/Rustyrar/releases/latest/download/RustyRAR-v0.3.1-windows-x64-setup.exe" -OutFile RustyRAR-Setup.exe; .\\RustyRAR-Setup.exe',
-    hint: 'Or download <a id="direct-installer" href="https://github.com/Sujalx77/Rustyrar/releases/latest/download/RustyRAR-v0.3.1-windows-x64-setup.exe">RustyRAR-v0.3.1-windows-x64-setup.exe</a> directly (8.3 MB, no admin needed) · <a href="https://github.com/Sujalx77/Rustyrar/releases/latest/download/SHA256SUMS.txt">SHA-256</a>',
+    cmd: 'iwr "https://github.com/Sujalx77/Rustyrar/releases/latest/download/RustyRAR-windows-x64-setup.exe" -OutFile RustyRAR-Setup.exe; .\\RustyRAR-Setup.exe',
+    hint: 'Or download <a id="direct-installer" href="https://github.com/Sujalx77/Rustyrar/releases/latest/download/RustyRAR-windows-x64-setup.exe">RustyRAR-windows-x64-setup.exe</a> directly (8.3 MB, no admin needed) · <a href="https://github.com/Sujalx77/Rustyrar/releases/latest/download/RustyRAR-macos-universal.dmg">macOS DMG</a> (10.7 MB) · <a href="https://github.com/Sujalx77/Rustyrar/releases/latest/download/SHA256SUMS.txt">SHA-256</a>',
   },
   cli: {
     cmd: 'iwr "https://github.com/Sujalx77/Rustyrar/releases/latest/download/rustyrar.exe" -OutFile rustyrar.exe; .\\rustyrar.exe --help',

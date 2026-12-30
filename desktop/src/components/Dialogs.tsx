@@ -531,6 +531,8 @@ interface SettingsDialogProps {
   onDensityChange: (density: DensityMode) => void;
   contextMenuStatus: ContextMenuStatus;
   onToggleContextMenu: (enable: boolean) => Promise<void>;
+  quickCloseDelay: number;
+  onQuickCloseDelayChange: (secs: number) => void;
   appVersion: string;
   updateInfo: UpdateInfo | null;
   checkingUpdate: boolean;
@@ -549,6 +551,8 @@ export function SettingsDialog({
   onDensityChange,
   contextMenuStatus,
   onToggleContextMenu,
+  quickCloseDelay,
+  onQuickCloseDelayChange,
   appVersion,
   updateInfo,
   checkingUpdate,
@@ -639,6 +643,44 @@ export function SettingsDialog({
               <AlertCircle className="size-4 shrink-0" />
               <span>{ctxErr}</span>
             </Alert>
+          ) : null}
+
+          <Separator className="my-1" />
+
+          <Field orientation="horizontal">
+            <div className="flex flex-col pr-4">
+              <FieldLabel>Close when done</FieldLabel>
+              <FieldDescription>
+                In standalone mode, close the window automatically after a successful operation.
+              </FieldDescription>
+            </div>
+            <Switch
+              checked={quickCloseDelay > 0}
+              onCheckedChange={(checked) => {
+                onQuickCloseDelayChange(checked ? (quickCloseDelay > 0 ? quickCloseDelay : 3) : 0);
+              }}
+              aria-label="Close when done"
+            />
+          </Field>
+          {quickCloseDelay > 0 ? (
+            <Field>
+              <FieldLabel htmlFor="settings-close-delay">Countdown delay</FieldLabel>
+              <Select
+                value={String(quickCloseDelay)}
+                onValueChange={(v) => onQuickCloseDelayChange(Number(v))}
+              >
+                <SelectTrigger id="settings-close-delay" aria-label="Countdown delay">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    <SelectItem value="1">1 s</SelectItem>
+                    <SelectItem value="3">3 s</SelectItem>
+                    <SelectItem value="5">5 s</SelectItem>
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </Field>
           ) : null}
 
           <Separator className="my-1" />

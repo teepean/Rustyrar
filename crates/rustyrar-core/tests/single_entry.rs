@@ -187,6 +187,7 @@ fn check(archive: &Path, password: Option<&str>, has_dates: bool) -> BTreeMap<St
         password: password.map(str::to_owned),
         selected_entries: Vec::new(),
         overwrite: true,
+        name_encoding: Default::default(),
     };
     let tracker = ProgressTracker::noop("extract");
     let summary = extract_archive(&opts, 0, &tracker, &CancelToken::new()).unwrap();

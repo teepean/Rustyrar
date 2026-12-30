@@ -1,0 +1,121 @@
+name: macOS Release (scheduled)
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build for (e.g. v0.3.17). Leave empty for the latest release."
+        required: false
+
+permissions:
+  contents: write
+
+# Two runs would replace the same files.
+concurrency:
+  group: macos-release
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Resolve target release tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if [ -z "$TAG" ]; then
+            TAG=$(gh release view --repo "$REPOSITORY" --json tagName -q .tagName)
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Target tag: $TAG"
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            crates/rustyrar-native -> target
+
+      - name: Resolve version
+        id: version
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Build RustyRAR.app with Finder Sync Extension (Universal)
+        run: |
+          chmod +x macos/build-app.sh
+          ./macos/build-app.sh --universal
+          # Up to version 0.3.21, the script builds an older app in another folder.
+          APP="macos/build/RustyRAR.app"
+          if [ ! -d "$APP" ]; then
+            APP="crates/rustyrar-native/target/release/RustyRAR.app"
+          fi
+          echo "APP=$APP" >> "$GITHUB_ENV"
+
+      - name: Check architectures and signature
+        run: |
+          for PROGRAM in "$APP/Contents/MacOS/"* "$APP/Contents/PlugIns/"*.appex/Contents/MacOS/*; do
+            lipo -archs "$PROGRAM"
+            lipo "$PROGRAM" -verify_arch arm64
+            lipo "$PROGRAM" -verify_arch x86_64
+          done
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+      - name: Package DMG
+        env:
+          VER: ${{ steps.version.outputs.version }}
+        run: |
+          STAGING="$(mktemp -d)"
+          cp -R "$APP" "$STAGING/RustyRAR.app"
+          ln -s /Applications "$STAGING/Applications"
+          mkdir -p "target/release"
+          hdiutil create \
+            -volname "RustyRAR" \
+            -srcfolder "$STAGING" \
+            -ov -format UDZO \
+            "target/release/RustyRAR-v${VER}-macos-universal.dmg"
+          hdiutil verify "target/release/RustyRAR-v${VER}-macos-universal.dmg"
+          rm -rf "$STAGING"
+          cp "target/release/RustyRAR-v${VER}-macos-universal.dmg" "target/release/RustyRAR-macos-universal.dmg"
+
+      - name: Attach DMG to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          VER: ${{ steps.version.outputs.version }}
+        run: |
+          gh release upload "$TAG" --repo "$REPOSITORY" \
+            "target/release/RustyRAR-v${VER}-macos-universal.dmg" \
+            "target/release/RustyRAR-macos-universal.dmg" --clobber
+
+      - name: Refresh SHA-256 list
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          rm -rf /tmp/relassets && mkdir -p /tmp/relassets
+          gh release download "$TAG" --repo "$REPOSITORY" -D /tmp/relassets
+          rm -f /tmp/relassets/SHA256SUMS.txt
+          cd /tmp/relassets
+          sha256sum * > SHA256SUMS.txt
+          gh release upload "$TAG" --repo "$REPOSITORY" SHA256SUMS.txt --clobber

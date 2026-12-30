@@ -1,12 +1,9 @@
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Command;
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use std::time::Duration;
 
 const REPO_API_LATEST: &str = "https://api.github.com/repos/Sujalx77/Rustyrar/releases/latest";
 const ALLOWED_DOWNLOAD_PREFIX: &str = "https://github.com/Sujalx77/Rustyrar/";
@@ -67,25 +64,16 @@ fn is_newer(latest: &str, current: &str) -> bool {
 
 #[cfg(windows)]
 pub fn check_for_update() -> Result<UpdateInfo, String> {
-    let ps_script = format!(
-        "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); \
-         $ProgressPreference='SilentlyContinue'; \
-         $r=Invoke-WebRequest -Uri '{REPO_API_LATEST}' -Headers @{{'User-Agent'='RustyRAR';'Accept'='application/vnd.github+json'}} -UseBasicParsing -TimeoutSec 12; \
-         [Console]::Out.Write($r.Content)"
-    );
+    let resp = ureq::get(REPO_API_LATEST)
+        .set("User-Agent", "RustyRAR")
+        .set("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(12))
+        .call()
+        .map_err(|e| format!("update check failed: {e}"))?;
 
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("failed to launch update check: {e}"))?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("update check failed: {}", stderr.trim()));
-    }
-
-    let raw = String::from_utf8_lossy(&out.stdout);
+    let raw = resp
+        .into_string()
+        .map_err(|e| format!("invalid release metadata: {e}"))?;
     let trimmed = raw.trim().trim_start_matches('\u{feff}');
     let json: serde_json::Value =
         serde_json::from_str(trimmed).map_err(|e| format!("invalid release metadata: {e}"))?;
@@ -152,21 +140,6 @@ pub fn check_for_update() -> Result<UpdateInfo, String> {
     })
 }
 
-/// Runs a PowerShell script without a window and returns its stdout.
-#[cfg(windows)]
-fn run_powershell(script: &str) -> Result<String, String> {
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("failed to start PowerShell: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(stderr.trim().to_owned());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
 /// Folder that holds a downloaded update until the user runs it. It is a normal
 /// folder on disk, not Temp: antivirus programs treat an executable in Temp that
 /// runs by itself as malware.
@@ -177,9 +150,8 @@ fn update_folder() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-/// Downloads the installer, checks its SHA-256 against the release list, and
-/// starts it with its normal window. This function does not hide the installer
-/// and does not delete it, so antivirus programs see a normal program start.
+/// Downloads the installer with a normal HTTPS request (no PowerShell), checks
+/// its SHA-256 against the published list, and starts it with its normal window.
 #[cfg(windows)]
 pub fn download_and_launch_installer(
     installer_url: &str,
@@ -208,35 +180,49 @@ pub fn download_and_launch_installer(
     // A missing or stale file from an older try must not be started.
     let _ = std::fs::remove_file(&dest);
 
-    let dest_str = dest.to_string_lossy().replace('\'', "''");
-    let url_esc = installer_url.replace('\'', "''");
-    let dl_script = format!(
-        "$ProgressPreference='SilentlyContinue'; \
-         Invoke-WebRequest -Uri '{url_esc}' -OutFile '{dest_str}' -UseBasicParsing -TimeoutSec 300"
-    );
-    run_powershell(&dl_script).map_err(|e| format!("update download failed: {e}"))?;
+    // Download the installer over HTTPS without PowerShell.
+    let resp = ureq::get(installer_url)
+        .set("User-Agent", "RustyRAR")
+        .timeout(Duration::from_secs(300))
+        .call()
+        .map_err(|e| format!("update download failed: {e}"))?;
+
+    let mut reader = resp.into_reader();
+    let mut file = std::fs::File::create(&dest)
+        .map_err(|e| format!("cannot create the update file: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("update download failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("cannot write the update file: {e}"))?;
+        hasher.update(&buf[..n]);
+    }
+    file.flush()
+        .map_err(|e| format!("cannot write the update file: {e}"))?;
     if !dest.is_file() {
         return Err("update download failed: the file is missing".to_owned());
     }
+    let actual = format!("{:x}", hasher.finalize());
 
     // Check the file against the published SHA-256 before it runs.
     if let Some(url) = checksums_url {
-        let url_esc = url.replace('\'', "''");
-        let fetch = format!(
-            "$ProgressPreference='SilentlyContinue'; \
-             $r = Invoke-WebRequest -Uri '{url_esc}' -UseBasicParsing -TimeoutSec 60; \
-             [Console]::Out.Write($r.Content)"
-        );
-        let list = run_powershell(&fetch).map_err(|e| format!("cannot read checksums: {e}"))?;
-        let Some(expected) = find_checksum(&list, &safe_name) else {
+        let text = ureq::get(url)
+            .set("User-Agent", "RustyRAR")
+            .timeout(Duration::from_secs(60))
+            .call()
+            .map_err(|e| format!("cannot read checksums: {e}"))?
+            .into_string()
+            .map_err(|e| format!("cannot read checksums: {e}"))?;
+        let Some(expected) = find_checksum(&text, &safe_name) else {
+            let _ = std::fs::remove_file(&dest);
             return Err("the release has no checksum for this file".to_owned());
         };
-        let actual = run_powershell(&format!(
-            "(Get-FileHash -LiteralPath '{dest_str}' -Algorithm SHA256).Hash"
-        ))
-        .map_err(|e| format!("cannot hash the update: {e}"))?
-        .trim()
-        .to_ascii_lowercase();
         if actual != expected {
             let _ = std::fs::remove_file(&dest);
             return Err("the update file does not match the published checksum".to_owned());
@@ -258,6 +244,18 @@ pub fn download_and_launch_installer(
 ) -> Result<PathBuf, String> {
     Err("one-click update is currently supported on Windows only".to_owned())
 }
+
+/// Open a URL in the user's default browser. Used for the manual download button.
+#[cfg(windows)]
+pub fn open_url(url: &str) {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return;
+    }
+    let _ = Command::new("explorer").arg(url).spawn();
+}
+
+#[cfg(not(windows))]
+pub fn open_url(_url: &str) {}
 
 #[cfg(test)]
 mod tests {

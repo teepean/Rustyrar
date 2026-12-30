@@ -2,10 +2,10 @@ use std::path::{Path, PathBuf};
 
 use crate::detect::{archive_folder_stem, detect_format, detect_format_with};
 use crate::extract_out::{ConflictHandler, Extractor, ReplaceCheck};
-use crate::formats::{libarchive_fmt, rar_fmt, sevenz_fmt, tar_fmt, zip_fmt, zstd_fmt};
+use crate::formats::{libarchive_fmt, rar_fmt, sevenz_fmt, tar_fmt, zip_add, zip_fmt, zip_utf8, zstd_fmt};
 use crate::model::{
-    ArchiveFormat, ArchiveListing, ConflictChoice, CreateOptions, ExtractOptions, ExtractTarget,
-    ExtractedEntry, OperationSummary, PreviewContent, TestSummary,
+    ArchiveFormat, ArchiveListing, CompressionLevel, ConflictChoice, CreateOptions, ExtractOptions,
+    ExtractTarget, ExtractedEntry, NameEncoding, OperationSummary, PreviewContent, TestSummary,
 };
 use crate::progress::{CancelToken, ProgressTracker};
 use crate::security::normalize_archive_entry_path;
@@ -17,17 +17,27 @@ pub fn list_archive(
     archive_path: &Path,
     password: Option<&str>,
 ) -> Result<ArchiveListing, RustyRarError> {
-    list_archive_with(archive_path, password, &CancelToken::new())
+    list_archive_with(archive_path, password, NameEncoding::Auto)
 }
 
-/// Like `list_archive`, but can be cancelled, and waits while it is paused. A compressed TAR has to be
-/// unpacked to list it, and other archives can be large or on a slow disk.
+/// Like `list_archive`, with a chosen encoding for ZIP names that are not marked as UTF-8.
 pub fn list_archive_with(
     archive_path: &Path,
     password: Option<&str>,
+    encoding: NameEncoding,
+) -> Result<ArchiveListing, RustyRarError> {
+    list_archive_cancellable(archive_path, password, encoding, &CancelToken::new())
+}
+
+/// Like `list_archive_with`, but can be cancelled, and waits while it is paused. A compressed TAR has
+/// to be unpacked to list it, and other archives can be large or on a slow disk.
+pub fn list_archive_cancellable(
+    archive_path: &Path,
+    password: Option<&str>,
+    encoding: NameEncoding,
     cancel: &CancelToken,
 ) -> Result<ArchiveListing, RustyRarError> {
-    let listing = cancelled_or(list(archive_path, password, cancel), cancel)?;
+    let listing = cancelled_or(list(archive_path, password, encoding, cancel), cancel)?;
     // What cannot be read of a link target or a size is left out, also because of a cancel.
     if cancel.is_cancelled() { Err(RustyRarError::Cancelled) } else { Ok(listing) }
 }
@@ -35,13 +45,14 @@ pub fn list_archive_with(
 fn list(
     archive_path: &Path,
     password: Option<&str>,
+    encoding: NameEncoding,
     cancel: &CancelToken,
 ) -> Result<ArchiveListing, RustyRarError> {
     cancel.check()?;
     let format = detect_format_with(archive_path, cancel)?;
     let volumes = resolve_volume_set(archive_path)?;
     let result = match format {
-        ArchiveFormat::Zip => zip_fmt::list_zip(archive_path, password, cancel),
+        ArchiveFormat::Zip => zip_fmt::list_zip(archive_path, password, encoding, cancel),
         ArchiveFormat::SevenZ => sevenz_fmt::list_7z(archive_path, password, cancel),
         ArchiveFormat::Rar => rar_fmt::list_rar(archive_path, password, cancel),
         ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::TarZst | ArchiveFormat::Gz => {
@@ -169,18 +180,18 @@ pub fn extract_archive_checked(
     let ex = Extractor::new(&dest_dir, opts.overwrite, on_conflict, tracker, cancel)?
         .with_replace_check(may_replace);
     let password = opts.password.as_deref();
-    let selected = &opts.selected_entries;
+    let (encoding, selected) = (opts.name_encoding, &opts.selected_entries);
     let result = ex.run(|ex| {
-        extract_into(ex, path, &volumes, format, password, selected, threads)?
+        extract_into(ex, path, &volumes, format, password, encoding, selected, threads)?
             .finish(format, volumes.volume_count())
     });
     cancelled_or(result, cancel)
 }
 
-/// Extract one entry into `dir`, with the quarantine mark of the archive. Its path is below `dir`
+/// Extract one entry into `dir`, with the "downloaded from the internet" mark of the archive. Its path is below `dir`
 /// as in the archive.
 ///
-/// `entry` is the path as listed. A folder comes with everything in it. If the name occurs several
+/// `entry` is the path as listed by `list_archive`, which detects the encoding of the names. A folder comes with everything in it. If the name occurs several
 /// times, the last entry wins.
 ///
 /// Nothing is overwritten: a file whose name is taken gets a number, and a folder joins the one that
@@ -203,7 +214,7 @@ pub fn extract_entry_to(
     );
     // These formats ignore what is selected.
     let is_listed = || -> Result<bool, RustyRarError> {
-        let listing = list_archive_with(archive, None, cancel)?;
+        let listing = list_archive_cancellable(archive, None, NameEncoding::Auto, cancel)?;
         // The name of the file comes from that of the archive, and can be unsafe too.
         for path in &listing.unsafe_entries {
             normalize_archive_entry_path(path)?;
@@ -218,7 +229,8 @@ pub fn extract_entry_to(
     let selected = [name.clone()];
     let ex = Extractor::new(dir, false, Some(&keep_both), tracker, cancel)?.for_entry(name);
     let result = ex.run(|ex| {
-        extract_into(ex, archive, &volumes, format, password, &selected, 0)?.finish_entry()
+        extract_into(ex, archive, &volumes, format, password, NameEncoding::Auto, &selected, 0)?
+            .finish_entry()
     });
     cancelled_or(result, cancel)
 }
@@ -230,13 +242,14 @@ fn extract_into<'a>(
     volumes: &VolumeSet,
     format: ArchiveFormat,
     password: Option<&str>,
+    encoding: NameEncoding,
     selected: &[String],
     threads: usize,
 ) -> Result<Extractor<'a>, RustyRarError> {
     let pw = password.filter(|s| !s.is_empty());
     ex.add_volumes(&volumes.volumes);
     let result = match format {
-        ArchiveFormat::Zip => zip_fmt::extract_zip(path, pw, selected, threads, &ex),
+        ArchiveFormat::Zip => zip_fmt::extract_zip(path, pw, encoding, selected, threads, &ex),
         ArchiveFormat::SevenZ => sevenz_fmt::extract_7z(path, pw, selected, &ex),
         ArchiveFormat::Rar => rar_fmt::extract_rar(path, pw, selected, &ex),
         ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::TarZst | ArchiveFormat::Gz => {
@@ -345,6 +358,66 @@ pub fn create_archive(
     cancelled_or(result, cancel)
 }
 
+/// Save a copy of a ZIP archive with every entry name stored as UTF-8. The data is not recompressed.
+/// An existing file at `output` is replaced only with `overwrite`.
+pub fn save_with_utf8_names(
+    archive_path: &Path,
+    output: &Path,
+    encoding: NameEncoding,
+    overwrite: bool,
+    tracker: &ProgressTracker,
+    cancel: &CancelToken,
+) -> Result<OperationSummary, RustyRarError> {
+    let format = detect_format(archive_path)?;
+    if format != ArchiveFormat::Zip {
+        return Err(RustyRarError::UnsupportedFormat(format!(
+            "changing the names of {} archives is not supported",
+            format.label()
+        )));
+    }
+    let result =
+        zip_utf8::save_zip_with_utf8_names(archive_path, output, encoding, overwrite, tracker, cancel);
+    cancelled_or(result, cancel)
+}
+
+/// Add files and folders to an existing ZIP or 7Z archive.
+///
+/// The entries that are there stay as they are: their packed data is copied and not unpacked, so
+/// nothing of them is written to another place and nothing is lost, like comments, links, dates and
+/// modes. What cannot be kept is an error before anything is changed, and so are an archive that is
+/// encrypted or split, one that is not writable, and an input whose name is in the archive already.
+/// Only a folder joins the one that is there.
+///
+/// The new archive is written next to the old one, checked, and then takes its place. After an error
+/// or a cancel the old one is as it was.
+pub fn add_entries_to_archive(
+    archive_path: &Path,
+    inputs: &[PathBuf],
+    level: CompressionLevel,
+    tracker: &ProgressTracker,
+    cancel: &CancelToken,
+) -> Result<OperationSummary, RustyRarError> {
+    cancel.check()?;
+    let format = detect_format_with(archive_path, cancel)?;
+    if !matches!(format, ArchiveFormat::Zip | ArchiveFormat::SevenZ) {
+        return Err(RustyRarError::UnsupportedFormat(format!(
+            "adding entries is only supported for ZIP and 7Z ({} archives cannot be modified)",
+            format.label()
+        )));
+    }
+    let volumes = resolve_volume_set(archive_path)?;
+    if volumes.kind != VolumeKind::Single {
+        return Err(RustyRarError::UnsupportedFormat(
+            "cannot add entries to a split (multi-volume) archive".to_owned(),
+        ));
+    }
+    let result = match format {
+        ArchiveFormat::Zip => zip_add::add_to_zip(archive_path, inputs, level, tracker, cancel),
+        _ => sevenz_fmt::add_to_7z(archive_path, inputs, level, tracker, cancel),
+    };
+    cancelled_or(result, cancel)
+}
+
 /// Verify archive readability, path safety, and decompression checksums without writing files.
 pub fn test_archive(
     archive_path: &Path,
@@ -386,11 +459,21 @@ pub fn preview_entry(
     entry_path: &str,
     password: Option<&str>,
 ) -> Result<PreviewContent, RustyRarError> {
+    preview_entry_with(archive_path, entry_path, password, NameEncoding::Auto)
+}
+
+/// Like `preview_entry`, for a path from a listing made with a chosen name encoding.
+pub fn preview_entry_with(
+    archive_path: &Path,
+    entry_path: &str,
+    password: Option<&str>,
+    encoding: NameEncoding,
+) -> Result<PreviewContent, RustyRarError> {
     let format = detect_format(archive_path)?;
     let volumes = resolve_volume_set(archive_path)?;
     let pw = password.filter(|s| !s.is_empty());
     let result = match format {
-        ArchiveFormat::Zip => zip_fmt::preview_zip(archive_path, entry_path, pw),
+        ArchiveFormat::Zip => zip_fmt::preview_zip(archive_path, entry_path, pw, encoding),
         ArchiveFormat::SevenZ => sevenz_fmt::preview_7z(archive_path, entry_path, pw),
         ArchiveFormat::Rar => rar_fmt::preview_rar(archive_path, entry_path, pw),
         ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::TarZst | ArchiveFormat::Gz => {
@@ -433,6 +516,7 @@ mod zip_bomb_tests {
             unsafe_entries: Vec::new(),
             unsafe_entry_count: 0,
             size_hint: None,
+            name_encoding: None,
         }
     }
 

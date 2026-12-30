@@ -370,6 +370,7 @@ pub fn create_zst(
             average_speed_mb_s: snap.speed_mb_s,
             volume_count,
             skipped,
+            unmarked_files: 0,
         });
     }
 
@@ -397,6 +398,7 @@ pub fn create_zst(
         average_speed_mb_s: snap.speed_mb_s,
         volume_count,
         skipped,
+        unmarked_files: 0,
     })
 }
 

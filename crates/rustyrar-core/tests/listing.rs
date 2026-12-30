@@ -5,8 +5,9 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use rustyrar_core::{
     ArchiveEntry, ArchiveFormat, ArchiveListing, CancelToken, ExtractOptions, ExtractTarget, LinkKind,
+    NameEncoding,
     OperationSummary, ProgressTracker, RustyRarError, extract_archive, extract_entry_to, formats,
-    list_archive, list_archive_with, test_archive, zip_bomb_ratio,
+    list_archive, list_archive_cancellable, test_archive, zip_bomb_ratio,
 };
 use sevenz_rust2::{ArchiveEntry as SevenZEntry, ArchiveWriter, SourceReader};
 use std::fs::{self, File};
@@ -39,6 +40,7 @@ impl Fixture {
             password: None,
             selected_entries: selected.iter().map(|s| (*s).to_owned()).collect(),
             overwrite: true,
+            name_encoding: Default::default(),
         };
         extract_archive(&opts, 0, &ProgressTracker::noop("extract"), &CancelToken::new())
     }
@@ -954,7 +956,7 @@ impl Fixture {
 fn cancel_after(archive: &Path, delay: Duration) -> Duration {
     let cancel = CancelToken::new();
     std::thread::scope(|scope| {
-        let work = scope.spawn(|| (list_archive_with(archive, None, &cancel), Instant::now()));
+        let work = scope.spawn(|| (list_archive_cancellable(archive, None, NameEncoding::Auto, &cancel), Instant::now()));
         std::thread::sleep(delay);
         assert!(!work.is_finished(), "{}: finished before the cancel", archive.display());
         let cancelled = Instant::now();
@@ -999,14 +1001,14 @@ fn a_paused_listing_can_be_cancelled() {
     let cancel = CancelToken::new();
     cancel.pause();
     std::thread::scope(|scope| {
-        let work = scope.spawn(|| list_archive_with(&archive, None, &cancel));
+        let work = scope.spawn(|| list_archive_cancellable(&archive, None, NameEncoding::Auto, &cancel));
         std::thread::sleep(Duration::from_millis(100));
         assert!(!work.is_finished());
         cancel.cancel();
         assert!(matches!(work.join().unwrap(), Err(RustyRarError::Cancelled)));
     });
     // With another token it works as always.
-    assert_eq!(list_archive_with(&archive, None, &CancelToken::new()).unwrap().entries.len(), 1);
+    assert_eq!(list_archive_cancellable(&archive, None, NameEncoding::Auto, &CancelToken::new()).unwrap().entries.len(), 1);
 }
 
 /// Each format looks at the token by itself, and not only before it starts.
@@ -1027,7 +1029,7 @@ fn every_format_looks_at_the_token() {
     cancel.cancel();
     use formats::{rar_fmt, sevenz_fmt, tar_fmt, zip_fmt, zstd_fmt};
     for (name, result) in [
-        ("zip", zip_fmt::list_zip(&zip, None, &cancel)),
+        ("zip", zip_fmt::list_zip(&zip, None, NameEncoding::Auto, &cancel)),
         ("7z", sevenz_fmt::list_7z(&sevenz, None, &cancel)),
         ("rar", rar_fmt::list_rar(&rar_archive, None, &cancel)),
         ("split rar", rar_fmt::list_rar(&split, None, &cancel)),
@@ -1039,7 +1041,7 @@ fn every_format_looks_at_the_token() {
         assert!(result.is_err(), "{name}");
     }
     for archive in [zip, sevenz, rar_archive, split, tar, tar_gz, tar_zst, zst] {
-        let result = list_archive_with(&archive, None, &cancel);
+        let result = list_archive_cancellable(&archive, None, NameEncoding::Auto, &cancel);
         assert!(matches!(result, Err(RustyRarError::Cancelled)), "{}", archive.display());
     }
 }

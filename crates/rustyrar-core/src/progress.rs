@@ -120,6 +120,7 @@ pub struct ProgressTracker {
     speed_window: std::sync::Mutex<(Instant, u64)>,
     paused: AtomicBool,
     phase: std::sync::Mutex<Option<ProgressPhase>>,
+    unmarked_files: AtomicU64,
     current_file: std::sync::Mutex<String>,
     callback: Arc<dyn Fn(ProgressEvent) + Send + Sync>,
 }
@@ -144,6 +145,7 @@ impl ProgressTracker {
             speed_window: std::sync::Mutex::new((Instant::now(), 0)),
             paused: AtomicBool::new(false),
             phase: std::sync::Mutex::new(None),
+            unmarked_files: AtomicU64::new(0),
             current_file: std::sync::Mutex::new(String::new()),
             callback: Arc::new(callback),
         }
@@ -152,6 +154,17 @@ impl ProgressTracker {
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
         self.maybe_emit(true);
+    }
+
+    /// Extracted files that could not get the "downloaded from the internet" mark of the archive. It is
+    /// also set when the extraction fails or is cancelled, because files that have replaced older ones
+    /// remain.
+    pub fn unmarked_files(&self) -> u64 {
+        self.unmarked_files.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_unmarked_files(&self, count: u64) {
+        self.unmarked_files.store(count, Ordering::Relaxed);
     }
 
     pub fn noop(operation: impl Into<String>) -> Self {

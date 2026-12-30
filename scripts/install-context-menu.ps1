@@ -40,6 +40,7 @@ $labels = switch ($Language) {
     "ru" { @{ Compress = "Сжать в RustyRAR"; Open = "Открыть в RustyRAR"; Here = "Извлечь сюда"; Folder = "Извлечь в папку" } }
     "ja" { @{ Compress = "RustyRAR で圧縮"; Open = "RustyRAR で開く"; Here = "ここに解凍"; Folder = "フォルダに解凍" } }
     "id" { @{ Compress = "Kompres dengan RustyRAR"; Open = "Buka dengan RustyRAR"; Here = "Ekstrak di Sini"; Folder = "Ekstrak ke Folder" } }
+    "uk" { @{ Compress = "Стиснути за допомогою RustyRAR"; Open = "Відкрити за допомогою RustyRAR"; Here = "Розпакувати тут"; Folder = "Розпакувати в папку" } }
     default {
         @{ Compress = "Compress with RustyRAR"; Open = "Open with RustyRAR"; Here = "Extract Here"; Folder = "Extract to Folder" }
     }

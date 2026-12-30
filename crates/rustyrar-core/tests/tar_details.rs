@@ -33,6 +33,7 @@ impl Fixture {
             password: None,
             selected_entries: selected.iter().map(|s| (*s).to_owned()).collect(),
             overwrite: true,
+            name_encoding: Default::default(),
         };
         extract_archive(&opts, 0, &ProgressTracker::noop("extract"), &CancelToken::new())
     }

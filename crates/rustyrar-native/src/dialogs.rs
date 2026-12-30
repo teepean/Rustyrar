@@ -1,5 +1,5 @@
 use crate::i18n::{Language, tr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub fn open_archive_dialog(lang: Language) -> Option<PathBuf> {
@@ -29,12 +29,21 @@ pub fn pick_folder_dialog(lang: Language, title_key: &str) -> Option<PathBuf> {
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-pub fn save_archive_dialog(lang: Language, default_name: &str, ext: &str) -> Option<PathBuf> {
-    rfd::FileDialog::new()
+/// `dir` is where the dialog opens; without it the system picks the folder.
+pub fn save_archive_dialog(
+    lang: Language,
+    dir: Option<&Path>,
+    default_name: &str,
+    ext: &str,
+) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new()
         .set_title(tr(lang, "Save Archive — RustyRAR"))
         .set_file_name(default_name)
-        .add_filter(tr(lang, "Archive"), &[ext])
-        .save_file()
+        .add_filter(tr(lang, "Archive"), &[ext]);
+    if let Some(dir) = dir {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.save_file()
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -51,6 +60,6 @@ pub fn pick_files_dialog(_lang: Language) -> Vec<PathBuf> { Vec::new() }
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn pick_folder_dialog(_lang: Language, _title_key: &str) -> Option<PathBuf> { None }
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-pub fn save_archive_dialog(_lang: Language, _default_name: &str, _ext: &str) -> Option<PathBuf> { None }
+pub fn save_archive_dialog(_lang: Language, _dir: Option<&Path>, _default_name: &str, _ext: &str) -> Option<PathBuf> { None }
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn pick_rar_exe_dialog(_lang: Language) -> Option<PathBuf> { None }

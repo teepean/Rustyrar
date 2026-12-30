@@ -597,6 +597,7 @@ fn extract_all(archive: &Path, dest: &Path) -> Result<OperationSummary, RustyRar
         password: None,
         selected_entries: Vec::new(),
         overwrite: true,
+        name_encoding: Default::default(),
     };
     let tracker = ProgressTracker::noop("extract");
     extract_archive_with(&options, 0, &tracker, &CancelToken::new(), None)
@@ -788,7 +789,7 @@ fn a_listing_stops_between_two_entries() {
         let cancel = CancelToken::new();
         let (stop, path) = (cancel.clone(), archive.clone());
         let start = Instant::now();
-        let listing = std::thread::spawn(move || rustyrar_core::list_archive_with(&path, None, &stop));
+        let listing = std::thread::spawn(move || rustyrar_core::list_archive_cancellable(&path, None, Default::default(), &stop));
         std::thread::sleep(whole / 4);
         cancel.cancel();
         let result = listing.join().unwrap();

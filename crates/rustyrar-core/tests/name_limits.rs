@@ -121,6 +121,7 @@ fn results(tmp: &TempDir, archive: &Path) -> [(&'static str, Result<(), RustyRar
         password: None,
         selected_entries: vec!["last".to_owned()],
         overwrite: true,
+        name_encoding: Default::default(),
     };
     [
         ("list", list(archive).map(|_| ())),

@@ -512,6 +512,7 @@ fn extract_archive_with_asks_before_it_replaces() {
         password: None,
         selected_entries: Vec::new(),
         overwrite: true,
+        name_encoding: Default::default(),
     };
     let summary = extract_archive_with(&opts, 1, &fx.tracker, &fx.cancel, Some(&skip)).unwrap();
     assert_eq!(skipped(&summary), ["a.txt"]);

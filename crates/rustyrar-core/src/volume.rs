@@ -785,6 +785,30 @@ struct Identity {
     modified: Option<SystemTime>,
 }
 
+/// A file that is about to be replaced, as it was when it was read.
+#[derive(Debug)]
+pub struct Unchanged {
+    path: PathBuf,
+    identity: Identity,
+}
+
+impl Unchanged {
+    /// Call before reading the file.
+    pub(crate) fn of(path: &Path) -> io::Result<Self> {
+        Ok(Self { path: path.to_owned(), identity: Identity::of(&fs::metadata(path)?) })
+    }
+
+    fn check(&self) -> Result<(), RustyRarError> {
+        if Identity::of(&fs::metadata(&self.path)?) == self.identity {
+            return Ok(());
+        }
+        Err(RustyRarError::Other(format!(
+            "'{}' was changed by another program meanwhile, and stays as it is",
+            self.path.display()
+        )))
+    }
+}
+
 impl Identity {
     fn of(meta: &fs::Metadata) -> Self {
         Self {
@@ -1057,6 +1081,8 @@ pub enum ArchiveSink {
         path: PathBuf,
         target: PathBuf,
         overwrite: bool,
+        /// The older archive, if only this one may be replaced.
+        old: Option<Unchanged>,
         writer: BufWriter<NamedTempFile>,
     },
     Split {
@@ -1080,21 +1106,40 @@ impl ArchiveSink {
                 })
             }
             None => {
-                if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    fs::create_dir_all(parent)?;
-                }
                 let (target, file) = if overwrite {
                     create_temp_beside(output_path)?
                 } else {
-                    (output_path.to_path_buf(), new_temp(folder_of(output_path))?)
+                    let folder = folder_of(output_path);
+                    fs::create_dir_all(folder)?;
+                    (output_path.to_path_buf(), new_temp(folder)?)
                 };
                 Ok(Self::Single {
                     path: output_path.to_path_buf(),
                     target,
                     overwrite,
+                    old: None,
                     writer: BufWriter::with_capacity(1024 * 1024, file),
                 })
             }
+        }
+    }
+
+    /// Replace nothing but this file, and only if nobody has written to it. A split archive has its
+    /// own checks.
+    pub(crate) fn replace_only(&mut self, file: Unchanged) {
+        if let Self::Single { old, .. } = self {
+            *old = Some(file);
+        }
+    }
+
+    /// The temporary file with everything that was written. Not for a split archive.
+    pub(crate) fn temp(&mut self) -> io::Result<&NamedTempFile> {
+        match self {
+            Self::Single { writer, .. } => {
+                writer.flush()?;
+                Ok(writer.get_ref())
+            }
+            Self::Split { .. } => Err(io::ErrorKind::Unsupported.into()),
         }
     }
 
@@ -1112,6 +1157,7 @@ impl ArchiveSink {
                 path,
                 target,
                 overwrite,
+                old,
                 writer,
             } => {
                 let file = writer
@@ -1119,6 +1165,9 @@ impl ArchiveSink {
                     .map_err(|e| RustyRarError::Io(e.into_error()))?;
                 file.as_file().sync_all()?;
                 cancel.check()?;
+                if let Some(old) = old {
+                    old.check()?;
+                }
                 if overwrite {
                     file.persist(target).map_err(|e| e.error)?;
                 } else {
@@ -1306,6 +1355,7 @@ fn create_temp_beside(output_path: &Path) -> Result<(PathBuf, NamedTempFile), Ru
         path
     };
     let dir = folder_of(&target);
+    fs::create_dir_all(dir)?;
     let Some(meta) = existing else {
         let file = new_temp(dir)?;
         return Ok((target, file));

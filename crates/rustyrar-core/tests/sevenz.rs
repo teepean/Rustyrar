@@ -74,6 +74,7 @@ impl Fixture {
             password: password.map(str::to_owned),
             selected_entries: selected.iter().map(|s| s.to_string()).collect(),
             overwrite: true,
+            name_encoding: Default::default(),
         };
         extract_archive(&opts, 0, &ProgressTracker::noop("extract"), &CancelToken::new())
     }

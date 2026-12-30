@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Component, Path};
 
 use crate::RustyRarError;
@@ -97,7 +98,8 @@ fn normalize_for(raw: &str, windows: bool) -> Result<String, RustyRarError> {
             });
         }
         // Joining a part like `C:evil.txt` replaces the whole path on Windows, wherever it is in
-        // the name. `file.txt:stream` would write to an alternate data stream.
+        // the name. `file.txt:stream` would write to an alternate data stream, and
+        // `a.exe:Zone.Identifier` replace the Mark of the Web of `a.exe`.
         if windows && raw_seg.contains(':') {
             return Err(RustyRarError::UnsafePath {
                 entry: raw.to_owned(),
@@ -107,6 +109,35 @@ fn normalize_for(raw: &str, windows: bool) -> Result<String, RustyRarError> {
     }
 
     Ok(clean_parts.join("/"))
+}
+
+/// Marks that change the direction of the text after them (embeddings, overrides and isolates).
+/// They are invisible: `invoice\u{202E}fdp.exe` is shown as `invoiceexe.pdf`. The plain marks
+/// U+200E, U+200F and U+061C occur in normal Arabic and Hebrew names and cannot do this.
+fn is_direction_control(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Whether a file name can look like another one because of hidden direction marks.
+pub fn has_hidden_direction(name: &str) -> bool {
+    name.contains(is_direction_control)
+}
+
+/// The name with every hidden direction mark written out, for example `[U+202E]`.
+/// Only for display: the entry keeps its real name.
+pub fn visible_name(name: &str) -> Cow<'_, str> {
+    if !has_hidden_direction(name) {
+        return Cow::Borrowed(name);
+    }
+    let mut out = String::with_capacity(name.len() + 8);
+    for c in name.chars() {
+        if is_direction_control(c) {
+            out.push_str(&format!("[U+{:04X}]", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// Whether Windows keeps this name for a device, whatever comes after a `.`.
@@ -126,6 +157,17 @@ pub(crate) fn is_windows_reserved_name(segment: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_direction_marks_are_written_out() {
+        assert!(has_hidden_direction("invoice\u{202E}fdp.exe"));
+        assert_eq!(visible_name("invoice\u{202E}fdp.exe"), "invoice[U+202E]fdp.exe");
+        assert_eq!(visible_name("a\u{2066}b\u{2069}.txt"), "a[U+2066]b[U+2069].txt");
+        for plain in ["報告.pdf", "تقرير\u{200F}.pdf", "\u{200E}שלום.txt", "👩\u{200D}💻.png"] {
+            assert!(!has_hidden_direction(plain), "{plain}");
+            assert_eq!(visible_name(plain), plain);
+        }
+    }
 
     #[test]
     fn rejects_zip_slip_variants() {
@@ -148,7 +190,7 @@ mod tests {
     /// On Windows, `C:evil.txt` anywhere in a name replaces the whole path when it is joined.
     #[test]
     fn colon_in_any_segment_is_unsafe_on_windows_only() {
-        for name in ["ab:c", "a/C:evil.txt", "./C:/evil.txt", "a\\C:evil.txt", "a/file.txt:stream"] {
+        for name in ["ab:c", "a/C:evil.txt", "./C:/evil.txt", "a\\C:evil.txt", "a/file.txt:stream", "a.exe:Zone.Identifier", "docs/a.exe::$DATA"] {
             let res = normalize_for(name, true);
             assert!(matches!(res, Err(RustyRarError::UnsafePath { .. })), "'{name}' on Windows");
             assert!(normalize_for(name, false).is_ok(), "'{name}' elsewhere");

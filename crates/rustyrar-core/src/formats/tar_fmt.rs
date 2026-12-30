@@ -281,6 +281,7 @@ pub fn create_tar_or_gz(
                 average_speed_mb_s: snap.speed_mb_s,
                 volume_count,
                 skipped,
+                unmarked_files: 0,
             })
         }
         ArchiveFormat::Tar | ArchiveFormat::TarGz => {
@@ -315,6 +316,7 @@ pub fn create_tar_or_gz(
                 average_speed_mb_s: snap.speed_mb_s,
                 volume_count,
                 skipped,
+                unmarked_files: 0,
             })
         }
         _ => Err(RustyRarError::UnsupportedFormat(output_path.display().to_string())),

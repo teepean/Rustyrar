@@ -70,6 +70,7 @@ fn every_format_works_with_every_name() {
                     password: None,
                     selected_entries: Vec::new(),
                     overwrite: false,
+                    name_encoding: Default::default(),
                 };
                 extract_archive(&opts, 1, &tracker, &cancel).unwrap();
                 let out: Vec<PathBuf> =
@@ -156,6 +157,7 @@ fn names_of_windows_devices_are_ordinary_elsewhere() {
             password: None,
             selected_entries: Vec::new(),
             overwrite: false,
+            name_encoding: Default::default(),
         };
         let summary = extract_archive(&opts, 0, &tracker, &cancel).unwrap();
         assert!(summary.skipped.is_empty(), "{format:?}: {:?}", summary.skipped);

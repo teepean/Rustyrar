@@ -82,6 +82,7 @@ fn extract(archive: &Path, dest: &Path) -> OperationSummary {
             password: None,
             selected_entries: Vec::new(),
             overwrite: true,
+            name_encoding: Default::default(),
         },
         2,
         &ProgressTracker::noop("extract"),
@@ -509,5 +510,39 @@ fn the_first_rar_volume_is_found_from_a_later_one() {
     for (opened, first) in [("new.part2.rar", "new.part1.rar"), ("old.r00", "old.rar")] {
         let set = resolve_volume_set(&tmp.path().join(opened)).unwrap();
         assert_eq!(set.first_volume, tmp.path().join(first));
+    }
+}
+
+/// Files that have replaced older ones stay after an error or a cancel, so their number is told then
+/// too. New ones are removed, and do not count.
+#[test]
+fn unmarked_files_are_counted_after_an_error_or_a_cancel() {
+    for case in ["error", "cancel", "marked"] {
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        if case != "marked" {
+            deny(&dest, "everyone deny writeextattr,file_inherit,directory_inherit");
+        }
+        fs::write(dest.join("old.exe"), "old").unwrap();
+        let tracker = ProgressTracker::noop("extract");
+        let cancel = CancelToken::new();
+        let ex = Extractor::new(&dest, true, None, &tracker, &cancel)
+            .unwrap()
+            .with_quarantine(Some(MARK.to_vec()));
+        for name in ["old.exe", "new.exe"] {
+            let mut out = ex.file(name, EntryMeta::default()).unwrap().unwrap();
+            out.write_all(b"data").unwrap();
+            out.commit().unwrap();
+        }
+        if case == "cancel" {
+            cancel.cancel();
+            assert!(ex.finish(ArchiveFormat::Tar, 1).is_err());
+        } else {
+            drop(ex);
+        }
+        assert_eq!(fs::read(dest.join("old.exe")).unwrap(), b"data", "{case}");
+        assert!(!dest.join("new.exe").exists(), "{case}");
+        assert_eq!(tracker.unmarked_files(), u64::from(case != "marked"), "{case}");
     }
 }

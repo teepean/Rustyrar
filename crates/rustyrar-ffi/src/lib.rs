@@ -16,10 +16,10 @@ use std::time::Duration;
 
 use rustyrar_core::{
     ArchiveListing, CancelToken, ChecksumKind, CompressionLevel, ConflictChoice, CreateOptions,
-    ExtractOptions, ExtractTarget, ExtractedEntry, FileChecksums, LeftFile, OperationSummary,
-    ProgressTracker, RustyRarError, THREAD_NAME, TestSummary, checksum_files, create_archive,
-    extract_archive_checked, extract_entry_to, list_archive_with, resolve_extract_destination,
-    sevenz_defaults, test_archive, zip_bomb_ratio,
+    ExtractOptions, ExtractTarget, ExtractedEntry, FileChecksums, LeftFile, NameEncoding,
+    OperationSummary, ProgressTracker, RustyRarError, THREAD_NAME, TestSummary, checksum_files, create_archive,
+    extract_archive_checked, extract_entry_to, list_archive_cancellable,
+    resolve_extract_destination, sevenz_defaults, test_archive, zip_bomb_ratio,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -425,7 +425,8 @@ impl Call<'_> {
         match self.op {
             "list" => {
                 let ArchiveRequest { path, password } = parse(request)?;
-                let listing = list_archive_with(&path, without_empty(&password), cancel)
+                let (password, encoding) = (without_empty(&password), NameEncoding::Auto);
+                let listing = list_archive_cancellable(&path, password, encoding, cancel)
                     .map_err(|e| failure(&e))?;
                 let zip_bomb_ratio = zip_bomb_ratio(&listing);
                 let archive_path = utf8(listing.archive_path);
@@ -622,6 +623,7 @@ mod tests {
             unsafe_entries: Vec::new(),
             unsafe_entry_count: 0,
             size_hint: None,
+            name_encoding: None,
         };
         let zip_bomb_ratio = zip_bomb_ratio(&listing);
         let text = reply(ListReply { listing, zip_bomb_ratio }).ok().unwrap();

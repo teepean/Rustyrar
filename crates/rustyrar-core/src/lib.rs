@@ -1,5 +1,6 @@
 pub mod checksum;
 pub mod detect;
+mod download_mark;
 pub mod extract_out;
 pub mod formats;
 pub mod model;
@@ -17,16 +18,17 @@ pub use extract_out::{ConflictHandler, EntryMeta, Extractor, OutFile, ReplaceChe
 pub use formats::sevenz_plan::sevenz_defaults;
 pub use model::{
     ArchiveEntry, ArchiveFormat, ArchiveListing, CompressionLevel, ConflictChoice,
-    CreateOptions, ExtractOptions, ExtractTarget, ExtractedEntry, LeftFile, LinkKind,
+    CreateOptions, ExtractOptions, ExtractTarget, ExtractedEntry, LeftFile, LinkKind, NameEncoding,
     OperationSummary, PreviewContent, SevenZAdvanced, SkippedEntry, TestSummary,
 };
 pub use ops::{
-    create_archive, extract_archive, extract_archive_checked, extract_archive_with,
-    extract_entry_to, list_archive, list_archive_with, preview_entry, resolve_extract_destination,
-    test_archive, zip_bomb_ratio,
+    add_entries_to_archive, create_archive, extract_archive, extract_archive_checked,
+    extract_archive_with, extract_entry_to, list_archive, list_archive_cancellable,
+    list_archive_with, preview_entry, preview_entry_with, resolve_extract_destination,
+    save_with_utf8_names, test_archive, zip_bomb_ratio,
 };
 pub use progress::{CancelToken, MIN_EVENT_GAP, ProgressEvent, ProgressPhase, ProgressTracker};
-pub use security::normalize_archive_entry_path;
+pub use security::{has_hidden_direction, normalize_archive_entry_path, visible_name};
 pub use volume::{
     MIN_VOLUME_SIZE, MultiVolumeReader, MultiVolumeWriter, VolumeKind, VolumeSet,
     format_volume_size, parse_size, parse_volume_size, resolve_volume_set,

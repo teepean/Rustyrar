@@ -4,9 +4,9 @@
 
 use rustyrar_core::{
     ArchiveFormat, ArchiveListing, CancelToken, ConflictChoice, ConflictHandler, ExtractOptions,
-    ExtractTarget, LinkKind, OperationSummary, PreviewContent, ProgressEvent, ProgressTracker,
+    ExtractTarget, LinkKind, NameEncoding, OperationSummary, PreviewContent, ProgressEvent, ProgressTracker,
     RustyRarError, TestSummary, archive_folder_stem, detect_by_extension, detect_format,
-    extract_archive_with, extract_entry_to, formats::libarchive_fmt, list_archive, list_archive_with,
+    extract_archive_with, extract_entry_to, formats::libarchive_fmt, list_archive, list_archive_cancellable,
     preview_entry, resolve_extract_destination, test_archive,
 };
 use std::collections::BTreeMap;
@@ -168,6 +168,7 @@ impl Fixture {
             password: None,
             selected_entries: selected.iter().map(|s| (*s).to_owned()).collect(),
             overwrite: ask.is_none(),
+            name_encoding: Default::default(),
         };
         extract_archive_with(&opts, 0, &self.tracker, &self.cancel, ask)
     }
@@ -402,6 +403,7 @@ fn every_archive_name_works() {
                 password: None,
                 selected_entries: Vec::new(),
                 overwrite: false,
+                name_encoding: Default::default(),
             };
             extract_archive_with(&opts, 1, &fx.tracker, &fx.cancel, None).unwrap();
             assert!(!tree(&path.with_file_name(name)).is_empty(), "{path:?}");
@@ -1805,14 +1807,14 @@ fn a_listing_in_the_formats_of_macos_can_be_cancelled() {
         // It looks at the token by itself.
         let result = libarchive_fmt::list(&archive, format, &cancelled);
         assert!(format == ArchiveFormat::Bz2 || result.is_err(), "{format:?}");
-        let result = list_archive_with(&archive, None, &cancelled);
+        let result = list_archive_cancellable(&archive, None, NameEncoding::Auto, &cancelled);
         assert!(matches!(result, Err(RustyRarError::Cancelled)), "{format:?}: {result:?}");
     }
     for ext in ["xz", "bz2"] {
         let fx = Fixture::new();
         let archive = big_tar(&fx, ext);
         std::thread::scope(|scope| {
-            let work = scope.spawn(|| (list_archive_with(&archive, None, &fx.cancel), Instant::now()));
+            let work = scope.spawn(|| (list_archive_cancellable(&archive, None, NameEncoding::Auto, &fx.cancel), Instant::now()));
             std::thread::sleep(Duration::from_millis(150));
             assert!(!work.is_finished(), "{ext}: finished before the cancel");
             let cancelled = Instant::now();

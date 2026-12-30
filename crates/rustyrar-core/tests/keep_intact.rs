@@ -150,6 +150,7 @@ impl Fixture {
             password: password.map(str::to_owned),
             selected_entries: Vec::new(),
             overwrite: true,
+            name_encoding: Default::default(),
         }
     }
 
@@ -1125,6 +1126,7 @@ fn assert_extract(archive: &Path, entry: &str, password: &str, alone: bool, expe
         password: Some(password.to_owned()),
         selected_entries: if alone { vec![entry.to_owned()] } else { Vec::new() },
         overwrite: false,
+        name_encoding: Default::default(),
     };
     let tracker = ProgressTracker::noop("extract");
     let extracted = extract_archive_with(&opts, 1, &tracker, &CancelToken::new(), None);
@@ -1320,6 +1322,7 @@ fn extract_some(
         password: Some(password.to_owned()),
         selected_entries: selected.to_vec(),
         overwrite: false,
+        name_encoding: Default::default(),
     };
     let tracker = ProgressTracker::noop("extract");
     let result = extract_archive_with(&opts, 1, &tracker, &CancelToken::new(), None);

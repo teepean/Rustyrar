@@ -23,6 +23,8 @@ import {
   getAppVersion,
   getContextMenuStatus,
   getQuickPlaces,
+  getQuickCloseDelay,
+  setQuickCloseDelay,
   getStartupAction,
   getStartupArchive,
   installUpdate,
@@ -40,6 +42,7 @@ import {
   setContextMenuEnabled,
   setJobPaused,
   setWindowMode,
+  startAddEntries,
   startCreate,
   startExtract,
   startTest,
@@ -125,12 +128,25 @@ export function App() {
   const [activeJobMeta, setActiveJobMeta] = useState<ActiveJobMeta | null>(null);
   const [lastJobMeta, setLastJobMeta] = useState<ActiveJobMeta | null>(null);
   const [standaloneMode, setStandaloneMode] = useState(false);
+  const [quickCloseDelay, setQuickCloseDelayState] = useState(3);
+
   const [jobInBackground, setJobInBackground] = useState(false);
   const [jobProgress, setJobProgress] = useState<ProgressEvent | null>(null);
   const [lastOutcome, setLastOutcome] = useState<JobFinishedPayload | null>(null);
+
+  useEffect(() => {
+    if (!standaloneMode) return;
+    if (!lastOutcome || !lastOutcome.ok || lastOutcome.cancelled) return;
+    if (quickCloseDelay <= 0) return;
+    const handle = window.setTimeout(() => {
+      void windowControls.close();
+    }, quickCloseDelay * 1000);
+    return () => window.clearTimeout(handle);
+  }, [standaloneMode, lastOutcome, quickCloseDelay]);
   const pendingActionRef = useRef<string | null>(null);
   const startupStartedRef = useRef(false);
   const activeArchiveRef = useRef<string | null>(null);
+  const listingRef = useRef<ArchiveListing | null>(null);
 
   // Dialogs
   const [createOpen, setCreateOpen] = useState(false);
@@ -167,6 +183,10 @@ export function App() {
     document.documentElement.setAttribute("data-density", density);
     localStorage.setItem(DENSITY_STORAGE_KEY, density);
   }, [density]);
+
+  useEffect(() => {
+    listingRef.current = listing;
+  }, [listing]);
 
   const recordRecentArchive = useCallback((path: string) => {
     setRecentArchives((prev) => {
@@ -268,7 +288,11 @@ export function App() {
         setJobInBackground(false);
         setJobProgress(null);
         setLastOutcome(payload);
-        if (payload.ok && payload.summary && pendingActionRef.current === "open_created") {
+        if (payload.ok && pendingActionRef.current === "added") {
+          pendingActionRef.current = null;
+          const p = activeArchiveRef.current;
+          if (p) void openArchive(p, null, false);
+        } else if (payload.ok && payload.summary && pendingActionRef.current === "open_created") {
           pendingActionRef.current = null;
           openArchive(payload.summary.outputPath);
         } else if (!payload.ok && (payload.errorCode === "password_required" || payload.errorCode === "invalid_password")) {
@@ -296,8 +320,32 @@ export function App() {
         setDropHover(false);
         if (type !== "drop" || paths.length === 0) return;
 
-        if (paths.length === 1 && (await isArchiveFile(paths[0]))) {
-          await openArchive(paths[0]);
+        const archivePaths: string[] = [];
+        const filePaths: string[] = [];
+        for (const p of paths) {
+          if (await isArchiveFile(p)) {
+            archivePaths.push(p);
+          } else {
+            filePaths.push(p);
+          }
+        }
+
+        if (archivePaths.length > 0) {
+          await openArchive(archivePaths[0]);
+          if (filePaths.length === 0) return;
+        }
+        if (filePaths.length === 0) return;
+
+        const current = listingRef.current;
+        if (current && (current.format === "zip" || current.format === "seven_z")) {
+          const label = basename(current.archivePath);
+          if (
+            window.confirm(
+              `Add ${filePaths.length} item${filePaths.length === 1 ? "" : "s"} to ${label}?`,
+            )
+          ) {
+            await handleAddEntries(filePaths);
+          }
         } else {
           setCreateInputs(paths);
           setCreateOpen(true);
@@ -313,17 +361,19 @@ export function App() {
       startupStartedRef.current = true;
 
       try {
-        const [places, startup, startupAction, ctx, ver] = await Promise.all([
+        const [places, startup, startupAction, ctx, ver, delay] = await Promise.all([
           getQuickPlaces(),
           getStartupArchive(),
           getStartupAction(),
           getContextMenuStatus(),
           getAppVersion(),
+          getQuickCloseDelay(),
         ]);
         if (disposed) return;
         setQuickPlaces(places);
         setContextMenuStatus(ctx);
         setAppVersion(ver);
+        setQuickCloseDelayState(delay);
 
         // Silent background update check (fails quietly when offline)
         void checkForUpdate()
@@ -645,6 +695,28 @@ export function App() {
     }
   };
 
+  const handleAddEntries = async (inputs: string[]) => {
+    const current = listingRef.current;
+    if (!current || inputs.length === 0) return;
+    setLastOutcome(null);
+    setBannerError(null);
+    try {
+      activeArchiveRef.current = current.archivePath;
+      setJobInBackground(false);
+      setActiveJobMeta({
+        operation: "add",
+        sourcePath: current.archivePath,
+        destinationLabel: basename(current.archivePath),
+      });
+      pendingActionRef.current = "added";
+      const jobId = await startAddEntries(current.archivePath, inputs);
+      setActiveJobId(jobId);
+    } catch (err) {
+      pendingActionRef.current = null;
+      setBannerError(String((err as { message?: string })?.message ?? err));
+    }
+  };
+
   const handleDragOutEntries = async (paths: string[]) => {
     if (!listing || paths.length === 0) return;
     try {
@@ -873,7 +945,7 @@ export function App() {
                 setCreateOpen(true);
               }}
               onExtractHere={() => runExtract({ mode: "here" })}
-              onExtractToFolder={() => runExtract({ mode: "to_folder" })}
+              onExtractToFolder={() => setExtractOpen(true)}
               onExtractCustom={() => setExtractOpen(true)}
               onTestArchive={runTest}
               onTogglePreview={() => {
@@ -1101,6 +1173,11 @@ export function App() {
           onToggleContextMenu={async (enable) => {
             const next = await setContextMenuEnabled(enable);
             setContextMenuStatus(next);
+          }}
+          quickCloseDelay={quickCloseDelay}
+          onQuickCloseDelayChange={(secs) => {
+            setQuickCloseDelayState(secs);
+            void setQuickCloseDelay(secs);
           }}
           appVersion={appVersion}
           updateInfo={updateInfo}

@@ -544,6 +544,7 @@ mod links {
             password: None,
             selected_entries: Vec::new(),
             overwrite,
+            name_encoding: Default::default(),
         }
     }
 

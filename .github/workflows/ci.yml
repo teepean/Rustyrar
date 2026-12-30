@@ -1,12 +1,18 @@
 name: Tests
 
 # Runs for every push to a branch, and for pull requests from other repositories: the branches of
-# this one were tested when they were pushed. For a version tag, release.yml calls it.
+# this one were tested when they were pushed. For a version tag, release.yml calls it
+# without the jobs on a Mac.
 on:
   push:
     branches: ["**"]
   pull_request:
   workflow_call:
+    inputs:
+      skip_macos:
+        description: "Leave out what needs a Mac"
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
@@ -26,7 +32,7 @@ defaults:
 jobs:
   rust-macos:
     name: Engine, CLI and C interface (macOS)
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    if: ${{ !inputs.skip_macos && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository) }}
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -56,7 +62,7 @@ jobs:
   # The way in which files are told apart on Windows, tried on a system with links.
   core-path-ids:
     name: Engine with path_ids (macOS)
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    if: ${{ !inputs.skip_macos && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository) }}
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -118,7 +124,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: ${{ fromJSON(inputs.skip_macos && '["windows-latest"]' || '["macos-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -148,7 +154,7 @@ jobs:
 
   swift:
     name: Mac app
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    if: ${{ !inputs.skip_macos && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository) }}
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -175,7 +181,7 @@ jobs:
 
   mac-scripts:
     name: Mac scripts
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    if: ${{ !inputs.skip_macos && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository) }}
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
@@ -192,7 +198,7 @@ jobs:
 
   mac-app:
     name: Universal Mac app
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    if: ${{ !inputs.skip_macos && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository) }}
     runs-on: macos-latest
     timeout-minutes: 60
     steps:

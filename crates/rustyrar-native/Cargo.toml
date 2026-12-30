@@ -2,7 +2,7 @@
 
 [package]
 name = "rustyrar-native"
-version = "0.3.16"
+version = "0.3.21"
 edition = "2024"
 license = "MIT"
 authors = ["Sujalx7"]
@@ -26,6 +26,8 @@ raw-window-handle = "0.6"
 winreg = "0.55"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Ole", "Win32_UI_Input_KeyboardAndMouse", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 rfd = "0.18"
+ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }
+sha2 = "0.10"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.29", default-features = false, features = ["wayland", "x11"] }

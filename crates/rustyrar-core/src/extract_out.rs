@@ -9,7 +9,7 @@
 //! - The files that the archive is read from are never replaced (see `add_volumes`).
 //! - An extraction that does not succeed removes what it made (see `clean_up`).
 //! - A file of the user that cannot go back to its name is always reported (see `LeftFile`).
-//! - On macOS, new files and folders get the archive's quarantine mark (see `with_quarantine`).
+//! - What is made gets the "downloaded from the internet" mark of the archive (see `DownloadMark`).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -23,16 +23,13 @@ use std::time::SystemTime;
 use tempfile::{NamedTempFile, TempPath};
 
 use crate::RustyRarError;
+use crate::download_mark::{DownloadMark, LOST};
 use crate::model::{
     ArchiveFormat, ConflictChoice, ExtractedEntry, LeftFile, OperationSummary, SkippedEntry,
 };
 use crate::progress::{CancelToken, ProgressTracker, TrackedWriter};
 use crate::security::{clean_entry_path, is_windows_reserved_name, normalize_archive_entry_path};
 use crate::volume::{Reserved, reserve_and_persist};
-
-/// Gatekeeper warns before it runs a downloaded app. This marks one as downloaded.
-#[cfg(target_os = "macos")]
-const QUARANTINE: &str = "com.apple.quarantine";
 
 /// Asked with the path that already exists. Only one question is open at a time.
 pub type ConflictHandler<'a> = &'a (dyn Fn(&Path) -> ConflictChoice + Sync);
@@ -65,10 +62,11 @@ pub struct Extractor<'a> {
     pub(crate) tracker: &'a ProgressTracker,
     pub(crate) cancel: &'a CancelToken,
     state: Mutex<State>,
-    /// The mark for everything that is made. Only used on macOS.
-    quarantine: OnceLock<Mark>,
-    /// Set when the mark could not be read or set.
-    quarantine_lost: AtomicBool,
+    /// The mark for everything that is made.
+    mark: OnceLock<Mark>,
+    /// Set when the mark could not be read, or not be set on a folder. For files see
+    /// `State::unmarked`.
+    mark_lost: AtomicBool,
     /// The system keeps names like `con.txt` for devices. A field so that this can be tested on every
     /// system.
     has_device_names: bool,
@@ -80,11 +78,9 @@ pub struct Extractor<'a> {
 
 type LeftFiles = Arc<Mutex<Vec<LeftFile>>>;
 
-/// The quarantine mark of an archive.
 struct Mark {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    value: Vec<u8>,
-    /// The disk keeps the attributes of `x` in a file `._x`.
+    value: DownloadMark,
+    /// The disk keeps the attributes of `x` in a file `._x`. Only on macOS.
     beside: bool,
 }
 
@@ -124,6 +120,8 @@ struct State {
     /// How often the user was asked about an entry, by `Slot::key`.
     questions: HashMap<String, u32>,
     links: Vec<Link>,
+    /// Files that should have the mark of the archive and do not.
+    unmarked: HashSet<PathBuf>,
     skipped: Vec<SkippedEntry>,
     /// Set when only one entry is extracted.
     wanted: Option<Wanted>,
@@ -406,8 +404,8 @@ impl<'a> Extractor<'a> {
             tracker,
             cancel,
             state: Mutex::default(),
-            quarantine: OnceLock::new(),
-            quarantine_lost: AtomicBool::new(false),
+            mark: OnceLock::new(),
+            mark_lost: AtomicBool::new(false),
             has_device_names: cfg!(windows),
             succeeded: false,
             left: LeftFiles::default(),
@@ -447,17 +445,16 @@ impl<'a> Extractor<'a> {
     /// Give every file and folder that this extraction makes the quarantine mark `value`. A mark
     /// that cannot be set is reported once and fails nothing. Does nothing on other systems.
     pub fn with_quarantine(self, value: Option<Vec<u8>>) -> Self {
-        if let Some(value) = value {
-            self.set_quarantine(value);
+        if let Some(value) = value.filter(|_| cfg!(target_os = "macos")) {
+            self.set_mark(DownloadMark::new(value));
         }
         self
     }
 
     /// Does nothing if there is a mark already.
-    #[cfg(target_os = "macos")]
-    fn set_quarantine(&self, value: Vec<u8>) {
-        let beside = keeps_attributes_beside(&self.root, &value);
-        if self.quarantine.set(Mark { value, beside }).is_ok() {
+    fn set_mark(&self, value: DownloadMark) {
+        let beside = cfg!(target_os = "macos") && keeps_attributes_beside(&self.root, &value);
+        if self.mark.set(Mark { value, beside }).is_ok() {
             // The destination may have been made already.
             for (path, _) in &self.lock().new_dirs {
                 self.mark_dir(path);
@@ -465,25 +462,16 @@ impl<'a> Extractor<'a> {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
-    fn set_quarantine(&self, _value: Vec<u8>) {}
-
     /// Tell which files the archive is read from, before the first entry. They are never replaced,
-    /// whoever allows it: the rest of the archive would be lost. If one of them has a quarantine
-    /// mark, what is extracted gets it.
+    /// whoever allows it: the rest of the archive would be lost. If one of them is marked as
+    /// downloaded, what is extracted gets that mark.
     pub(crate) fn add_volumes(&self, volumes: &[PathBuf]) {
         let ids: Vec<FileId> = volumes.iter().flat_map(|path| files_behind(path)).collect();
         self.lock().volumes.extend(ids);
-        let mut unread = false;
-        for path in volumes {
-            match quarantine_of(path) {
-                Ok(None) => {}
-                Ok(Some(mark)) => return self.set_quarantine(mark),
-                Err(_) => unread = true,
-            }
-        }
-        if unread {
-            self.quarantine_lost();
+        match DownloadMark::of_archive(volumes) {
+            Ok(Some(mark)) => self.set_mark(mark),
+            Ok(None) => {}
+            Err(_) => self.mark_lost(),
         }
     }
 
@@ -500,53 +488,42 @@ impl<'a> Extractor<'a> {
     }
 
     /// The archive is marked, or may be, and what is extracted will not be.
-    fn quarantine_lost(&self) {
-        self.quarantine_lost.store(true, Ordering::Relaxed);
+    fn mark_lost(&self) {
+        self.mark_lost.store(true, Ordering::Relaxed);
     }
 
-    #[cfg(target_os = "macos")]
-    fn mark_file(&self, file: &File) {
-        use xattr::FileExt;
-        if let Some(Mark { value, .. }) = self.quarantine.get()
-            && file.set_xattr(QUARANTINE, value).is_err()
-        {
-            self.quarantine_lost();
-        }
+    /// Mark a file that has no name of its own yet. False if that is not possible.
+    fn mark_file(&self, file: &NamedTempFile) -> bool {
+        self.mark.get().is_none_or(|mark| mark.value.set_on(file.as_file(), file.path()).is_ok())
     }
-
-    #[cfg(not(target_os = "macos"))]
-    fn mark_file(&self, _file: &File) {}
 
     /// Never follows a link.
-    #[cfg(target_os = "macos")]
     fn mark_dir(&self, path: &Path) {
-        if let Some(Mark { value, .. }) = self.quarantine.get()
-            && xattr::set(path, QUARANTINE, value).is_err()
-        {
-            self.quarantine_lost();
+        if self.mark.get().is_some_and(|mark| mark.value.set_on_dir(path).is_err()) {
+            self.mark_lost();
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
-    fn mark_dir(&self, _path: &Path) {}
-
-    /// Look for the mark on a file that was just put in place.
-    #[cfg(target_os = "macos")]
-    fn check_mark(&self, path: &Path) {
-        let Some(Mark { value, .. }) = self.quarantine.get() else { return };
-        match xattr::get(path, QUARANTINE) {
-            Ok(Some(found)) if found == *value => {}
-            // A mode can forbid reading it, which does not say that it is gone.
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
-            _ => self.quarantine_lost(),
+    /// Look for the mark on a file that was just put in place. `is_set` tells whether it could be set
+    /// before.
+    fn check_mark(&self, state: &mut State, path: &Path, is_set: bool) {
+        // A mode can forbid reading it, which does not say that it is gone.
+        if self.mark.get().is_some_and(|mark| !mark.value.is_on(path).unwrap_or(is_set)) {
+            state.unmarked.insert(path.to_path_buf());
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
-    fn check_mark(&self, _path: &Path) {}
+    /// Tell how many files are there without the mark, also after an error or a cancel: a file that has
+    /// replaced an older one stays. Call when everything is in place, or removed.
+    fn count_unmarked(&self, state: &State, is_reached: impl Fn(&Path) -> bool) -> u64 {
+        let is_there = |path: &&PathBuf| is_reached(path) && fs::symlink_metadata(path).is_ok();
+        let count = state.unmarked.iter().filter(is_there).count() as u64;
+        self.tracker.set_unmarked_files(count);
+        count
+    }
 
     fn attributes_beside(&self) -> bool {
-        self.quarantine.get().is_some_and(|mark| mark.beside)
+        self.mark.get().is_some_and(|mark| mark.beside)
     }
 
     /// Reports an entry with a name that cannot be used here, and says whether it is one. That can
@@ -700,6 +677,7 @@ impl<'a> Extractor<'a> {
             average_speed_mb_s: snap.speed_mb_s,
             volume_count,
             skipped,
+            unmarked_files: tracker.unmarked_files(),
         })
     }
 
@@ -728,11 +706,13 @@ impl<'a> Extractor<'a> {
         for (entry, file) in left {
             state.report(&entry, file.to_string());
         }
+        let unmarked = self.count_unmarked(&state, &is_reached);
         drop(is_reached);
         restore_dirs(&mut state);
-        if self.quarantine_lost.load(Ordering::Relaxed) {
+        // The apps for Windows show the number of files.
+        if cfg!(not(windows)) && (unmarked > 0 || self.mark_lost.load(Ordering::Relaxed)) {
             let dest = self.dest.display().to_string();
-            state.report(&dest, "the \"downloaded from the internet\" mark could not be kept");
+            state.report(&dest, LOST);
         }
         let skipped = std::mem::take(&mut state.skipped);
         drop(state);
@@ -987,6 +967,8 @@ impl<'a> Extractor<'a> {
         if let Some(beside) = beside {
             let _ = fs::remove_file(beside);
         }
+        // Another file may have had this name.
+        state.unmarked.remove(&path);
         let landed = state.add_file(&path, replaced.as_ref())?;
         if slot.is_link
             && replaced.is_some()
@@ -1037,6 +1019,7 @@ impl<'a> Extractor<'a> {
         // Now all names are free that this extraction had taken.
         let left = settle(&mut state, &is_reached).into_iter().map(|(_, file)| file);
         self.left.lock().unwrap_or_else(|e| e.into_inner()).extend(left);
+        self.count_unmarked(&state, &is_reached);
         // Parents are made before what is in them.
         for (path, id) in new_dirs.into_iter().rev() {
             if is_reached(&path) && id_of(&path).is_ok_and(|now| now == id) {
@@ -1198,7 +1181,7 @@ impl<'a> Extractor<'a> {
             }
             Ok(temp) => {
                 if let Some(landed) = self.place(state, slot, temp.into_temp_path())? {
-                    self.check_mark(&landed.path);
+                    self.check_mark(state, &landed.path, true);
                     self.tracker.inc_files(1);
                 }
             }
@@ -1340,7 +1323,7 @@ impl OutFile<'_> {
         extractor.cancel.check()?;
         let temp = self.out.into_inner().into_inner().map_err(|e| e.into_error())?;
         // Before the mode, which may forbid it, and before the file has its name.
-        extractor.mark_file(temp.as_file());
+        let is_marked = extractor.mark_file(&temp);
         let details = set_details(temp.as_file(), self.meta);
         // Closes the file: Windows cannot rename an open one.
         let temp = temp.into_temp_path();
@@ -1349,7 +1332,7 @@ impl OutFile<'_> {
         let Some(landed) = extractor.place(&mut state, &self.slot, temp)? else {
             return Ok(());
         };
-        extractor.check_mark(&landed.path);
+        extractor.check_mark(&mut state, &landed.path, is_marked);
         if let Err(e) = details {
             report_details(&mut state, &self.slot.name, &e);
         }
@@ -1378,29 +1361,11 @@ fn attributes_file(path: &Path) -> PathBuf {
 
 /// Whether macOS keeps the attributes of files in `folder` in files beside them, found by marking
 /// a temporary file there. Nothing is left behind.
-#[cfg(target_os = "macos")]
-fn keeps_attributes_beside(folder: &Path, value: &[u8]) -> bool {
-    use xattr::FileExt;
+fn keeps_attributes_beside(folder: &Path, value: &DownloadMark) -> bool {
     let Ok(probe) = temp_builder().tempfile_in(folder) else {
         return false;
     };
-    probe.as_file().set_xattr(QUARANTINE, value).is_ok()
-        && attributes_file(probe.path()).is_file()
-}
-
-/// The "downloaded from the internet" mark of an archive.
-#[cfg(target_os = "macos")]
-fn quarantine_of(archive: &Path) -> io::Result<Option<Vec<u8>>> {
-    match xattr::get_deref(archive, QUARANTINE) {
-        // A disk that cannot have the mark.
-        Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => Ok(None),
-        result => result,
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn quarantine_of(_archive: &Path) -> io::Result<Option<Vec<u8>>> {
-    Ok(None)
+    value.set_on(probe.as_file(), probe.path()).is_ok() && attributes_file(probe.path()).is_file()
 }
 
 fn exists(path: &Path) -> io::Result<bool> {

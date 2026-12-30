@@ -113,11 +113,14 @@ pub fn set_enabled(enable: bool) -> Result<ContextMenuStatus, String> {
     compress_file
         .set_value("Icon", &icon_val)
         .map_err(|e| e.to_string())?;
+    compress_file
+        .set_value("MultiSelectModel", &"Player")
+        .map_err(|e| e.to_string())?;
     let (compress_file_cmd, _) = hkcu
         .create_subkey(r"Software\Classes\*\shell\RustyRAR.Compress\command")
         .map_err(|e| e.to_string())?;
     compress_file_cmd
-        .set_value("", &format!("\"{exe_str}\" create \"%1.zip\" \"%1\""))
+        .set_value("", &format!("\"{exe_str}\" create \"%1.zip\" %*"))
         .map_err(|e| e.to_string())?;
 
     let (compress_dir, _) = hkcu
@@ -129,11 +132,14 @@ pub fn set_enabled(enable: bool) -> Result<ContextMenuStatus, String> {
     compress_dir
         .set_value("Icon", &icon_val)
         .map_err(|e| e.to_string())?;
+    compress_dir
+        .set_value("MultiSelectModel", &"Player")
+        .map_err(|e| e.to_string())?;
     let (compress_dir_cmd, _) = hkcu
         .create_subkey(r"Software\Classes\Directory\shell\RustyRAR.Compress\command")
         .map_err(|e| e.to_string())?;
     compress_dir_cmd
-        .set_value("", &format!("\"{exe_str}\" create \"%1.zip\" \"%1\""))
+        .set_value("", &format!("\"{exe_str}\" create \"%1.zip\" %*"))
         .map_err(|e| e.to_string())?;
 
     // Register in Windows "Open with..." menu for supported archive extensions

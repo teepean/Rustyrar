@@ -2,7 +2,7 @@
 
 <h1 align="center">RustyRAR</h1>
 
-<p align="center"><b>A fast, memory-safe archive manager for Windows, macOS and Linux.</b><br>
+<p align="center"><b>A fast archive manager for Windows, macOS and Linux. RAR archives are extract-only: RustyRAR cannot create .rar files.</b><br>
 Written in Rust. Build the <a href="#mac-app">native Mac app</a> or the <a href="#linux">native Linux app</a>.</p>
 
 <p align="center">
@@ -22,12 +22,9 @@ Written in Rust. Build the <a href="#mac-app">native Mac app</a> or the <a href=
 
 ### Download
 
-| | Windows x64 |
-| --- | --- |
-| **Installer (Recommended)** | [RustyRAR-v0.3.1-windows-x64-setup.exe](https://github.com/Sujalx77/Rustyrar/releases/latest/download/RustyRAR-v0.3.1-windows-x64-setup.exe) |
-| **Portable Bundle** | [RustyRAR-v0.3.1-windows-x64.zip](https://github.com/Sujalx77/Rustyrar/releases/latest/download/RustyRAR-v0.3.1-windows-x64.zip) |
-| **GUI Binary Only** | [rustyrar-desktop.exe](https://github.com/Sujalx77/Rustyrar/releases/latest/download/rustyrar-desktop.exe) |
-| **CLI Binary Only** | [rustyrar.exe](https://github.com/Sujalx77/Rustyrar/releases/latest/download/rustyrar.exe) |
+| | Windows x64 | macOS (Universal) |
+| --- | --- | --- |
+| **Installer (Recommended)** | [RustyRAR-windows-x64-setup.exe](https://github.com/Sujalx77/Rustyrar/releases/latest/download/RustyRAR-windows-x64-setup.exe) | [RustyRAR-macos-universal.dmg](https://github.com/Sujalx77/Rustyrar/releases/latest/download/RustyRAR-macos-universal.dmg) |
 
 [All releases](https://github.com/Sujalx77/Rustyrar/releases) · [SHA-256 checksums](https://github.com/Sujalx77/Rustyrar/releases/latest/download/SHA256SUMS.txt)
 
@@ -85,7 +82,7 @@ Right-click any archive in Windows Explorer and choose **Extract Here**, **Extra
 | `.cab`† | Yes | Yes | Extract-only | - |
 | `.lha` / `.lzh`† | Yes | Yes | Extract-only | - |
 
-<sub>*RAR creation uses a proprietary format; use `.7z` or `.zip` when creating archives.</sub><br>
+<sub>*RAR creation uses a proprietary format; RustyRAR cannot create .rar files and uses the bundled UnRAR library (C/C++) to extract them. Use `.7z` or `.zip` when creating archives.</sub><br>
 <sub>†Read-only, and on macOS only.</sub>
 
 ## Mac App
@@ -113,7 +110,7 @@ The script builds the app, puts it in the Applications folder and turns on the F
 
 ### Install from a Release
 
-Some [releases](https://github.com/Sujalx77/Rustyrar/releases) have a file for the Mac, with a name that ends in `-macos-universal.dmg`. The files up to version 0.3.16 hold an older app that works differently from the one described here. For later versions:
+Some [releases](https://github.com/Sujalx77/Rustyrar/releases) have a file for the Mac, with a name that ends in `-macos-universal.dmg`. The files up to version 0.3.21 hold an older app that works differently from the one described here. For later versions:
 
 1. Open the file and drag RustyRAR to Applications. If macOS asks whether to replace an older RustyRAR, quit that one first.
 2. Open RustyRAR from the Applications folder. macOS will probably refuse, see [If macOS Refuses to Open the App](#if-macos-refuses-to-open-the-app).
@@ -158,7 +155,7 @@ See [Known limits of the Mac app](docs/mac-known-limits.md), for example if the 
 Both executables share the same Rust engine (`rustyrar-core`):
 
 - **`rustyrar-desktop.exe`** — Visual desktop explorer, preview pane, drag-and-drop, standalone extraction box, themes (Light / Dark / Soft Gray), and built-in updater.
-- **`rustyrar.exe`** — Fast, zero-dependency terminal CLI for scripts and automation.
+- **`rustyrar.exe`** — Fast terminal CLI for scripts and automation (no extra runtime when built with the MSVC toolchain; GNU-toolchain builds need `libwinpthread-1.dll`, which the installer bundles).
 
 ```powershell
 rustyrar.exe list bundle.zip
@@ -166,6 +163,8 @@ rustyrar.exe create backup.zip .\folder --level maximum --password "secret"
 rustyrar.exe extract bundle.7z --to-folder
 rustyrar.exe extract bundle.rar --here
 rustyrar.exe test bundle.zip
+rustyrar.exe list old.zip --encoding shift-jis
+rustyrar.exe utf8-names old.zip new.zip
 ```
 
 `--level ultra` makes the smallest `.7z`, slower and with more memory; other formats treat it like `maximum`. These `create` options are for 7Z only, and what you leave out comes from the level:

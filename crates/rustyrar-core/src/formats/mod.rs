@@ -1,3 +1,4 @@
+mod add;
 #[cfg(target_os = "macos")]
 mod cab_table;
 #[cfg(target_os = "macos")]
@@ -13,7 +14,10 @@ pub mod tar_fmt;
 mod tar_sparse;
 #[cfg(target_os = "macos")]
 mod xz_index;
+pub(crate) mod zip_add;
 pub mod zip_fmt;
+mod zip_names;
+pub mod zip_utf8;
 pub mod zstd_fmt;
 
 use std::collections::{HashMap, HashSet};
@@ -580,6 +584,7 @@ pub fn build_listing_from_volumes(
         unsafe_entries: Vec::new(),
         unsafe_entry_count: 0,
         size_hint: None,
+        name_encoding: None,
     })
 }
 

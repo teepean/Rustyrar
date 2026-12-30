@@ -37,6 +37,7 @@ impl Fixture {
             password: None,
             selected_entries: selected.iter().map(|name| (*name).to_owned()).collect(),
             overwrite: false,
+            name_encoding: Default::default(),
         };
         let result = extract_archive(&opts, 1, &ProgressTracker::noop("x"), &CancelToken::new());
         let mut names: Vec<_> = fs::read_dir(out.path())
@@ -335,6 +336,7 @@ fn extract_here(archive: &Path, overwrite: bool) -> OperationSummary {
         password: None,
         selected_entries: Vec::new(),
         overwrite,
+        name_encoding: Default::default(),
     };
     extract_archive(&opts, 1, &ProgressTracker::noop("x"), &CancelToken::new()).unwrap()
 }
@@ -365,6 +367,7 @@ fn the_mark_of_a_volume_that_only_the_library_finds_counts() {
         password: None,
         selected_entries: Vec::new(),
         overwrite: false,
+        name_encoding: Default::default(),
     };
     let tracker = ProgressTracker::noop("x");
     let summary = extract_archive(&opts, 1, &tracker, &CancelToken::new()).unwrap();
