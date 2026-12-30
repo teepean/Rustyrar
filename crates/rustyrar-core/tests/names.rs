@@ -118,3 +118,51 @@ fn no_name_is_too_strange() {
         assert!(matches!(below[..], [Component::Normal(_)]), "{name:?}: {to:?}");
     }
 }
+
+/// Windows keeps these names for devices. Everywhere else they are ordinary, so an archive with them has
+/// to work like any other.
+#[cfg(unix)]
+#[test]
+fn names_of_windows_devices_are_ordinary_elsewhere() {
+    use rustyrar_core::{PreviewContent, extract_entry_to, preview_entry};
+    const DEVICES: [&str; 6] = ["aux.c", "nul.txt", "con.md", "CON", "com1/lpt9.log", "prn/x"];
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    for name in DEVICES {
+        fs::create_dir_all(src.join(name).parent().unwrap()).unwrap();
+        fs::write(src.join(name), name).unwrap();
+    }
+    let (tracker, cancel) = (ProgressTracker::noop("x"), CancelToken::new());
+    for format in &FORMATS[..5] {
+        let archive = tmp.path().join(format!("t.{}", format.extension()));
+        let opts = CreateOptions {
+            inputs: vec![src.clone()],
+            output_path: archive.clone(),
+            format: *format,
+            ..CreateOptions::default()
+        };
+        create_archive(&opts, &tracker, &cancel).unwrap();
+        let listing = list_archive(&archive, None).unwrap();
+        assert!(listing.unsafe_entries.is_empty());
+        assert_eq!(listing.entry_count, DEVICES.len());
+        assert!(test_archive(&archive, None, &tracker, &cancel).unwrap().ok);
+        let opts = ExtractOptions {
+            archive_path: archive.clone(),
+            target: ExtractTarget::Custom(tmp.path().join(format!("{format:?}"))),
+            password: None,
+            selected_entries: Vec::new(),
+            overwrite: false,
+        };
+        let summary = extract_archive(&opts, 0, &tracker, &cancel).unwrap();
+        assert!(summary.skipped.is_empty(), "{format:?}: {:?}", summary.skipped);
+        for name in DEVICES {
+            let entry = format!("src/{name}");
+            assert_eq!(fs::read_to_string(summary.output_path.join(&entry)).unwrap(), name);
+            let preview = preview_entry(&archive, &entry, None).unwrap();
+            assert!(matches!(preview, PreviewContent::Text { text, .. } if text == name));
+            let alone = tmp.path().join(format!("alone-{format:?}"));
+            let path = extract_entry_to(&archive, &entry, None, &alone, &tracker, &cancel).unwrap().path;
+            assert_eq!(fs::read_to_string(path).unwrap(), name);
+        }
+    }
+}

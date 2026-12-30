@@ -4,16 +4,11 @@ use crate::RustyRarError;
 
 /// Check an untrusted archive entry path and return it as a clean path below the destination.
 ///
-/// Zip-Slip protection, together with `Extractor`, which looks for links on the disk:
-/// - Rejects NUL bytes, drive prefixes (`C:\`; on Windows any `:`), UNC prefixes (`\\host\share`), root `/`, and `..`.
-/// - Normalizes Windows and POSIX separators (`\` -> `/`).
-/// - Rejects Windows reserved device names (`CON`, `NUL`, `COM1`, etc.).
+/// Zip-Slip protection, together with `Extractor`, which looks for links on the disk: the
+/// rules of `normalize_archive_entry_path` hold, and the path must not be empty.
+///
+/// Names of Windows devices are not unsafe: `Extractor` skips them where they are not files.
 pub(crate) fn clean_entry_path(raw_entry_path: &str) -> Result<String, RustyRarError> {
-    clean_entry_path_for(raw_entry_path, cfg!(windows))
-}
-
-/// `windows` is a parameter so that the Windows rule can be tested on every system.
-fn clean_entry_path_for(raw_entry_path: &str, windows: bool) -> Result<String, RustyRarError> {
     let rel = normalize_archive_entry_path(raw_entry_path)?;
     if rel.is_empty() {
         return Err(RustyRarError::UnsafePath {
@@ -21,29 +16,19 @@ fn clean_entry_path_for(raw_entry_path: &str, windows: bool) -> Result<String, R
             reason: "empty entry path".to_owned(),
         });
     }
-
-    for segment in rel.split('/') {
-        // Joining a part like `C:evil.txt` replaces the whole path on Windows, wherever it is in
-        // the name. `file.txt:stream` would write to an alternate data stream.
-        if windows && segment.contains(':') {
-            return Err(RustyRarError::UnsafePath {
-                entry: raw_entry_path.to_owned(),
-                reason: format!("':' in '{segment}' is forbidden on Windows"),
-            });
-        }
-        if is_windows_reserved_name(segment) {
-            return Err(RustyRarError::UnsafePath {
-                entry: raw_entry_path.to_owned(),
-                reason: format!("reserved Windows device name '{segment}'"),
-            });
-        }
-    }
     Ok(rel)
 }
 
 /// Normalize an archive entry path into clean forward-slash relative segments.
-/// Rejects path traversal (`..`), absolute paths, drive letters, and NUL bytes.
+/// Rejects path traversal (`..`), absolute paths, drive letters (on Windows any `:`), and NUL bytes.
+///
+/// Listing, testing, preview and extraction all use this, so they agree on what is unsafe.
 pub fn normalize_archive_entry_path(raw: &str) -> Result<String, RustyRarError> {
+    normalize_for(raw, cfg!(windows))
+}
+
+/// `windows` is a parameter so that the Windows rule can be tested on every system.
+fn normalize_for(raw: &str, windows: bool) -> Result<String, RustyRarError> {
     if raw.contains('\0') {
         return Err(RustyRarError::UnsafePath {
             entry: raw.to_owned(),
@@ -111,39 +96,31 @@ pub fn normalize_archive_entry_path(raw: &str) -> Result<String, RustyRarError> 
                 reason: "parent directory traversal ('..') is forbidden".to_owned(),
             });
         }
+        // Joining a part like `C:evil.txt` replaces the whole path on Windows, wherever it is in
+        // the name. `file.txt:stream` would write to an alternate data stream.
+        if windows && raw_seg.contains(':') {
+            return Err(RustyRarError::UnsafePath {
+                entry: raw.to_owned(),
+                reason: format!("':' in '{raw_seg}' is forbidden on Windows"),
+            });
+        }
     }
 
     Ok(clean_parts.join("/"))
 }
 
-fn is_windows_reserved_name(segment: &str) -> bool {
-    let stem = segment.split('.').next().unwrap_or(segment);
+/// Whether Windows keeps this name for a device, whatever comes after a `.`.
+pub(crate) fn is_windows_reserved_name(segment: &str) -> bool {
+    // Windows ignores spaces at the end.
+    let stem = segment.split('.').next().unwrap_or(segment).trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return true;
+    }
+    let number = upper.strip_prefix("COM").or_else(|| upper.strip_prefix("LPT"));
+    let mut number = number.unwrap_or_default().chars();
+    // Windows takes these small digits for the others.
+    matches!((number.next(), number.next()), (Some('1'..='9' | '¹' | '²' | '³'), None))
 }
 
 #[cfg(test)]
@@ -160,8 +137,6 @@ mod tests {
             "C:\\Users\\victim\\bad.txt",
             "D:relative_drive.txt",
             "//server/share/file.txt",
-            "dir/CON.txt",
-            "nul",
             "foo\0bar.txt",
         ];
         for bad in bad_cases {
@@ -173,12 +148,23 @@ mod tests {
     /// On Windows, `C:evil.txt` anywhere in a name replaces the whole path when it is joined.
     #[test]
     fn colon_in_any_segment_is_unsafe_on_windows_only() {
-        for name in ["a/C:evil.txt", "./C:/evil.txt", "a\\C:evil.txt", "a/file.txt:stream"] {
-            let res = clean_entry_path_for(name, true);
+        for name in ["ab:c", "a/C:evil.txt", "./C:/evil.txt", "a\\C:evil.txt", "a/file.txt:stream"] {
+            let res = normalize_for(name, true);
             assert!(matches!(res, Err(RustyRarError::UnsafePath { .. })), "'{name}' on Windows");
-            assert!(clean_entry_path_for(name, false).is_ok(), "'{name}' elsewhere");
+            assert!(normalize_for(name, false).is_ok(), "'{name}' elsewhere");
         }
-        assert_eq!(clean_entry_path_for("a/plain.txt", true).unwrap(), "a/plain.txt");
+        assert_eq!(normalize_for("a/plain.txt", true).unwrap(), "a/plain.txt");
+    }
+
+    #[test]
+    fn names_of_windows_devices_are_known_but_not_unsafe() {
+        for name in ["CON", "nul.txt", "aux.c", "Prn.tar.gz", "com1", "LPT9.x", "COM²", "nul .x", "conin$"] {
+            assert!(is_windows_reserved_name(name), "{name}");
+            assert_eq!(clean_entry_path(&format!("d/{name}")).unwrap(), format!("d/{name}"));
+        }
+        for name in ["console", "com", "com0", "com10", "lpt", "a.con", "auxiliary", "nul-", "", "²"] {
+            assert!(!is_windows_reserved_name(name), "{name}");
+        }
     }
 
     #[test]

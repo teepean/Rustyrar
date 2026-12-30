@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::cell::{Cell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 #[cfg(not(windows))]
@@ -37,6 +37,8 @@ struct Source {
     path: PathBuf,
     /// Everything that it reads, in order.
     files: Vec<PathBuf>,
+    /// What it has opened the last time, also if that has failed.
+    opened: RefCell<Vec<PathBuf>>,
     /// Kept until the end of the operation.
     _joined: Option<TempPath>,
 }
@@ -62,10 +64,13 @@ impl Source {
             let mut out = BufWriter::with_capacity(1024 * 1024, file);
             io::copy(&mut reader, &mut out).and_then(|_| out.flush()).map_err(from_io)?;
             let path = joined.to_path_buf();
-            return Ok(Self { volumes, files: vec![path.clone()], path, _joined: Some(joined) });
+            let files = vec![path.clone()];
+            let opened = RefCell::default();
+            return Ok(Self { volumes, files, opened, path, _joined: Some(joined) });
         }
         let path = volumes.first_volume.clone();
-        Ok(Self { files: volumes.volumes.clone(), volumes, path, _joined: None })
+        let files = volumes.volumes.clone();
+        Ok(Self { files, volumes, opened: RefCell::default(), path, _joined: None })
     }
 
     /// Read again what the library has read, to find out whether the disk has failed: it takes a
@@ -599,7 +604,7 @@ fn walk_entries(
     mode: c_uint,
     place: &mut Place,
     cancel: &CancelToken,
-    mut on_entry: impl FnMut(&RarHandle, &RarEntryMeta) -> Result<bool, RustyRarError>,
+    on_entry: impl FnMut(&RarHandle, &RarEntryMeta) -> Result<bool, RustyRarError>,
 ) -> Result<Vec<PathBuf>, RustyRarError> {
     let archive_path = source.path.as_path();
     let password = c_password(password)?;
@@ -643,9 +648,24 @@ fn walk_entries(
         }
     }
 
+    let result = read_entries(source, &handle, open.flags, password.is_some(), place, on_entry);
+    let volumes = handle.take_volumes();
+    source.opened.borrow_mut().clone_from(&volumes);
+    result.map(|()| volumes)
+}
+
+/// `flags` are those of the archive.
+fn read_entries(
+    source: &Source,
+    handle: &RarHandle,
+    flags: c_uint,
+    has_password: bool,
+    place: &mut Place,
+    mut on_entry: impl FnMut(&RarHandle, &RarEntryMeta) -> Result<bool, RustyRarError>,
+) -> Result<(), RustyRarError> {
     // Room for the longest link target that the library reads.
     let mut target = vec![0 as sys::WCHAR; 0x10000];
-    let locked = password.is_some() && open.flags & sys::ROADF_ENCHEADERS != 0;
+    let locked = has_password && flags & sys::ROADF_ENCHEADERS != 0;
     let mut is_first = true;
     loop {
         let mut header: RawHeader = unsafe { std::mem::zeroed() };
@@ -681,17 +701,17 @@ fn walk_entries(
             goes_on: header.flags & sys::RHDF_SPLITAFTER != 0,
             version: header.unp_ver,
             dictionary: header.dict_size,
-            archive_flags: open.flags,
+            archive_flags: flags,
             dos_time: header.file_time,
             crc: header.file_crc,
         };
         place.enter(source, &header);
-        if !on_entry(&handle, &meta)? {
+        if !on_entry(handle, &meta)? {
             break;
         }
         place.in_entry = false;
     }
-    Ok(handle.take_volumes())
+    Ok(())
 }
 
 /// The library also says Unix when it does not know the system.
@@ -780,6 +800,8 @@ pub fn extract_rar(
         }
         skip_entry(handle).map(|()| true)
     });
+    // The library finds more volumes than `resolve_volume_set`.
+    ex.add_volumes(&source.opened.borrow());
     if counted.is_ok() {
         ex.tracker.set_totals(files, bytes);
     }

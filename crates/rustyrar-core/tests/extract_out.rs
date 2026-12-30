@@ -7,7 +7,9 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::SystemTime;
 use tempfile::TempDir;
 
 /// A destination folder inside a private parent, so an escape can be seen and does no harm.
@@ -268,12 +270,61 @@ fn different_names_for_one_path_are_a_conflict() {
     assert_eq!(fx.read("d/a.txt"), "one");
     assert_eq!(fx.read("d/a 2.txt"), "two");
 
+    // Without permission to overwrite, a file of the archive itself is no reason to fail either.
     let fx = Fixture::new();
     let ex = fx.open(false, None);
     put(&ex, "d/a.txt", "one");
-    let res = try_put(&ex, "d\\a.txt", "two");
-    assert!(matches!(res, Err(RustyRarError::AlreadyExists(_))));
+    put(&ex, "d\\a.txt", "two");
+    let summary = done(ex);
     assert_eq!(fx.read("d/a.txt"), "one");
+    assert_eq!(fx.read("d/a 2.txt"), "two");
+    assert_eq!(skipped(&summary), ["d/a.txt"]);
+}
+
+/// Nobody can be asked, and the destination was empty.
+#[cfg(target_os = "macos")]
+#[test]
+fn names_that_a_mac_does_not_tell_apart_are_kept_and_reported() {
+    for overwrite in [false, true] {
+        let fx = Fixture::new();
+        let ex = fx.open(overwrite, None);
+        for name in ["A.txt", "a.txt", "a.TXT", "a 2.txt"] {
+            put(&ex, name, name);
+        }
+        let summary = done(ex);
+        assert_eq!(fx.read("A.txt"), "A.txt");
+        assert_eq!(fx.read("a 2.txt"), "a.txt");
+        assert_eq!(fx.read("a 3.TXT"), "a.TXT");
+        assert_eq!(fx.read("a 2 2.txt"), "a 2.txt");
+        assert_eq!(skipped(&summary), ["a.txt", "a.TXT", "a 2.txt"]);
+        let reasons: Vec<_> = summary.skipped.iter().map(|s| s.reason.as_str()).collect();
+        for (reason, now) in reasons.iter().zip(["'a 2.txt'", "'a 3.TXT'", "'a 2 2.txt'"]) {
+            assert!(reason.contains(now), "{reason}");
+        }
+
+        // A file of the user is still a reason to fail.
+        let fx = Fixture::new();
+        fs::write(fx.dest.join("A.txt"), "the user's").unwrap();
+        if !overwrite {
+            let res = try_put(&fx.open(false, None), "a.txt", "new");
+            assert!(matches!(res, Err(RustyRarError::AlreadyExists(_))));
+        }
+    }
+}
+
+/// A folder cannot get a number, so what is in it is left out, and that is told.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_and_a_folder_that_a_mac_does_not_tell_apart_are_no_error() {
+    let fx = Fixture::new();
+    let ex = fx.open(false, None);
+    put(&ex, "A", "file");
+    assert!(!try_put(&ex, "a/b", "inside").unwrap());
+    put(&ex, "D/x", "inside");
+    put(&ex, "d", "file");
+    let summary = done(ex);
+    assert_eq!((fx.read("A"), fx.read("d 2")), ("file".to_owned(), "file".to_owned()));
+    assert_eq!(skipped(&summary), ["a/b", "d"]);
 }
 
 #[test]
@@ -314,20 +365,15 @@ fn names_differing_only_by_case_or_accents_are_never_lost() {
         ("\u{e9}.txt", "e\u{301}.txt", "e\u{301} 2.txt"),
         ("Dir/f.txt", "dir/f.txt", "dir/f 2.txt"),
     ] {
-        let fx = Fixture::new();
-        let ex = fx.open(true, None);
-        put(&ex, one, "one");
-        put(&ex, two, "two");
-        done(ex);
-        assert_eq!(fx.read(one), "one");
-        assert_eq!(fx.read(kept), "two");
-
-        let fx = Fixture::new();
-        let ex = fx.open(false, None);
-        put(&ex, one, "one");
-        let res = try_put(&ex, two, "two");
-        assert!(matches!(res, Err(RustyRarError::AlreadyExists(_))));
-        assert_eq!(fx.read(one), "one");
+        for overwrite in [false, true] {
+            let fx = Fixture::new();
+            let ex = fx.open(overwrite, None);
+            put(&ex, one, "one");
+            put(&ex, two, "two");
+            assert_eq!(skipped(&done(ex)), [two]);
+            assert_eq!(fx.read(one), "one");
+            assert_eq!(fx.read(kept), "two");
+        }
     }
 }
 
@@ -378,7 +424,7 @@ fn many_threads_share_one_extractor() {
 fn unsafe_names_are_errors() {
     let fx = Fixture::new();
     let ex = fx.open(true, None);
-    for bad in ["../evil", "/etc/evil", "a/../../evil", "C:\\evil", "dir/CON.txt", ""] {
+    for bad in ["../evil", "/etc/evil", "a/../../evil", "C:\\evil", ""] {
         let meta = EntryMeta::default();
         let is_unsafe = |e| matches!(e, RustyRarError::UnsafePath { .. });
         assert!(ex.file(bad, meta).err().is_some_and(is_unsafe), "file '{bad}'");
@@ -915,6 +961,6 @@ mod unix {
         assert_eq!(fx.read("l"), "file");
         assert!(is_link(&fx.dest.join("L 2")));
         assert_eq!(fx.read("real/x"), "x");
-        assert_eq!(skipped(&summary), ["Real"]);
+        assert_eq!(skipped(&summary), ["Real", "L"]);
     }
 }

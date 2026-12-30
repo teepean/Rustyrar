@@ -83,10 +83,12 @@
  *                      names: reading the names has proved the password, also for a preview or one
  *                      entry that is asked for alone.
  *                      Limits: a proof takes 8 bytes of content, and after a refusal at most 32 MiB
- *                      are read to look for it. In a ZIP every requested entry is asked. In a RAR
- *                      and a 7Z each refusal costs a key and the reading, so the search ends after 8
- *                      of them, smallest entries first and then in the order of the archive. If
- *                      that many refuse before one proves the password, the answer is
+ *                      are read to look for it. In a ZIP every requested entry is asked, but
+ *                      after 8 that opened and whose content was then wrong, no more content is
+ *                      read, and only that can prove the password. In a RAR and a 7Z each refusal
+ *                      costs a key and the reading, so the search ends after 8 of them. The smallest
+ *                      entries come first, and then the order of the archive. If the limit of 8 is
+ *                      reached before an entry proves the password, the answer is
  *                      `invalid_password`, as it is without a proof. Then another password or
  *                      fewer entries can help.
  *                      A wrong password gives `damaged` only by a chance that nothing else in the
@@ -143,8 +145,7 @@
  *   the destination, such as "../b.txt" or "/b.txt". They are not in `entries` and not in the counts
  *   and sums. As long as there is one, `extract`, `extract_entry` and `test` refuse the archive with
  *   `unsafe_path`. There are at most 1000 paths, and one of more than 1024 bytes has "…" instead of
- *   its middle. `unsafeEntryCount` is the number of all. Other names can be refused too when they are
- *   extracted, such as "CON".
+ *   its middle. `unsafeEntryCount` is the number of all.
  *   `zipBombRatio` is there only if the archive unpacks to so much more than its size that the user
  *   should be warned. Entries with an unknown size do not count, but a ZST can state a size that could
  *   not be confirmed, and that one does.
@@ -163,7 +164,15 @@
  *   can be long after the answer that allowed it, see rr_replace_cb.
  *   If a file is kept, but its name is so long that no number fits for the new one, the new one is
  *   left out and is in `skipped`.
- *   In the reply, `skipped` has everything that was left out or altered. If a RAR 5 ends too early,
+ *   A file that the archive is read from, also another volume or a link that leads to one, is never
+ *   replaced, whoever allows it. The new file gets a number, and `skipped` tells it.
+ *   Two entries can have one name here, such as "A.txt" and "a.txt" on a disk that ignores case. If
+ *   nobody is asked, both are kept, whatever `overwrite` is, and `skipped` tells the number of the
+ *   second one. That is no `already_exists`.
+ *   Permissions from the archive are limited by the umask of the process.
+ *   If any volume has the mark of a download (com.apple.quarantine), all that is extracted gets it.
+ *   In the reply, `skipped` has everything that was left out or altered. It also has notes about the
+ *   whole archive, with the name of the archive as `path`, see `test`. If a RAR 5 ends too early,
  *   what is there is extracted, and `skipped` has the name of the archive with that reason. But if
  *   something in `selectedEntries` is not there then, the error is `damaged`. `extract_entry` does
  *   the same, and `list` does not tell.
@@ -298,7 +307,7 @@ enum : int32_t {
 #else
 enum {
 #endif
-    /* Replace the file that is there. */
+    /* Replace the file that is there. If the archive is read from it, this means to keep both. */
     RR_CONFLICT_REPLACE = 0,
     /* Keep both. The new file gets a number. */
     RR_CONFLICT_KEEP_BOTH = 1,

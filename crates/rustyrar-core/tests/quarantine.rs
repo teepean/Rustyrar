@@ -207,6 +207,24 @@ fn a_split_archive_takes_the_mark_of_its_first_volume() {
     assert_eq!(mark_of(&dest.join(FILES[0])).as_deref(), Some(MARK));
 }
 
+/// Such as when only a later part was downloaded again.
+#[test]
+fn the_mark_of_any_volume_counts() {
+    for format in [ArchiveFormat::Zip, ArchiveFormat::SevenZ, ArchiveFormat::TarGz] {
+        for marked in ["002", "003"] {
+            let tmp = TempDir::new().unwrap();
+            archive(tmp.path(), format, Some(4096));
+            let volume = |number: &str| tmp.path().join(format!("t.{}.{number}", format.extension()));
+            set_mark(&volume(marked), MARK);
+            let dest = tmp.path().join("dest");
+            assert_eq!(reasons(&extract(&volume("001"), &dest)), [""; 0]);
+            for name in FILES.iter().chain(&FOLDERS) {
+                assert_eq!(mark_of(&dest.join(name)).as_deref(), Some(MARK), "{format:?} {marked} {name}");
+            }
+        }
+    }
+}
+
 #[test]
 fn an_archive_opened_through_a_link_gives_its_mark() {
     let tmp = TempDir::new().unwrap();

@@ -1,8 +1,6 @@
 use std::path::{Path, PathBuf};
 
 use crate::detect::{archive_folder_stem, detect_format, detect_format_with};
-#[cfg(target_os = "macos")]
-use crate::extract_out::QUARANTINE;
 use crate::extract_out::{ConflictHandler, Extractor, ReplaceCheck};
 use crate::formats::{libarchive_fmt, rar_fmt, sevenz_fmt, tar_fmt, zip_fmt, zstd_fmt};
 use crate::model::{
@@ -227,7 +225,7 @@ pub fn extract_entry_to(
 
 /// Give the selected entries, or all, to `ex`, and return it to be finished.
 fn extract_into<'a>(
-    mut ex: Extractor<'a>,
+    ex: Extractor<'a>,
     path: &Path,
     volumes: &VolumeSet,
     format: ArchiveFormat,
@@ -236,10 +234,7 @@ fn extract_into<'a>(
     threads: usize,
 ) -> Result<Extractor<'a>, RustyRarError> {
     let pw = password.filter(|s| !s.is_empty());
-    match quarantine_of(&volumes.first_volume) {
-        Ok(mark) => ex = ex.with_quarantine(mark),
-        Err(_) => ex.quarantine_lost(),
-    }
+    ex.add_volumes(&volumes.volumes);
     let result = match format {
         ArchiveFormat::Zip => zip_fmt::extract_zip(path, pw, selected, threads, &ex),
         ArchiveFormat::SevenZ => sevenz_fmt::extract_7z(path, pw, selected, &ex),
@@ -258,21 +253,6 @@ fn extract_into<'a>(
     };
     hint_at_lost_volume(result, volumes)?;
     Ok(ex)
-}
-
-/// The "downloaded from the internet" mark of an archive.
-#[cfg(target_os = "macos")]
-fn quarantine_of(archive: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    match xattr::get_deref(archive, QUARANTINE) {
-        // A disk that cannot have the mark.
-        Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => Ok(None),
-        result => result,
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn quarantine_of(_archive: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    Ok(None)
 }
 
 /// Create an archive (`.zip`, `.7z`, `.tar`, `.tar.gz`, `.tar.zst`, `.gz`, `.zst`) with optional

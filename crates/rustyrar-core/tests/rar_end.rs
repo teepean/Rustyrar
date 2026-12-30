@@ -318,3 +318,59 @@ fn the_older_format_is_not_checked() {
     let bytes = [&b"Rar!\x1a\x07\0"[..], &main, &block(&file), data].concat();
     fx.assert_whole(&fx.write("old.rar", &bytes), &["a"]);
 }
+
+/// Two volumes whose names only the library puts together, with the files `vol2.rar` and `b`.
+#[cfg(unix)]
+fn oddly_named(fx: &Fixture) -> [PathBuf; 2] {
+    let first = [SIGNATURE, &block(&[1, 0, 1]), &file("vol2.rar"), &block(&[5, 0, 1])].concat();
+    let second = [SIGNATURE, &block(&[1, 0, 3, 1]), &file("b"), &block(&END)].concat();
+    [fx.write("vol1.rar", &first), fx.write("vol2.rar", &second)]
+}
+
+#[cfg(unix)]
+fn extract_here(archive: &Path, overwrite: bool) -> OperationSummary {
+    let opts = ExtractOptions {
+        archive_path: archive.to_owned(),
+        target: ExtractTarget::Here,
+        password: None,
+        selected_entries: Vec::new(),
+        overwrite,
+    };
+    extract_archive(&opts, 1, &ProgressTracker::noop("x"), &CancelToken::new()).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_volume_that_only_the_library_finds_is_not_replaced() {
+    let fx = Fixture::new();
+    let [first, second] = oddly_named(&fx);
+    let before = fs::read(&second).unwrap();
+    let summary = extract_here(&first, true);
+    assert_eq!(fs::read(&second).unwrap(), before);
+    assert!(fx.0.path().join("vol2 2.rar").is_file() && fx.0.path().join("b").is_file());
+    let told = notes(&summary);
+    assert!(told.len() == 1 && told[0].0 == "vol2.rar" && told[0].1.contains("'vol2 2.rar'"), "{told:?}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_mark_of_a_volume_that_only_the_library_finds_counts() {
+    const NAME: &str = "com.apple.quarantine";
+    let fx = Fixture::new();
+    let [first, second] = oddly_named(&fx);
+    xattr::set(&second, NAME, b"0083;00000000;Test;").unwrap();
+    let opts = ExtractOptions {
+        archive_path: first,
+        target: ExtractTarget::ToFolder,
+        password: None,
+        selected_entries: Vec::new(),
+        overwrite: false,
+    };
+    let tracker = ProgressTracker::noop("x");
+    let summary = extract_archive(&opts, 1, &tracker, &CancelToken::new()).unwrap();
+    assert!(summary.skipped.is_empty(), "{:?}", summary.skipped);
+    for name in ["", "vol2.rar", "b"] {
+        let path = summary.output_path.join(name);
+        assert_eq!(xattr::get(&path, NAME).unwrap().as_deref(), Some(&b"0083;00000000;Test;"[..]), "'{name}'");
+    }
+}
