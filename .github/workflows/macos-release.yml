@@ -1,5 +1,9 @@
 name: macOS Release (scheduled)
 
+# Adds the app for the Mac to a release that release.yml has made.
+# - Every night: to the latest release, if it does not have the app yet. GitHub does not count a
+#   pre-release as the latest one, so for that, start this by hand with its tag.
+# - By hand: to any release since v0.3.14. This replaces an app that is there.
 on:
   schedule:
     - cron: "0 2 * * *"
@@ -9,30 +13,81 @@ on:
         description: "Release tag to build for (e.g. v0.3.17). Leave empty for the latest release."
         required: false
 
+# Only the last job may write, and it runs nothing from the source code of the tag.
 permissions:
-  contents: write
+  contents: read
+
+# Two runs would replace the same files.
+concurrency:
+  group: macos-release
 
 jobs:
-  build-macos:
-    runs-on: macos-latest
+  target:
+    name: Find the release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.target.outputs.tag }}
+      version: ${{ steps.target.outputs.version }}
+      build: ${{ steps.target.outputs.build }}
     steps:
-      - name: Resolve target release tag
-        id: tag
+      - name: Find the tag, and whether there is something to do
+        id: target
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.event.inputs.tag }}
         run: |
-          if [ -n "${{ github.event.inputs.tag }}" ]; then
-            TAG="${{ github.event.inputs.tag }}"
-          else
-            TAG=$(gh release view --repo "${{ github.repository }}" --json tagName -q .tagName)
+          if [ -z "$TAG" ]; then
+            TAG="$(gh release view --repo "$REPOSITORY" --json tagName -q .tagName)"
           fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "Target tag: $TAG"
+          VERSION="${TAG#v}"
+          # This also stops if there is no release for the tag.
+          ASSETS="$(gh release view "$TAG" --repo "$REPOSITORY" --json assets \
+            -q '.assets[] | select(.state == "uploaded") | .name')"
+          BUILD=true
+          # The last job uploads this file after all others. So a release that gets its first app is
+          # complete with it, and a run that broke off before is repeated the next night.
+          if [ "$EVENT" = schedule ] && grep -Fxq "RustyRAR-v$VERSION-macos-universal.dmg" <<< "$ASSETS"; then
+            BUILD=false
+            echo "$TAG has the app already. To replace it, start this workflow by hand."
+          fi
+          echo "Target tag: $TAG, build: $BUILD"
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "build=$BUILD"
+          } >> "$GITHUB_OUTPUT"
 
+  # The tests on a Mac are not repeated here, and release.yml leaves them out too, as Mac runners can
+  # keep a release waiting. ci.yml runs them for every push to a branch, so the commit of the tag was
+  # tested when its branch was pushed. Look at that run before you make a tag.
+  build-macos:
+    needs: target
+    if: needs.target.outputs.build == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: ${{ steps.tag.outputs.tag }}
+          ref: ${{ needs.target.outputs.tag }}
+          persist-credentials: false
+
+      # Before v0.3.9 there was no script, and before v0.3.14 it ignored the option and built only for
+      # the Mac it ran on. That must not get the name "universal".
+      - name: Check that this version can be built for both architectures
+        env:
+          TAG: ${{ needs.target.outputs.tag }}
+        run: |
+          if [ ! -f macos/build-app.sh ]; then
+            echo "::error::$TAG has no macos/build-app.sh, so there is no Mac app to build. The first version that works here is v0.3.14."
+            exit 1
+          fi
+          if ! grep -q -e --universal macos/build-app.sh; then
+            echo "::error::The macos/build-app.sh of $TAG cannot build a universal app. The first version that works here is v0.3.14."
+            exit 1
+          fi
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -42,53 +97,95 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: crates/rustyrar-native -> target
-
-      - name: Resolve version
-        id: version
-        run: |
-          VER="${{ steps.tag.outputs.tag }}"
-          VER="${VER#v}"
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          workspaces: |
+            . -> target
+            crates/rustyrar-native -> target
 
       - name: Build RustyRAR.app with Finder Sync Extension (Universal)
         run: |
           chmod +x macos/build-app.sh
           ./macos/build-app.sh --universal
+          # Up to version 0.3.21, the script builds an older app in another folder.
+          APP="macos/build/RustyRAR.app"
+          IS_NEW_APP=true
+          if [ ! -d "$APP" ]; then
+            APP="crates/rustyrar-native/target/release/RustyRAR.app"
+            IS_NEW_APP=false
+          fi
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          echo "IS_NEW_APP=$IS_NEW_APP" >> "$GITHUB_ENV"
+
+      # The older app was never made to pass this.
+      - name: Check architectures and signature
+        if: env.IS_NEW_APP == 'true'
+        run: |
+          for PROGRAM in "$APP/Contents/MacOS/"* "$APP/Contents/PlugIns/"*.appex/Contents/MacOS/*; do
+            lipo -archs "$PROGRAM"
+            lipo "$PROGRAM" -verify_arch arm64
+            lipo "$PROGRAM" -verify_arch x86_64
+          done
+          codesign --verify --deep --strict --verbose=2 "$APP"
 
       - name: Package DMG
+        env:
+          VERSION: ${{ needs.target.outputs.version }}
         run: |
-          VER="${{ steps.version.outputs.version }}"
           STAGING="$(mktemp -d)"
-          cp -R "crates/rustyrar-native/target/release/RustyRAR.app" "$STAGING/RustyRAR.app"
+          cp -R "$APP" "$STAGING/RustyRAR.app"
           ln -s /Applications "$STAGING/Applications"
-          mkdir -p "target/release"
+          mkdir -p dist
           hdiutil create \
             -volname "RustyRAR" \
             -srcfolder "$STAGING" \
             -ov -format UDZO \
-            "target/release/RustyRAR-v${VER}-macos-universal.dmg"
-          rm -rf "$STAGING"
-          cp "target/release/RustyRAR-v${VER}-macos-universal.dmg" "target/release/RustyRAR-macos-universal.dmg"
+            "dist/RustyRAR-v${VERSION}-macos-universal.dmg"
+          hdiutil verify "dist/RustyRAR-v${VERSION}-macos-universal.dmg"
 
-      - name: Attach DMG to release
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-dmg
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  publish:
+    name: Add the DMG to the release
+    needs: [target, build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download DMG artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: macos-dmg
+          path: new
+
+      - name: Attach DMG and refresh SHA-256 list
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ needs.target.outputs.tag }}
+          VERSION: ${{ needs.target.outputs.version }}
         run: |
-          TAG="${{ steps.tag.outputs.tag }}"
-          VER="${{ steps.version.outputs.version }}"
-          gh release upload "$TAG" --repo "${{ github.repository }}" \
-            "target/release/RustyRAR-v${VER}-macos-universal.dmg" \
-            "target/release/RustyRAR-macos-universal.dmg" --clobber
-
-      - name: Refresh SHA-256 list
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${{ steps.tag.outputs.tag }}"
-          rm -rf /tmp/relassets && mkdir -p /tmp/relassets
-          gh release download "$TAG" --repo "${{ github.repository }}" -D /tmp/relassets
-          rm -f /tmp/relassets/SHA256SUMS.txt
-          cd /tmp/relassets
-          sha256sum * > SHA256SUMS.txt
-          gh release upload "$TAG" --repo "${{ github.repository }}" SHA256SUMS.txt --clobber
+          DMG="RustyRAR-v${VERSION}-macos-universal.dmg"
+          COPY="RustyRAR-macos-universal.dmg"
+          mkdir assets
+          # The download is an error if there are no files yet.
+          COUNT="$(gh release view "$TAG" --repo "$REPOSITORY" --json assets -q '.assets | length')"
+          if [ "$COUNT" -gt 0 ]; then
+            gh release download "$TAG" --repo "$REPOSITORY" -D assets
+          fi
+          cp "new/$DMG" "assets/$DMG"
+          cp "new/$DMG" "assets/$COPY"
+          cd assets
+          # The older list is among them.
+          for FILE in *; do
+            [ "$FILE" = SHA256SUMS.txt ] || sha256sum "$FILE"
+          done > ../SHA256SUMS.txt
+          cat ../SHA256SUMS.txt
+          # The DMG with the version comes last: if this stops before, the next night tries again, but
+          # only for the latest release, and only if it had no such DMG. In all other cases, start this
+          # workflow by hand again, as the files may not fit together.
+          gh release upload "$TAG" --repo "$REPOSITORY" "$COPY" ../SHA256SUMS.txt --clobber
+          gh release upload "$TAG" --repo "$REPOSITORY" "$DMG" --clobber

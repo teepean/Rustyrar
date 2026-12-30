@@ -6,15 +6,47 @@ on:
       - "v*"
   workflow_dispatch:
 
+# Only the last job may write.
 permissions:
-  contents: write
+  contents: read
 
+# macos-release.yml builds the app for the Mac and adds it to the release later, as Mac runners can
+# keep a release waiting.
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # The app shows the version from this file, and the release files have that of the tag.
+      - name: Compare the tag with the version of the app
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/rustyrar-native/Cargo.toml | head -n 1)"
+          if [[ "$TAG" != "v$VERSION" ]]; then
+            echo "::error::The tag is $TAG, but the version in crates/rustyrar-native/Cargo.toml is $VERSION. Change the version, or use the tag v$VERSION."
+            exit 1
+          fi
+
+  tests:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+    with:
+      skip_macos: true
+
   build-windows:
+    needs: version
     runs-on: windows-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -29,9 +61,12 @@ jobs:
       - name: Resolve version
         id: version
         shell: pwsh
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
         run: |
-          if ("${{ github.ref_type }}" -eq "tag") {
-            $ver = "${{ github.ref_name }}".TrimStart("v")
+          if ($env:REF_TYPE -eq "tag") {
+            $ver = $env:TAG.TrimStart("v")
           } else {
             $match = Select-String -Path "crates/rustyrar-native/Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"'
             $ver = $match.Matches[0].Groups[1].Value
@@ -66,14 +101,18 @@ jobs:
 
       - name: Build Windows installer (NSIS)
         shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $ver = "${{ steps.version.outputs.version }}"
+          $ver = $env:VERSION
           makensis "/DAPP_VERSION=$ver" "/DOUT_FILE=..\target\release\RustyRAR-v$ver-windows-x64-setup.exe" "scripts\installer.nsi"
 
       - name: Stage version-agnostic installer copy
         shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $ver = "${{ steps.version.outputs.version }}"
+          $ver = $env:VERSION
           Copy-Item "target/release/RustyRAR-v$ver-windows-x64-setup.exe" "target/release/RustyRAR-windows-x64-setup.exe" -Force
 
       - name: Upload Windows installer artifact
@@ -86,83 +125,12 @@ jobs:
             target/release/rustyrar.exe
           if-no-files-found: error
 
-  gate-macos:
-    runs-on: ubuntu-latest
-    outputs:
-      run_macos: ${{ steps.check.outputs.run_macos }}
-    steps:
-      - name: Check off-peak UTC hour
-        id: check
-        run: |
-          hour=$(date -u +%-H)
-          if [ "$hour" -ge 0 ] && [ "$hour" -le 5 ]; then
-            echo "run_macos=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run_macos=false" >> "$GITHUB_OUTPUT"
-          fi
-
-  build-macos:
-    needs: [gate-macos]
-    if: needs.gate-macos.outputs.run_macos == 'true'
-    runs-on: macos-latest
-    continue-on-error: true
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: crates/rustyrar-native -> target
-
-      - name: Resolve version
-        id: version
-        run: |
-          if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            VER="${GITHUB_REF_NAME#v}"
-          else
-            VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/rustyrar-native/Cargo.toml | head -n 1)"
-          fi
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
-
-      - name: Build RustyRAR.app with Finder Sync Extension (Universal)
-        run: |
-          chmod +x macos/build-app.sh
-          ./macos/build-app.sh --universal
-
-      - name: Package DMG
-        run: |
-          VER="${{ steps.version.outputs.version }}"
-          STAGING="$(mktemp -d)"
-          cp -R "crates/rustyrar-native/target/release/RustyRAR.app" "$STAGING/RustyRAR.app"
-          ln -s /Applications "$STAGING/Applications"
-          mkdir -p "target/release"
-          hdiutil create \
-            -volname "RustyRAR" \
-            -srcfolder "$STAGING" \
-            -ov -format UDZO \
-            "target/release/RustyRAR-v${VER}-macos-universal.dmg"
-          rm -rf "$STAGING"
-          cp "target/release/RustyRAR-v${VER}-macos-universal.dmg" "target/release/RustyRAR-macos-universal.dmg"
-
-      - name: Upload macOS DMG artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: macos-dmg
-          path: |
-            target/release/RustyRAR-v${{ steps.version.outputs.version }}-macos-universal.dmg
-            target/release/RustyRAR-macos-universal.dmg
-          if-no-files-found: error
-
   release:
-    needs: [build-windows]
+    needs: [tests, build-windows]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download build artifacts
         uses: actions/download-artifact@v8
@@ -180,4 +148,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          # A tag such as v1.0.0-beta.1. GitHub then does not call it the latest release.
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: dist/*
