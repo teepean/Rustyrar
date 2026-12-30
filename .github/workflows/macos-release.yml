@@ -3,7 +3,7 @@ name: macOS Release (scheduled)
 # Adds the app for the Mac to a release that release.yml has made.
 # - Every night: to the latest release, if it does not have the app yet. GitHub does not count a
 #   pre-release as the latest one, so for that, start this by hand with its tag.
-# - By hand: to any release. This replaces an app that is there.
+# - By hand: to any release since v0.3.14. This replaces an app that is there.
 on:
   schedule:
     - cron: "0 2 * * *"
@@ -46,7 +46,8 @@ jobs:
           ASSETS="$(gh release view "$TAG" --repo "$REPOSITORY" --json assets \
             -q '.assets[] | select(.state == "uploaded") | .name')"
           BUILD=true
-          # The last job uploads this file after all others, so with it the release is complete.
+          # The last job uploads this file after all others. So a release that gets its first app is
+          # complete with it, and a run that broke off before is repeated the next night.
           if [ "$EVENT" = schedule ] && grep -Fxq "RustyRAR-v$VERSION-macos-universal.dmg" <<< "$ASSETS"; then
             BUILD=false
             echo "$TAG has the app already. To replace it, start this workflow by hand."
@@ -72,6 +73,21 @@ jobs:
         with:
           ref: ${{ needs.target.outputs.tag }}
           persist-credentials: false
+
+      # Before v0.3.9 there was no script, and before v0.3.14 it ignored the option and built only for
+      # the Mac it ran on. That must not get the name "universal".
+      - name: Check that this version can be built for both architectures
+        env:
+          TAG: ${{ needs.target.outputs.tag }}
+        run: |
+          if [ ! -f macos/build-app.sh ]; then
+            echo "::error::$TAG has no macos/build-app.sh, so there is no Mac app to build. The first version that works here is v0.3.14."
+            exit 1
+          fi
+          if ! grep -q -e --universal macos/build-app.sh; then
+            echo "::error::The macos/build-app.sh of $TAG cannot build a universal app. The first version that works here is v0.3.14."
+            exit 1
+          fi
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -99,7 +115,7 @@ jobs:
           echo "APP=$APP" >> "$GITHUB_ENV"
           echo "IS_NEW_APP=$IS_NEW_APP" >> "$GITHUB_ENV"
 
-      # The older app was never made to pass this: some versions are only for one architecture.
+      # The older app was never made to pass this.
       - name: Check architectures and signature
         if: env.IS_NEW_APP == 'true'
         run: |
@@ -155,7 +171,11 @@ jobs:
           DMG="RustyRAR-v${VERSION}-macos-universal.dmg"
           COPY="RustyRAR-macos-universal.dmg"
           mkdir assets
-          gh release download "$TAG" --repo "$REPOSITORY" -D assets
+          # The download is an error if there are no files yet.
+          COUNT="$(gh release view "$TAG" --repo "$REPOSITORY" --json assets -q '.assets | length')"
+          if [ "$COUNT" -gt 0 ]; then
+            gh release download "$TAG" --repo "$REPOSITORY" -D assets
+          fi
           cp "new/$DMG" "assets/$DMG"
           cp "new/$DMG" "assets/$COPY"
           cd assets
@@ -164,6 +184,8 @@ jobs:
             [ "$FILE" = SHA256SUMS.txt ] || sha256sum "$FILE"
           done > ../SHA256SUMS.txt
           cat ../SHA256SUMS.txt
-          # The DMG with the version comes last: if this stops before, the next night tries again.
+          # The DMG with the version comes last: if this stops before, the next night tries again, but
+          # only for the latest release, and only if it had no such DMG. In all other cases, start this
+          # workflow by hand again, as the files may not fit together.
           gh release upload "$TAG" --repo "$REPOSITORY" "$COPY" ../SHA256SUMS.txt --clobber
           gh release upload "$TAG" --repo "$REPOSITORY" "$DMG" --clobber
