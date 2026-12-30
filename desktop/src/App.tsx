@@ -49,6 +49,7 @@ import {
   windowControls,
 } from "@/lib/tauri";
 import { basename, dirname, formatBytes, stripArchiveExtension } from "@/lib/format";
+import { outcomeNotes } from "@/lib/notes";
 import type {
   ArchiveEntry,
   ArchiveListing,
@@ -137,6 +138,8 @@ export function App() {
   useEffect(() => {
     if (!standaloneMode) return;
     if (!lastOutcome || !lastOutcome.ok || lastOutcome.cancelled) return;
+    // Nobody could read them otherwise.
+    if (outcomeNotes(lastOutcome)) return;
     if (quickCloseDelay <= 0) return;
     const handle = window.setTimeout(() => {
       void windowControls.close();
@@ -720,8 +723,9 @@ export function App() {
   const handleDragOutEntries = async (paths: string[]) => {
     if (!listing || paths.length === 0) return;
     try {
-      const extractedPaths = await prepareDragOut(listing.archivePath, paths, archivePassword);
-      await nativeStartDragOut(extractedPaths);
+      const dragged = await prepareDragOut(listing.archivePath, paths, archivePassword);
+      if (outcomeNotes(dragged.outcome)) setLastOutcome(dragged.outcome);
+      await nativeStartDragOut(dragged.paths);
     } catch (err) {
       setBannerError(String((err as { message?: string })?.message ?? err));
     }

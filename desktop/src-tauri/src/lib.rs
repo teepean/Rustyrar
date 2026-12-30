@@ -6,8 +6,8 @@ use updater::UpdateInfo;
 use rustyrar_core::{
     ArchiveListing, CancelToken, CompressionLevel, CreateOptions, ExtractOptions, ExtractTarget,
     NameEncoding, OperationSummary, PreviewContent, ProgressEvent, ProgressTracker, RustyRarError,
-    TestSummary, add_entries_to_archive, create_archive, extract_archive, list_archive, preview_entry,
-    test_archive,
+    SkippedEntry, TestSummary, add_entries_to_archive, create_archive, extract_archive, list_archive,
+    preview_entry, test_archive, visible_name,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -62,6 +62,17 @@ struct JobFinishedPayload {
     test_summary: Option<TestSummary>,
     error: Option<String>,
     error_code: Option<String>,
+    /// Files that lost the "downloaded from the internet" mark, if nothing in `skipped` tells it. Also
+    /// after an error or a cancel, as files that have replaced older ones stay then.
+    unmarked_files: u64,
+}
+
+/// What was dragged out of an archive.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DragOut {
+    paths: Vec<String>,
+    outcome: JobFinishedPayload,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -234,7 +245,7 @@ fn start_extract_cmd(
 
     tauri::async_runtime::spawn_blocking(move || {
         let result = extract_archive(&options, worker_threads, &tracker, &cancel);
-        finish_job(&app_clone, job_id, result.map(|s| (Some(s), None)));
+        finish_job(&app_clone, job_id, result.map(|s| (Some(s), None)), &tracker);
     });
 
     Ok(job_id)
@@ -268,7 +279,7 @@ fn start_create_cmd(
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let result = create_archive(&options, &tracker, &cancel);
-        finish_job(&app_clone, job_id, result.map(|s| (Some(s), None)));
+        finish_job(&app_clone, job_id, result.map(|s| (Some(s), None)), &tracker);
     });
 
     Ok(job_id)
@@ -316,7 +327,7 @@ fn start_add_cmd(
             &tracker,
             &cancel,
         );
-        finish_job(&app_clone, job_id, result.map(|s| (Some(s), None)));
+        finish_job(&app_clone, job_id, result.map(|s| (Some(s), None)), &tracker);
     });
 
     Ok(job_id)
@@ -356,7 +367,7 @@ fn start_test_cmd(
             &tracker,
             &cancel,
         );
-        finish_job(&app_clone, job_id, result.map(|t| (None, Some(t))));
+        finish_job(&app_clone, job_id, result.map(|t| (None, Some(t))), &tracker);
     });
 
     Ok(job_id)
@@ -366,22 +377,43 @@ fn finish_job(
     app: &AppHandle,
     job_id: u64,
     result: Result<(Option<OperationSummary>, Option<TestSummary>), RustyRarError>,
+    tracker: &ProgressTracker,
 ) {
     let state: State<'_, AppState> = app.state();
     if let Ok(mut jobs) = state.active_jobs.lock() {
         jobs.remove(&job_id);
     }
 
-    let payload = match result {
-        Ok((summary, test_summary)) => JobFinishedPayload {
-            job_id,
-            ok: true,
-            cancelled: false,
-            summary,
-            test_summary,
-            error: None,
-            error_code: None,
-        },
+    let payload = finished(job_id, result, tracker.unmarked_files());
+    let _ = app.emit("rustyrar://job-done", payload);
+}
+
+/// What the window is told about the end of a job.
+fn finished(
+    job_id: u64,
+    result: Result<(Option<OperationSummary>, Option<TestSummary>), RustyRarError>,
+    unmarked_files: u64,
+) -> JobFinishedPayload {
+    match result {
+        Ok((mut summary, mut test_summary)) => {
+            if let Some(summary) = &mut summary {
+                show_hidden_marks(&mut summary.skipped);
+            }
+            if let Some(summary) = &mut test_summary {
+                show_hidden_marks(&mut summary.skipped);
+            }
+            JobFinishedPayload {
+                job_id,
+                ok: true,
+                cancelled: false,
+                summary,
+                test_summary,
+                error: None,
+                error_code: None,
+                // On other systems, a note in `skipped` tells it.
+                unmarked_files: if cfg!(windows) { unmarked_files } else { 0 },
+            }
+        }
         Err(RustyRarError::Cancelled) => JobFinishedPayload {
             job_id,
             ok: false,
@@ -390,6 +422,7 @@ fn finish_job(
             test_summary: None,
             error: Some("Operation cancelled.".to_owned()),
             error_code: Some("cancelled".to_owned()),
+            unmarked_files,
         },
         Err(err) => {
             let cmd_err = CommandError::from(err);
@@ -401,11 +434,18 @@ fn finish_job(
                 test_summary: None,
                 error: Some(cmd_err.message),
                 error_code: Some(cmd_err.code),
+                unmarked_files,
             }
         }
-    };
+    }
+}
 
-    let _ = app.emit("rustyrar://job-done", payload);
+/// A name can have marks that make it look like another one.
+fn show_hidden_marks(notes: &mut [SkippedEntry]) {
+    for note in notes {
+        note.path = visible_name(&note.path).into_owned();
+        note.reason = visible_name(&note.reason).into_owned();
+    }
 }
 
 #[tauri::command]
@@ -438,7 +478,7 @@ async fn prepare_drag_out_cmd(
     archive_path: String,
     entries: Vec<String>,
     password: Option<String>,
-) -> Result<Vec<String>, CommandError> {
+) -> Result<DragOut, CommandError> {
     if entries.is_empty() {
         return Err(CommandError {
             code: "invalid_input".to_owned(),
@@ -465,7 +505,7 @@ async fn prepare_drag_out_cmd(
         };
         let tracker = ProgressTracker::noop("drag-extract");
         let cancel = CancelToken::new();
-        extract_archive(&opts, 0, &tracker, &cancel).map_err(CommandError::from)?;
+        let summary = extract_archive(&opts, 0, &tracker, &cancel).map_err(CommandError::from)?;
 
         let mut out_paths = Vec::new();
         for entry in entries {
@@ -484,7 +524,10 @@ async fn prepare_drag_out_cmd(
             dirs.push(staging);
         }
 
-        Ok(out_paths)
+        Ok(DragOut {
+            paths: out_paths,
+            outcome: finished(0, Ok((Some(summary), None)), tracker.unmarked_files()),
+        })
     })
     .await
     .map_err(|e| CommandError {
@@ -803,5 +846,60 @@ pub fn run_with_action(
         show_startup_error(&msg);
         #[cfg(not(windows))]
         eprintln!("{msg}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustyrar_core::ArchiveFormat;
+
+    fn note() -> SkippedEntry {
+        SkippedEntry { path: "a\u{202e}txt.exe".to_owned(), reason: "not a regular file".to_owned() }
+    }
+
+    fn summary() -> OperationSummary {
+        OperationSummary {
+            output_path: PathBuf::from("out"),
+            format: ArchiveFormat::Zip,
+            files_processed: 1,
+            bytes_processed: 1,
+            elapsed_ms: 1,
+            average_speed_mb_s: 1.0,
+            volume_count: 1,
+            skipped: vec![note()],
+            unmarked_files: 0,
+        }
+    }
+
+    /// The names are those in `desktop/src/types/archive.ts`.
+    #[test]
+    fn the_window_is_told_what_was_skipped() {
+        let test = TestSummary {
+            archive_path: PathBuf::from("a.zip"),
+            format: ArchiveFormat::Zip,
+            files_tested: 1,
+            bytes_verified: 1,
+            elapsed_ms: 1,
+            ok: true,
+            skipped: vec![note()],
+        };
+        let expected = serde_json::json!([{ "path": "a[U+202E]txt.exe", "reason": "not a regular file" }]);
+        let done = serde_json::to_value(finished(1, Ok((Some(summary()), None)), 0)).unwrap();
+        assert_eq!(done["summary"]["skipped"], expected);
+        let done = serde_json::to_value(finished(1, Ok((None, Some(test))), 0)).unwrap();
+        assert_eq!(done["testSummary"]["skipped"], expected);
+    }
+
+    #[test]
+    fn the_window_is_told_about_lost_marks_whatever_the_end_is() {
+        let told = |result| {
+            let done = serde_json::to_value(finished(1, result, 2)).unwrap();
+            done["unmarkedFiles"].as_u64().unwrap()
+        };
+        assert_eq!(told(Err(RustyRarError::Cancelled)), 2);
+        assert_eq!(told(Err(RustyRarError::PasswordRequired)), 2);
+        // After a success, the engine has a note about it on other systems.
+        assert_eq!(told(Ok((Some(summary()), None))), if cfg!(windows) { 2 } else { 0 });
     }
 }

@@ -83,6 +83,12 @@ export type StartupAction =
   | { kind: "extractToFolder"; archivePath: string }
   | { kind: "createZip"; outputPath: string; inputs: string[] };
 
+/** An entry that was skipped or altered, when it was extracted or packed. */
+export interface SkippedEntry {
+  path: string;
+  reason: string;
+}
+
 export interface OperationSummary {
   outputPath: string;
   format: ArchiveFormat;
@@ -91,6 +97,7 @@ export interface OperationSummary {
   elapsedMs: number;
   averageSpeedMbS: number;
   volumeCount?: number;
+  skipped: SkippedEntry[];
 }
 
 export interface TestSummary {
@@ -100,6 +107,7 @@ export interface TestSummary {
   bytesVerified: number;
   elapsedMs: number;
   ok: boolean;
+  skipped: SkippedEntry[];
 }
 
 export type PreviewContent =
@@ -136,6 +144,13 @@ export interface JobFinishedPayload {
   testSummary: TestSummary | null;
   error: string | null;
   errorCode: string | null;
+  /** Files that lost the "downloaded from the internet" mark, if no note in `skipped` tells it. */
+  unmarkedFiles: number;
+}
+
+export interface DragOut {
+  paths: string[];
+  outcome: JobFinishedPayload;
 }
 
 export interface DiskItem {

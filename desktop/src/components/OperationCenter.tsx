@@ -1,11 +1,12 @@
 import { useRef } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
-import { AlertCircle, CheckCircle2, FolderOpen, Maximize2, Minimize2, Minus, Pause, Play, X } from "lucide-react";
+import { AlertCircle, AlertTriangle, CheckCircle2, FolderOpen, Maximize2, Minimize2, Minus, Pause, Play, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { RustyRarMark } from "@/components/FileIcons";
 import { Progress } from "@/components/ui/primitives";
 import { basename, formatBytes, formatDurationHms, formatElapsed, formatSpeed } from "@/lib/format";
+import { outcomeNotes } from "@/lib/notes";
 import type { JobFinishedPayload, ProgressEvent } from "@/types/archive";
 
 gsap.registerPlugin(useGSAP);
@@ -31,6 +32,30 @@ interface OperationCenterProps {
   onCloseWindow?: () => void;
   onOpenFolder?: (path: string) => void;
   onOpenFullApp?: () => void;
+}
+
+/** Entries that were skipped or altered, and files that lost their mark. */
+function OutcomeNotes({ outcome }: { outcome: JobFinishedPayload }) {
+  const found = outcomeNotes(outcome);
+  if (!found) return null;
+  return (
+    <div className="flex min-w-0 items-start gap-2 rounded-[var(--rr-r-8)] border border-[var(--rr-line)] bg-[var(--rr-surface)] p-2.5 text-[12px] text-foreground">
+      <AlertTriangle className="mt-0.5 size-4 shrink-0 text-[var(--rr-warn)]" />
+      <div className="flex min-w-0 flex-1 flex-col gap-1 select-text">
+        {found.lostMarks ? <span className="break-words">{found.lostMarks}</span> : null}
+        {found.title ? <span className="font-semibold">{found.title}</span> : null}
+        {found.notes.length > 0 ? (
+          <ul className="max-h-24 overflow-y-auto text-[11px] text-[var(--rr-text-muted)]" tabIndex={0}>
+            {found.notes.map((note, i) => (
+              <li key={i} className="break-words">
+                {note}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </div>
+    </div>
+  );
 }
 
 export function OperationCenter({
@@ -261,6 +286,7 @@ export function OperationCenter({
                   ) : null}
                 </div>
               </div>
+              <OutcomeNotes outcome={lastOutcome} />
             </div>
 
             <div className="mt-auto flex items-center justify-between gap-2 pt-0.5">
@@ -471,40 +497,43 @@ export function OperationCenter({
           </div>
         </div>
       ) : lastOutcome ? (
-        <div className="flex items-start justify-between gap-3">
-          <div className="flex min-w-0 items-start gap-2.5">
-            {lastOutcome.ok ? (
-              <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-[var(--rr-synced)]" />
-            ) : (
-              <AlertCircle className="mt-0.5 size-4 shrink-0 text-[var(--rr-danger)]" />
-            )}
-            <div className="flex min-w-0 flex-col gap-0.5">
-              <span className="text-[13px] font-semibold text-foreground">
-                {lastOutcome.ok
-                  ? lastOutcome.testSummary
-                    ? `Verified ${lastOutcome.testSummary.filesTested} files`
-                    : `Completed (${lastOutcome.summary?.filesProcessed ?? 0} files)`
-                  : lastOutcome.cancelled
-                    ? "Operation cancelled"
-                    : "Operation failed"}
-              </span>
-              <span className="break-words text-[12px] text-[var(--rr-text-muted)]">
-                {lastOutcome.ok && lastOutcome.summary
-                  ? `${formatBytes(lastOutcome.summary.bytesProcessed)} at ${formatSpeed(lastOutcome.summary.averageSpeedMbS)} in ${formatElapsed(lastOutcome.summary.elapsedMs)}`
-                  : lastOutcome.ok && lastOutcome.testSummary
-                    ? `${formatBytes(lastOutcome.testSummary.bytesVerified)} checked in ${formatElapsed(lastOutcome.testSummary.elapsedMs)}`
-                    : lastOutcome.error}
-              </span>
+        <div className="flex flex-col gap-2.5">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex min-w-0 items-start gap-2.5">
+              {lastOutcome.ok ? (
+                <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-[var(--rr-synced)]" />
+              ) : (
+                <AlertCircle className="mt-0.5 size-4 shrink-0 text-[var(--rr-danger)]" />
+              )}
+              <div className="flex min-w-0 flex-col gap-0.5">
+                <span className="text-[13px] font-semibold text-foreground">
+                  {lastOutcome.ok
+                    ? lastOutcome.testSummary
+                      ? `Verified ${lastOutcome.testSummary.filesTested} files`
+                      : `Completed (${lastOutcome.summary?.filesProcessed ?? 0} files)`
+                    : lastOutcome.cancelled
+                      ? "Operation cancelled"
+                      : "Operation failed"}
+                </span>
+                <span className="break-words text-[12px] text-[var(--rr-text-muted)]">
+                  {lastOutcome.ok && lastOutcome.summary
+                    ? `${formatBytes(lastOutcome.summary.bytesProcessed)} at ${formatSpeed(lastOutcome.summary.averageSpeedMbS)} in ${formatElapsed(lastOutcome.summary.elapsedMs)}`
+                    : lastOutcome.ok && lastOutcome.testSummary
+                      ? `${formatBytes(lastOutcome.testSummary.bytesVerified)} checked in ${formatElapsed(lastOutcome.testSummary.elapsedMs)}`
+                      : lastOutcome.error}
+                </span>
+              </div>
             </div>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              onClick={onDismissOutcome}
+              aria-label="Dismiss notification"
+            >
+              <X />
+            </Button>
           </div>
-          <Button
-            variant="ghost"
-            size="icon-xs"
-            onClick={onDismissOutcome}
-            aria-label="Dismiss notification"
-          >
-            <X />
-          </Button>
+          <OutcomeNotes outcome={lastOutcome} />
         </div>
       ) : null}
     </div>

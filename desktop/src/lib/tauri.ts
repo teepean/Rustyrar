@@ -8,6 +8,7 @@ import type {
   ContextMenuStatus,
   CreateOptions,
   DiskItem,
+  DragOut,
   ExtractOptions,
   JobFinishedPayload,
   JobProgressPayload,
@@ -91,8 +92,8 @@ export async function prepareDragOut(
   archivePath: string,
   entries: string[],
   password?: string | null,
-): Promise<string[]> {
-  return invoke<string[]>("prepare_drag_out_cmd", {
+): Promise<DragOut> {
+  return invoke<DragOut>("prepare_drag_out_cmd", {
     archivePath,
     entries,
     password: password || null,
