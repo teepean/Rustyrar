@@ -47,7 +47,7 @@ jobs:
 
       - name: Test
         run: |
-          cargo test --locked -p rustyrar-core -p rustyrar-cli -p rustyrar-ffi 2>&1 | tee "$RUNNER_TEMP/tests.log"
+          cargo test --locked --no-fail-fast -p rustyrar-core -p rustyrar-cli -p rustyrar-ffi 2>&1 | tee "$RUNNER_TEMP/tests.log"
           if grep "NOT TESTED" "$RUNNER_TEMP/tests.log"; then
             echo "::error::Some tests could not use a disk image and did nothing."
             exit 1
@@ -76,7 +76,7 @@ jobs:
 
       - name: Test
         run: |
-          RUSTFLAGS="--cfg path_ids" cargo test --locked -p rustyrar-core 2>&1 | tee "$RUNNER_TEMP/tests.log"
+          RUSTFLAGS="--cfg path_ids" cargo test --locked --no-fail-fast -p rustyrar-core 2>&1 | tee "$RUNNER_TEMP/tests.log"
           if grep "NOT TESTED" "$RUNNER_TEMP/tests.log"; then
             echo "::error::Some tests could not use a disk image and did nothing."
             exit 1
@@ -109,7 +109,7 @@ jobs:
         run: command -v 7z
 
       - name: Test
-        run: cargo test --locked -p rustyrar-core
+        run: cargo test --locked --no-fail-fast -p rustyrar-core
 
   # The apps for Windows and Linux use the engine too. release.yml builds them only for a release.
   check:
