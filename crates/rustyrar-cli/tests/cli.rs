@@ -127,3 +127,137 @@ fn a_list_tells_how_many_entries_are_left_out() {
         }
     }
 }
+
+/// Run a command in a shell that has set its umask before.
+fn with_umask(dir: &Path, umask: &str, args: &str) {
+    let script = format!("umask {umask}; exec \"$0\" {args}");
+    let out = Command::new("/bin/sh")
+        .args(["-c", &script, env!("CARGO_BIN_EXE_rustyrar")])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn modes_from_an_archive_are_limited_by_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("src/open")).unwrap();
+    for (name, mode) in [("src/all", 0o777), ("src/rw", 0o666), ("src/ro", 0o444), ("src/open", 0o777)] {
+        if !dir.join(name).exists() {
+            fs::write(dir.join(name), name).unwrap();
+        }
+        fs::set_permissions(dir.join(name), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    for format in ["zip", "7z", "tar", "tar.gz"] {
+        let archive = format!("t.{format}");
+        stderr(dir, &["create", &archive, "src"]);
+        for (umask, expected) in [
+            ("022", [0o755, 0o644, 0o444, 0o755]),
+            ("077", [0o700, 0o600, 0o400, 0o700]),
+            ("000", [0o777, 0o666, 0o444, 0o777]),
+        ] {
+            let out = format!("out-{format}-{umask}");
+            with_umask(dir, umask, &format!("extract {archive} -o {out}"));
+            for (name, mode) in ["all", "rw", "ro", "open"].iter().zip(expected) {
+                let meta = fs::metadata(dir.join(&out).join("src").join(name)).unwrap();
+                assert_eq!(meta.permissions().mode() & 0o7777, mode, "{format} {umask} {name}");
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn names_that_a_mac_does_not_tell_apart_are_extracted_by_default() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("t.tar"), tar_of(&["A.txt", "a.txt"])).unwrap();
+    let printed = stderr(dir, &["extract", "t.tar"]);
+    assert!(printed.contains("\nnote: a.txt: extracted as 'a 2.txt'"), "{printed}");
+    assert!(dir.join("t/A.txt").is_file() && dir.join("t/a 2.txt").is_file());
+}
+
+/// A creation that takes a while, once it has made its temporary file.
+fn slow_creation(dir: &Path) -> std::process::Child {
+    use std::process::Stdio;
+    // Without content on the disk.
+    fs::File::create(dir.join("zeros")).unwrap().set_len(400 << 20).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustyrar"))
+        .args(["create", "t.tar.gz", "zeros", "--level", "maximum"])
+        .current_dir(dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    while names_in(dir).len() < 2 {
+        assert!(child.try_wait().unwrap().is_none() && start.elapsed().as_secs() < 60);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    child
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
+}
+
+fn signal(child: &std::process::Child, name: &str) {
+    let sent = Command::new("kill").arg(name).arg(child.id().to_string()).status().unwrap();
+    assert!(sent.success());
+}
+
+#[test]
+fn a_signal_cancels_and_cleans_up() {
+    for name in ["-INT", "-TERM"] {
+        let tmp = TempDir::new().unwrap();
+        let mut child = slow_creation(tmp.path());
+        signal(&child, name);
+        let status = child.wait().unwrap();
+        assert_eq!(names_in(tmp.path()), ["zeros"], "{name}: {status}");
+        assert_eq!(status.code(), Some(130), "{name}: {status}");
+    }
+}
+
+#[test]
+fn a_second_signal_ends_at_once() {
+    use std::os::unix::process::ExitStatusExt;
+    let tmp = TempDir::new().unwrap();
+    let mut child = slow_creation(tmp.path());
+    // Both arrive before the program can do anything about the first one.
+    ["-STOP", "-INT", "-TERM", "-CONT"].iter().for_each(|name| signal(&child, name));
+    let status = child.wait().unwrap();
+    assert!(status.signal().is_some(), "{status}");
+}
+
+/// As the shell does for a program in the background.
+#[test]
+fn a_signal_that_is_ignored_stays_so() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("a"), "a").unwrap();
+    let script = "trap '' INT; \"$0\" create t.zip a & wait $!";
+    let status = Command::new("/bin/sh")
+        .args(["-c", script, env!("CARGO_BIN_EXE_rustyrar")])
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    assert!(status.success() && dir.join("t.zip").is_file());
+}
+
+#[test]
+fn a_test_prints_its_notes() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let mut tar = tar_of(&["a.txt"]);
+    let printed = |tar: &[u8]| {
+        fs::write(dir.join("t.tar"), tar).unwrap();
+        stderr(dir, &["test", "t.tar"])
+    };
+    assert!(!printed(&tar).contains("note: "));
+    tar.truncate(tar.len() - 1024);
+    let text = printed(&tar);
+    assert!(text.contains("\nnote: t.tar: the archive has no end mark"), "{text}");
+}

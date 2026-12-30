@@ -1,8 +1,10 @@
+mod interrupt;
+
 use clap::{Parser, Subcommand, ValueEnum};
 use rustyrar_core::{
     ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, ExtractOptions, ExtractTarget,
     ProgressTracker, RustyRarError, SevenZAdvanced, SkippedEntry, create_archive, detect_by_extension,
-    extract_archive, list_archive, parse_size, parse_volume_size, preview_entry, sevenz_defaults,
+    extract_archive, list_archive_with, parse_size, parse_volume_size, preview_entry, sevenz_defaults,
     test_archive, zip_bomb_ratio,
 };
 use std::io::{self, Write};
@@ -207,15 +209,30 @@ enum Commands {
     },
 }
 
+/// As shells give it for a program that Ctrl-C has ended.
+const CANCELLED: u8 = 130;
+
+fn is_cancelled(error: &RustyRarError) -> bool {
+    match error {
+        RustyRarError::FilesLeft { error, .. } => is_cancelled(error),
+        error => matches!(error, RustyRarError::Cancelled),
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let cancel = CancelToken::new();
+    // A preview cannot be cancelled, and it writes nothing.
+    if !matches!(cli.command, Commands::Preview { .. }) {
+        interrupt::cancel_on_signal(&cancel);
+    }
 
     match run(cli, &cancel) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("\nrustyrar error: {err}");
-            ExitCode::FAILURE
+            let is_cancelled = err.downcast_ref().is_some_and(is_cancelled);
+            if is_cancelled { ExitCode::from(CANCELLED) } else { ExitCode::FAILURE }
         }
     }
 }
@@ -227,7 +244,7 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
             password,
             json,
         } => {
-            let listing = list_archive(&archive, password.as_deref())?;
+            let listing = list_archive_with(&archive, password.as_deref(), cancel)?;
             match listing.unsafe_entry_count {
                 0 => {}
                 1 => eprintln!("note: 1 entry with an unsafe path is not listed"),
@@ -336,7 +353,9 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
                 ExtractTarget::ToFolder
             };
             if !allow_large {
-                if let Ok(listing) = list_archive(&archive, password.as_deref()) {
+                let listing = list_archive_with(&archive, password.as_deref(), cancel);
+                cancel.check()?;
+                if let Ok(listing) = listing {
                     if let Some(ratio) = zip_bomb_ratio(&listing) {
                         // Without an exact size, it is only about so much.
                         let size = match listing.sizes_incomplete {
@@ -376,6 +395,7 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
             let tracker = make_cli_tracker("test");
             let summary = test_archive(&archive, password.as_deref(), &tracker, cancel)?;
             eprintln!();
+            print_skipped(&summary.skipped);
             println!(
                 "Verified {} ({}) — {} files ({}) OK in {} ms",
                 summary.archive_path.display(),
@@ -416,7 +436,7 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
-/// Entries that were skipped or altered are no failure, but the user has to know.
+/// What was skipped or altered, or is unusual, is no failure, but the user has to know.
 fn print_skipped(skipped: &[SkippedEntry]) {
     for entry in skipped {
         eprintln!("note: {}: {}", entry.path, entry.reason);
