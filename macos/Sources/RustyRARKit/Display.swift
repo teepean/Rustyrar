@@ -126,18 +126,19 @@ func dateText(_ text: String) -> String {
 }
 
 extension ExtractWarning {
-    /// Shown by Quick Look instead of the file.
-    var quickLookText: String {
-        let reason: String
+    /// Why Quick Look does not show the file.
+    var quickLookReason: String {
         switch self {
-        case .zipBomb: reason = L("This file is not shown here, because the archive unpacks to so much more than its own size that it may be harmful.")
-        case .large(let bytes): reason = fill(L("This file is not shown here, because it is very large (%@)."), sizeText(bytes))
+        case .zipBomb: return L("This file is not shown here, because the archive unpacks to so much more than its own size that it may be harmful.")
+        case .large(let bytes): return fill(L("This file is not shown here, because it is very large (%@)."), sizeText(bytes))
         case .lowSpace(let needed, let free):
-            reason = fill(L("This file is not shown here. It needs %@ on the disk, and %@ is free."), sizeText(needed), sizeText(free))
+            return fill(L("This file is not shown here. It needs %@ on the disk, and %@ is free."), sizeText(needed), sizeText(free))
         }
-        return reason + "\n\n" + L("To open it anyway, double-click it in the archive window.")
     }
 }
+
+/// Shown by Quick Look instead of the file.
+func quickLookText(_ reason: String) -> String { reason + "\n\n" + L("To open it anyway, double-click it in the archive window.") }
 
 /// "128 items, 240 MB"
 public func statusText(items: Int, size: TotalSize) -> String {

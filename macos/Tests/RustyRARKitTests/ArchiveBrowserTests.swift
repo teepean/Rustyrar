@@ -14,6 +14,9 @@ import XCTest
     private var opened: [URL] = []
     private var warnings: [ExtractWarning] = []
     private var allowsLarge = false
+    private var riskyNames: [String] = []
+    private var shown: [URL] = []
+    private var openAnswer = OpenAnswer.cancel
     private let entries = Shared([entry("d/a.txt", 5), entry("d/e/b.txt", 6), entry("c.txt", 7)])
 
     override func setUp() async throws {
@@ -26,6 +29,9 @@ import XCTest
         opened = []
         warnings = []
         allowsLarge = false
+        riskyNames = []
+        shown = []
+        openAnswer = .cancel
         engine.onList = { [entries] path, _ in listing(path, entries: entries.value) }
         engine.onEntry = { name, _, dir, _ in
             let file = dir.appending(exactName: URL(exactPath: "/" + name).lastPathComponent)
@@ -48,7 +54,8 @@ import XCTest
                            return answers.isEmpty ? nil : answers.removeFirst()
                        },
                        confirmLarge: { [unowned self] in warnings.append($0); return allowsLarge },
-                       openFile: { [unowned self] in opened.append($0); return true },
+                       confirmOpen: { [unowned self] in riskyNames.append($0.name); return openAnswer },
+                       openFile: { [unowned self] in opened.append($0); return true }, showFile: { [unowned self] in shown.append($0) },
                        freeSpace: { _ in free }, searchDelay: .milliseconds(20))
     }
 
@@ -162,6 +169,27 @@ import XCTest
         answer.signal()
         for _ in 1...50 { await Task.yield() }
         XCTAssertEqual(names, ["new"])
+    }
+
+    func testPartsOfADiscImage() async throws {
+        await load()
+        XCTAssertEqual(browser.unreadParts, [])
+        engine.onList = { path, _ in
+            var listing = listing(path, entries: [entry("a")])
+            listing.formatLabel = "ISO • without its UDF part"
+            return listing
+        }
+        await load()
+        XCTAssertEqual(browser.unreadParts, [.udf])
+    }
+
+    func testHiddenMacFilesAreMentioned() async throws {
+        await load()
+        XCTAssertFalse(browser.hidesMacFiles)
+        entries.change { $0.append(entry("__MACOSX/._a", 5)) }
+        await load()
+        XCTAssertTrue(browser.hidesMacFiles)
+        XCTAssertEqual(browser.status(selected: 0), "5 items, " + sizeText(18))
     }
 
     func testUnsafeEntries() async throws {
@@ -454,6 +482,102 @@ import XCTest
         XCTAssertEqual(opened.count, 4)
     }
 
+    /// The fake engine writes `mode` and `text`.
+    private func open(_ name: String, _ mode: mode_t = 0o644, _ text: String = "#!/bin/sh\n", twice: Bool = false) async throws {
+        engine.onEntry = { name, _, dir, _ in
+            let file = dir.appending(exactName: name)
+            FileManager.default.createFile(atPath: file.exactPath, contents: Data(text.utf8))
+            chmod(file.exactPath, mode)
+            return ExtractedEntry(path: file)
+        }
+        browser.open(try node(name))
+        if twice { browser.open(try node(name)) }
+        try await idle()
+        // The question comes after the copy.
+        try await Task.sleep(for: .milliseconds(50))
+    }
+
+    private var copies: [String] { folder.names(in: temporary.own(.opened)) }
+
+    private func waitForNoCopies(line: UInt = #line) async throws {
+        for _ in 1...1000 where !copies.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(copies, [], line: line)
+    }
+
+    /// Only the mark of a download would make macOS ask, and many archives have none.
+    func testAFileThatCouldRunAsksFirst() async throws {
+        entries.change { $0 = [entry("a.command", 5), entry("a.jpg", 5), entry("a.txt", 5), entry("program", 5)] }
+        await load()
+        try await open("a.command", twice: true)
+        XCTAssertEqual(riskyNames, ["a.command"])
+        XCTAssertEqual(opened, [])
+        try await waitForNoCopies()
+        XCTAssertNil(browser.message)
+        XCTAssertFalse(browser.showsCopyNote)
+
+        openAnswer = .showInFinder
+        try await open("a.command")
+        XCTAssertEqual(opened, [])
+        XCTAssertEqual(shown.map(\.lastPathComponent), ["a.command"])
+        XCTAssertTrue(browser.showsCopyNote)
+        XCTAssertEqual(copies.count, 1)
+
+        openAnswer = .open
+        try await open("program", 0o755)
+        XCTAssertEqual(opened.map(\.lastPathComponent), ["program"])
+        XCTAssertEqual(riskyNames, ["a.command", "a.command", "program"])
+        // All files can be marked as executable.
+        openAnswer = .cancel
+        try await open("a.jpg", 0o755)
+        try await open("a.txt", 0o755)
+        XCTAssertEqual(riskyNames.count, 3)
+        XCTAssertEqual(opened.count, 3)
+    }
+
+    func testClosingWhileAFileIsAskedAbout() async throws {
+        entries.change { $0 = [entry("a.command", 5)] }
+        let asked = Signal(), answer = Signal()
+        browser.close()
+        browser = ArchiveBrowser(archive: archive, engine: engine, temporary: temporary, askPassword: { _ in nil }, confirmLarge: { _ in false },
+                                 confirmOpen: { _ in asked.set(); await answer.wait(); return .open },
+                                 openFile: { [unowned self] in opened.append($0); return true }, showFile: { _ in }, freeSpace: { _ in .max }, searchDelay: .zero)
+        await load()
+        browser.open(try node("a.command"))
+        await asked.wait()
+        browser.close()
+        answer.set()
+        try await waitForNoCopies()
+        XCTAssertEqual(opened, [])
+    }
+
+    /// The panel of Quick Look has a button that opens the file, and nothing asks then.
+    func testQuickLookGetsNothingThatCouldRun() async throws {
+        entries.change { $0 = [entry("a.command", 5), entry("a.pkg", 5), entry("a.txt", 5)] }
+        await load()
+        for (name, text) in [("a.command", "#!/bin/sh\n"), ("a.pkg", "xar!\0"), ("a.txt", "x")] {
+            engine.onEntry = { name, _, dir, _ in
+                let file = dir.appending(exactName: name)
+                FileManager.default.createFile(atPath: file.exactPath, contents: Data(text.utf8))
+                chmod(file.exactPath, 0o755)
+                return ExtractedEntry(path: file)
+            }
+            browser.preview(try node(name))
+            try await idle()
+            switch (name, browser.preview) {
+            case ("a.command", .ready(_, let file)):
+                XCTAssertEqual(read(file), text)
+                XCTAssertFalse(try couldRun(file))
+            case ("a.pkg", .explained(_, let note)):
+                XCTAssertTrue(read(note)?.contains("could run something") ?? false)
+            case ("a.txt", .ready(_, let file)): XCTAssertEqual(file.lastPathComponent, "a.txt")
+            default: XCTFail("\(name): \(browser.preview)")
+            }
+        }
+        XCTAssertEqual(riskyNames, [])
+        XCTAssertEqual(opened, [])
+        XCTAssertNil(browser.message)
+    }
+
     /// Moving through the rows must not cause questions.
     func testQuickLookNeverAsks() async throws {
         let calls = Shared(0)
@@ -485,7 +609,7 @@ import XCTest
             // Like a sheet that goes away with its task, but too late with a yes.
             try? await Task.sleep(for: .seconds(60))
             return true
-        }, openFile: { [unowned self] in opened.append($0); return true }, freeSpace: { _ in .max }, searchDelay: .zero)
+        }, confirmOpen: { _ in .cancel }, openFile: { [unowned self] in opened.append($0); return true }, showFile: { _ in }, freeSpace: { _ in .max }, searchDelay: .zero)
         await load()
         browser.open(try node("a"))
         await asked.wait()
@@ -631,7 +755,7 @@ private func event(percent: Double) -> ProgressEvent {
 
         let temporary = TemporaryFolders(in: folder.folder("temporary")), opened = Shared<URL?>(nil), done = Signal()
         let browser = ArchiveBrowser(archive: archive, engine: RustEngine(), temporary: temporary, order: .init(), askPassword: { _ in nil }, confirmLarge: { _ in false },
-                                     openFile: { file in opened.change { $0 = file }; done.set(); return true })
+                                     confirmOpen: { _ in .open }, openFile: { file in opened.change { $0 = file }; done.set(); return true }, showFile: { _ in })
         browser.load()
         while browser.state == .reading { try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertNil(browser.trouble)
@@ -652,7 +776,7 @@ private func event(percent: Double) -> ProgressEvent {
         let archive = try await RustEngine().create(request, job: EngineJob(), progress: { _ in }).outputPath
         var answers = ["wrong", "right"], asked: [Bool] = []
         let browser = ArchiveBrowser(archive: archive, engine: RustEngine(), temporary: TemporaryFolders(in: folder.folder("t")), order: .init(),
-                                     askPassword: { asked.append($0.wrong); return answers.removeFirst() }, confirmLarge: { _ in false }, openFile: { _ in true })
+                                     askPassword: { asked.append($0.wrong); return answers.removeFirst() }, confirmLarge: { _ in false }, confirmOpen: { _ in .cancel }, openFile: { _ in true }, showFile: { _ in })
         browser.load()
         while browser.state == .reading { try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertEqual(asked, [false, true])

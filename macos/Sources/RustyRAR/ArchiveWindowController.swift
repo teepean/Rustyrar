@@ -72,9 +72,11 @@ import SwiftUI
     /// Once, when the archive has been read or its password is asked. Not for a file that is damaged or no archive.
     var onOpened: () -> Void = {}
     private(set) var hasOpened = false
-    // Only tests set these two.
+    // Only tests set these four.
     var askUser: @MainActor (Question, NSWindow) async -> Answer? = { await ask($0, over: $1) }
     var currentEvent: () -> NSEvent? = { NSApp.currentEvent }
+    var openFile: @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    var showFile: @MainActor (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
     var shownPreview = ArchiveBrowser.Preview.none
 
     private let queue: JobQueue
@@ -110,7 +112,8 @@ import SwiftUI
         let browser = ArchiveBrowser(
             archive: archive, engine: engine, temporary: temporary, order: .init(key: settings.sortKey, ascending: settings.ascending),
             askPassword: { await asker.controller?.askPassword($0) }, confirmLarge: { await asker.controller?.confirmLarge($0) ?? false },
-            openFile: { NSWorkspace.shared.open($0) })
+            confirmOpen: { await asker.controller?.confirmOpen($0) ?? .cancel },
+            openFile: { asker.controller?.openFile($0) ?? false }, showFile: { asker.controller?.showFile($0) })
         self.browser = browser
         list = EntryList(browser: browser, queue: queue, defaults: defaults)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: settings.windowSize ?? NSSize(width: 760, height: 480)),
@@ -225,7 +228,8 @@ import SwiftUI
 
     /// Reads new messages aloud, as they do not get the keyboard.
     private func announceNews() {
-        var text = browser.trouble.map(troubleText) ?? browser.message ?? (browser.unsafeCount > 0 ? unsafeText(browser.unsafeCount) : "")
+        var text = browser.trouble.map(troubleText) ?? browser.message
+            ?? (browser.unsafeCount > 0 ? unsafeText(browser.unsafeCount) : browser.unreadParts.map(\.text).joined(separator: "\n"))
         if case .failed(let reason) = browser.state { text = reason }
         guard text != announced else { return }
         announced = text
@@ -281,6 +285,17 @@ import SwiftUI
         if window.isMiniaturized { window.deminiaturize(nil) }
         closePreviewForQuestion()
         return await ask(largeQuestion(warning), over: window) != nil
+    }
+
+    private func confirmOpen(_ node: EntryNode) async -> OpenAnswer {
+        guard let window else { return .cancel }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        closePreviewForQuestion()
+        switch await askUser(openQuestion(node.name), window)?.button {
+        case 0: return .open
+        case 1: return .showInFinder
+        default: return .cancel
+        }
     }
 
     private func closePreviewForQuestion() { if isPreviewOpen { window?.makeKeyAndOrderFront(nil) } }
@@ -367,19 +382,21 @@ import SwiftUI
     @objc func extractToFolder(_ sender: Any?) { extractSelected { .toFolder } }
 
     @objc func extractToOther(_ sender: Any?) {
-        guard browser.isUsable, let window, window.attachedSheet == nil else { return }
+        guard browser.isUsable, !browser.isClosed, let window, window.attachedSheet == nil else { return }
         let nodes = list.selection
         Task {
             // What is selected now, whatever happens while the sheet is open.
             guard let work = await browser.extraction(of: nodes, to: .here) else { return }
             let form = await ExtractForm.make(for: [browser.archive], engine: engine, defaults: defaults)
+            // Without its window, the sheet would be a window of its own.
+            guard !browser.isClosed else { return }
             let isAgreed = await runExtractSheet(form, title: extractTitle(nodes), over: window) { [browser] in
                 guard let browser, !browser.isUsable else { return nil }
                 return browser.trouble.map(troubleText) ?? L("Nothing can be extracted from this archive now.")
             }
             guard isAgreed else { return }
             form.save()
-            queue.add(work.with(target: .custom(form.folder), password: form.password), known: browser.passwords, existing: form.existing.choice)
+            queue.add(work.with(target: .custom(form.target), password: form.password), known: browser.passwords, existing: form.existing.choice)
         }
     }
 
@@ -547,6 +564,12 @@ import SwiftUI
         : fill(L("%@ items have unsafe paths. For safety, nothing can be extracted from this archive."), count.formatted())
 }
 
+@MainActor var copyNoteText: String {
+    L("The opened file is a temporary copy. Changes are not saved into the archive. To keep the file, save it in another place.") + " "
+        + fill(L("The copy stays in the temporary folder of your user, without encryption, for about %@ days. RustyRAR removes it the next time that it starts after that."),
+               "\(TemporaryFolders.stayDays)")
+}
+
 private func troubleText(_ trouble: ArchiveBrowser.Trouble) -> String {
     switch trouble {
     case .changed: return L("This archive has changed since it was opened.")
@@ -577,8 +600,11 @@ struct ArchiveNotices: View {
                     }
                 }
                 if browser.unsafeCount > 0 { notice("shield", unsafeText(browser.unsafeCount)) { Button(L("Show Names…"), action: showUnsafe) } }
+                ForEach(browser.unreadParts.indices, id: \.self) { index in
+                    notice("info.circle", browser.unreadParts[index].text, lines: nil) { EmptyView() }
+                }
                 if browser.showsCopyNote {
-                    notice("info.circle", L("The opened file is a temporary copy. Changes are not saved into the archive. To keep the file, save it in another place.")) {
+                    notice("info.circle", copyNoteText, lines: nil) {
                         Button(L("OK")) { browser.showsCopyNote = false }
                     }
                 }
@@ -595,11 +621,12 @@ struct ArchiveNotices: View {
         .frame(maxHeight: .infinity, alignment: .top)
     }
 
-    private func notice(_ symbol: String, _ text: String, @ViewBuilder button: () -> some View) -> some View {
+    /// - Parameter lines: names can be very long. Nil for a text without any.
+    private func notice(_ symbol: String, _ text: String, lines: Int? = 4, @ViewBuilder button: () -> some View) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: symbol).foregroundColor(.secondary).frame(width: 16).accessibilityHidden(true)
-                Text(verbatim: text).font(.callout).lineLimit(4).truncationMode(.middle).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: text).font(.callout).lineLimit(lines).truncationMode(.middle).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
                 // There can be several with the same title.
                 button().controlSize(.small).accessibilityHint(text)
@@ -660,6 +687,7 @@ struct ArchiveStatus: View {
             HStack(spacing: 8) {
                 if browser.state == .open {
                     Text(verbatim: browser.status(selected: selected.value)).monospacedDigit()
+                    if browser.hidesMacFiles { Text(L("Hidden Mac files are not shown")).lineLimit(1).truncationMode(.tail).layoutPriority(-1) }
                     if browser.isUpdating { ProgressView().controlSize(.mini).accessibilityLabel(L("Searching")) }
                 }
                 Spacer()

@@ -91,6 +91,12 @@ func pictureFolder() throws -> URL {
         try await save(ProgressContent(model: model([skipped, failed])) {}, "Progress", "progress-problems")
         var left = job("links.tar", .cancelled)
         left.leftFiles = [LeftFile(path: URL(exactPath: "/x/links/notes.txt"), now: URL(exactPath: "/x/links/notes 2.txt"), reason: "another file has its name")]
+        var tested = Job(work: .test(URL(exactPath: "/x/windows.iso")))
+        let note = SkippedEntry(path: "windows.iso", reason: UnreadPart.udf.testText)
+        tested.result = .tested(TestSummary(archivePath: URL(exactPath: "/x/windows.iso"), format: .iso, filesTested: 1, bytesVerified: 1, elapsedMs: 1, ok: true, skipped: [note]))
+        tested.state = .done(try XCTUnwrap(tested.result).userText)
+        tested.skipped = [note]
+        try await save(ProgressContent(model: model([tested])) {}, "Progress", "progress-test-in-part")
         let cancelled = model([left])
         XCTAssertEqual(cancelled.message, "Some things need your attention.")
         XCTAssertEqual(cancelled.details, ["links.tar: Cancelled.",
@@ -145,6 +151,7 @@ func pictureFolder() throws -> URL {
             ("password", Question(title: fill(L("Enter the password for \"%@\"."), "holiday.zip"), text: refusedText(.one), asksForPassword: true,
                                   buttons: [L("OK")], cancel: L("Cancel"))),
             ("conflict", conflictQuestion(file, refusal: nil).0), ("conflict-needed", conflictQuestion(file, refusal: .needed).0),
+            ("open", openQuestion("install.command")), ("open-long", openQuestion("invoice.pdf" + String(repeating: " ", count: 200) + String(repeating: "a long name ", count: 12) + ".command")),
             ("harmful", largeQuestion(.zipBomb(ratio: 1200))), ("low-space", largeQuestion(.lowSpace(needed: 9 << 30, free: 1 << 30))),
             ("unsafe", Question(title: unsafeText(3), text: L("Such an item would be written outside of the folder that you extract to."),
                                 details: ["../../x", "/etc/hosts", "and 1 more"], buttons: [L("OK")])),

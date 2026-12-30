@@ -105,12 +105,14 @@
 "Do Nothing" = "Do Nothing";
 "Do you want to allow this?" = "Do you want to allow this?";
 "Do you want to keep both files, or replace the one in \"%@\"?" = "Do you want to keep both files, or replace the one in \"%@\"?";
+"Do you want to open \"%@\"?" = "Do you want to open \"%@\"?";
 "Do you want to stop working on \"%@\"?" = "Do you want to stop working on \"%@\"?";
 "Don't Quit" = "Don't Quit";
 "Don't Split" = "Don't Split";
 "Drop an archive here to open it" = "Drop an archive here to open it";
 "Each file must have at least 4 KB. Write a size with its unit, such as 700 MB." = "Each file must have at least 4 KB. Write a size with its unit, such as 700 MB.";
 "Edit" = "Edit";
+"Email opens in \"%@\" on this Mac. A browser can't take an attachment from another app. The archive is ready in Finder, so that you can drag it into your message." = "Email opens in \"%@\" on this Mac. A browser can't take an attachment from another app. The archive is ready in Finder, so that you can drag it into your message.";
 "Enclosing Folder" = "Enclosing Folder";
 "Encrypt File Names" = "Encrypt File Names";
 "Enter Full Screen" = "Enter Full Screen";
@@ -155,6 +157,7 @@
 "General" = "General";
 "Go" = "Go";
 "Help" = "Help";
+"Hidden Mac files are not shown" = "Hidden Mac files are not shown";
 "Hide Others" = "Hide Others";
 "Hide RustyRAR" = "Hide RustyRAR";
 "It can have another password than the other items." = "It can have another password than the other items.";
@@ -176,11 +179,13 @@
 "More than a day left" = "More than a day left";
 "Name" = "Name";
 "Name of the archive" = "Name of the archive";
+"Names in this disk image can be shortened here, and links can be missing, because RustyRAR can't use a part of it. To see it as it is, choose Open With > DiskImageMounter in Finder." = "Names in this disk image can be shortened here, and links can be missing, because RustyRAR can't use a part of it. To see it as it is, choose Open With > DiskImageMounter in Finder.";
 "New Archive" = "New Archive";
 "New Archives" = "New Archives";
 "New Archive…" = "New Archive…";
 "No app opens it" = "No app opens it";
 "No app was found that can open \"%@\"." = "No app was found that can open \"%@\".";
+"No damage was found. There is something else to know:" = "No damage was found. There is something else to know:";
 "No problems were found." = "No problems were found.";
 "Normal" = "Normal";
 "Not all of the selected items arrived, so nothing was done. Please try again." = "Not all of the selected items arrived, so nothing was done. Please try again.";
@@ -193,10 +198,12 @@
 "One file" = "One file";
 "Only for encrypted archives. You are asked if one is needed." = "Only for encrypted archives. You are asked if one is needed.";
 "Open" = "Open";
+"Open Anyway" = "Open Anyway";
 "Open Archive" = "Open Archive";
 "Open Recent" = "Open Recent";
 "Open Selected Item" = "Open Selected Item";
 "Open System Settings…" = "Open System Settings…";
+"Opening this file could run a program or commands, or make another app do that. They could change or delete your files. Open it only if you trust the place where the archive comes from." = "Opening this file could run a program or commands, or make another app do that. They could change or delete your files. Open it only if you trust the place where the archive comes from.";
 "Opens with %@" = "Opens with %@";
 "Open…" = "Open…";
 "Packed" = "Packed";
@@ -208,6 +215,7 @@
 "Probably 1 file." = "Probably 1 file.";
 "Problem with \"%@\"" = "Problem with \"%@\"";
 "Progress" = "Progress";
+"Put the files in a folder named \"%@\"" = "Put the files in a folder named \"%@\"";
 "Quick Look" = "Quick Look";
 "Quit" = "Quit";
 "Quit RustyRAR" = "Quit RustyRAR";
@@ -220,6 +228,7 @@
 "Resume" = "Resume";
 "RustyRAR can't give a type back to another app. Do it in Finder, as described below." = "RustyRAR can't give a type back to another app. Do it in Finder, as described below.";
 "RustyRAR can't open a message with the archive." = "RustyRAR can't open a message with the archive.";
+"RustyRAR can't read a part of this disk image, so something can be missing here. To see all of it, choose Open With > DiskImageMounter in Finder." = "RustyRAR can't read a part of this disk image, so something can be missing here. To see all of it, choose Open With > DiskImageMounter in Finder.";
 "RustyRAR can't write to \"%@\". %@ Choose another folder." = "RustyRAR can't write to \"%@\". %@ Choose another folder.";
 "RustyRAR did not become the app for: %@." = "RustyRAR did not become the app for: %@.";
 "RustyRAR has several messages" = "RustyRAR has several messages";
@@ -269,6 +278,7 @@
 "The archive will be \"%@\"." = "The archive will be \"%@\".";
 "The archives were tested." = "The archives were tested.";
 "The checksums are ready." = "The checksums are ready.";
+"The copy stays in the temporary folder of your user, without encryption, for about %@ days. RustyRAR removes it the next time that it starts after that." = "The copy stays in the temporary folder of your user, without encryption, for about %@ days. RustyRAR removes it the next time that it starts after that.";
 "The disk is almost full." = "The disk is almost full.";
 "The disk is full." = "The disk is full.";
 "The disk is read-only." = "The disk is read-only.";
@@ -294,6 +304,8 @@
 "This archive needs a password." = "This archive needs a password.";
 "This archive was moved or deleted, or its disk is not connected." = "This archive was moved or deleted, or its disk is not connected.";
 "This archive, or something in it, is not supported." = "This archive, or something in it, is not supported.";
+"This disk image can have more files than you see here, in a part that RustyRAR can't read. To see all of them, choose Open With > DiskImageMounter in Finder." = "This disk image can have more files than you see here, in a part that RustyRAR can't read. To see all of them, choose Open With > DiskImageMounter in Finder.";
+"This file is not shown here, because it could run something when it is opened." = "This file is not shown here, because it could run something when it is opened.";
 "This file is not shown here, because it is very large (%@)." = "This file is not shown here, because it is very large (%@).";
 "This file is not shown here, because the archive unpacks to so much more than its own size that it may be harmful." = "This file is not shown here, because the archive unpacks to so much more than its own size that it may be harmful.";
 "This file is not shown here. It needs %@ on the disk, and %@ is free." = "This file is not shown here. It needs %@ on the disk, and %@ is free.";
@@ -324,6 +336,9 @@
 "Your mail app can't accept attachments from other apps. The archive is ready in Finder." = "Your mail app can't accept attachments from other apps. The archive is ready in Finder.";
 "Zoom" = "Zoom";
 "a file with this name already exists" = "a file with this name already exists";
+"a part of it (Rock Ridge) can't be used and was not tested; it has the full names and the links" = "a part of it (Rock Ridge) can't be used and was not tested; it has the full names and the links";
+"a part of it (UDF) can't be read and was not tested; it can have more files" = "a part of it (UDF) can't be read and was not tested; it can have more files";
+"a part of it can't be read and was not tested" = "a part of it can't be read and was not tested";
 "and %@ more" = "and %@ more";
 "at least %@" = "at least %@";
 "compress these items and prepare an email with them" = "compress these items and prepare an email with them";

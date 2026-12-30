@@ -28,7 +28,7 @@ private func command(_ title: String, _ action: Selector?, _ key: String = "", _
     NSApp.servicesMenu = services
 
     let app = menu("RustyRAR", [
-        command(L("About RustyRAR"), #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
+        command(L("About RustyRAR"), #selector(AppDelegate.showAbout(_:))),
         .separator(),
         command(L("Settings…"), #selector(AppDelegate.showSettings(_:)), ","),
         .separator(),

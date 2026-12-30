@@ -109,7 +109,7 @@ macos/install.sh
 
 The script builds the app, puts it in the Applications folder and turns on the Finder menu. If RustyRAR is there already, the script says so, asks it to quit, and replaces it. Other apps are not touched. To update, get the new source code and run the script again. The app does not look for updates.
 
-`macos/install.sh uninstall` removes the app. Your settings stay.
+`macos/install.sh uninstall` removes the app. Your settings and some copies of files can stay, and the script says where they are.
 
 ### Install from a Release
 

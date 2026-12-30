@@ -101,6 +101,44 @@ import XCTest
         XCTAssertTrue(app.validateMenuItem(try XCTUnwrap(all(menu()).first { $0.action == #selector(AppDelegate.chooseArchives(_:)) })))
     }
 
+    /// It can be hidden, and then macOS does not count its window as visible.
+    func testAChecksumWindowKeepsTheApp() {
+        let app = AppDelegate()
+        XCTAssertFalse(ChecksumWindow.isOpen)
+        let checksums = ChecksumWindow.make(ChecksumReport(kinds: [.crc32]))
+        XCTAssertFalse(checksums.window.isVisible)
+        XCTAssertTrue(app.hasWindow)
+        checksums.window.close()
+        // At once, as the app looks right afterwards whether it can end.
+        XCTAssertFalse(ChecksumWindow.isOpen)
+        XCTAssertFalse(app.hasWindow)
+    }
+
+    /// Then the app belongs to the user, and does not end with its last window.
+    func testOpeningTheAppFromTheDock() throws {
+        let app = AppDelegate()
+        // One that nothing is done for.
+        app.application(NSApp, open: [try XCTUnwrap(URL(string: "rustyrar://run?cmd=nothing"))])
+        XCTAssertTrue(app.startedByRequest)
+        // With a window, so that the start window does not open here.
+        XCTAssertTrue(app.applicationShouldHandleReopen(NSApp, hasVisibleWindows: true))
+        XCTAssertFalse(app.startedByRequest)
+    }
+
+    func testTheNoticesInTheAboutPanel() throws {
+        XCTAssertTrue(aboutOptions(notices: nil).isEmpty)
+        let folder = URL(exactPath: NSTemporaryDirectory()).appending(exactName: "RustyRARTests-\(UUID().uuidString)")
+        XCTAssertEqual(mkdir(folder.exactPath, 0o700), 0)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appending(exactName: "n.md")
+        XCTAssertTrue(aboutOptions(notices: file).isEmpty, "it is not there")
+        try Data("# zstd – BSD".utf8).write(to: file)
+        XCTAssertEqual((aboutOptions(notices: file)[.credits] as? NSAttributedString)?.string, "# zstd – BSD")
+        let about = try XCTUnwrap(menu().items[0].submenu?.items.first)
+        XCTAssertEqual(about.title, "About RustyRAR")
+        XCTAssertEqual(about.action, #selector(AppDelegate.showAbout(_:)))
+    }
+
     /// What a window has written into the menu bar goes away with it.
     func testTitlesWithoutAWindow() throws {
         let bar = menu(), file = try XCTUnwrap(bar.items[1].submenu), columns = try XCTUnwrap(bar.items[3].submenu?.items[0].submenu)

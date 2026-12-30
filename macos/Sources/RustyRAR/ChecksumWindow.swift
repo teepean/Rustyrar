@@ -5,13 +5,18 @@ import RustyRARKit
 /// The checksums of one job. AppKit, as there can be very many rows.
 @MainActor final class ChecksumWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
     private static var open: Set<ChecksumWindow> = []
+    /// Also when it is minimized or the app is hidden.
+    static var isOpen: Bool { !open.isEmpty }
     /// Tests use one of their own.
     private let pasteboard: NSPasteboard
     private let rows: ChecksumRows
     let table = ValueTable()
     private(set) var window: NSWindow!
 
-    static func show(_ report: ChecksumReport) {
+    static func show(_ report: ChecksumReport) { Front.show(make(report).window, needsAnswer: true) }
+
+    /// Not on the screen yet.
+    static func make(_ report: ChecksumReport) -> ChecksumWindow {
         let new = ChecksumWindow(report)
         if let other = open.first?.window {
             new.window.setFrameTopLeftPoint(new.window.cascadeTopLeft(from: NSPoint(x: other.frame.minX, y: other.frame.maxY)))
@@ -19,7 +24,7 @@ import RustyRARKit
             new.window.center()
         }
         open.insert(new)
-        Front.show(new.window, needsAnswer: true)
+        return new
     }
 
     init(_ report: ChecksumReport, pasteboard: NSPasteboard = .general) {
@@ -44,8 +49,9 @@ import RustyRARKit
     }
 
     func windowWillClose(_ notification: Notification) {
-        // It is still in use now.
-        DispatchQueue.main.async { Self.open.remove(self) }
+        // At once, as the app looks right afterwards whether a window is left. But this is still in use now.
+        Self.open.remove(self)
+        DispatchQueue.main.async { withExtendedLifetime(self) {} }
     }
 
     // ---- Views ----

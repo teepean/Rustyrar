@@ -36,7 +36,7 @@ import RustyRARKit
 
     private var hasLaunched = false
     /// Started by the Finder menu, and not by the user. Then it also ends on its own.
-    private var startedByRequest = false
+    private(set) var startedByRequest = false
     /// Requests and messages that are being dealt with.
     private var busy = 0
     /// From the question until the app ends or goes on.
@@ -68,6 +68,8 @@ import RustyRARKit
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        // The user wants the app now, for example from the Dock. So it stays when its last window closes.
+        startedByRequest = false
         if !hasVisibleWindows { welcome.show() }
         return hasVisibleWindows
     }
@@ -126,8 +128,8 @@ import RustyRARKit
         }
     }
 
-    private var hasWindow: Bool {
-        progress.isOpen || welcome.isOpen || archives.isOpen || settings?.isOpen ?? false || NSApp.windows.contains { $0.isVisible || $0.isMiniaturized }
+    var hasWindow: Bool {
+        progress.isOpen || welcome.isOpen || archives.isOpen || settings?.isOpen ?? false || ChecksumWindow.isOpen || NSApp.windows.contains { $0.isVisible || $0.isMiniaturized }
     }
 
     private var life: AppLife {
@@ -274,6 +276,10 @@ import RustyRARKit
         handle { [self] in await notice.show(text, isTrusted: isTrusted) }
     }
 
+    @objc func showAbout(_ sender: Any?) {
+        NSApp.orderFrontStandardAboutPanel(options: aboutOptions(notices: Bundle.main.url(forResource: "THIRD-PARTY-NOTICES", withExtension: "md")))
+    }
+
     @objc func showSettings(_ sender: Any?) { showSettings(page: nil) }
     @objc func showFinderSettings(_ sender: Any?) { showSettings(page: .finder) }
 
@@ -288,4 +294,10 @@ import RustyRARKit
         if let page { settings.select(page) }
         settings.show()
     }
+}
+
+/// For the panel About RustyRAR: the licences of the libraries in the app, if they are there.
+@MainActor func aboutOptions(notices: URL?) -> [NSApplication.AboutPanelOptionKey: Any] {
+    guard let notices, let text = try? String(contentsOf: notices, encoding: .utf8), !text.isEmpty else { return [:] }
+    return [.credits: NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize), .foregroundColor: NSColor.labelColor])]
 }

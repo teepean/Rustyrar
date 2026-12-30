@@ -12,6 +12,8 @@ private let hasThreadSanitizer = dlsym(UnsafeMutableRawPointer(bitPattern: -2), 
 /// Lists what it is given, and knows nothing else.
 private final class ListEngine: ArchiveEngine, @unchecked Sendable {
     var onList: @Sendable () throws -> ArchiveListing
+    /// Writes the entry into the folder.
+    var onEntry: (@Sendable (String, URL) throws -> ExtractedEntry)?
     init(_ onList: @escaping @Sendable () throws -> ArchiveListing) { self.onList = onList }
 
     func list(_ path: URL, password: String?) async throws -> ArchiveListing { try onList() }
@@ -23,7 +25,10 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
     func create(_ request: CreateRequest, job: EngineJob, progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> OperationSummary { throw no }
     func test(_ path: URL, password: String?, job: EngineJob, progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> TestSummary { throw no }
     func extractEntry(_ path: URL, entry: String, password: String?, to dir: URL, job: EngineJob,
-                      progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> ExtractedEntry { throw no }
+                      progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> ExtractedEntry {
+        guard let onEntry else { throw no }
+        return try onEntry(entry, dir)
+    }
     func checksum(_ paths: [URL], kinds: [ChecksumKind], job: EngineJob, progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> [FileChecksums] { throw no }
     func sevenZDefaults(level: CompressionLevel, totalBytes: UInt64) throws -> SevenZAdvanced { throw no }
 }
@@ -75,6 +80,7 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
     }
 
     override func tearDown() async throws {
+        XCTAssertFalse(NSApp.windows.contains(where: \.isVisible), "a test has shown a window")
         controller?.window?.close()
         controller = nil
         try FileManager.default.removeItem(at: folder)
@@ -348,6 +354,81 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
         try await waitHere(while: controller.browser.trouble == nil)
         list.selectRowIndexes([0], byExtendingSelection: false)
         XCTAssertEqual(titles(), ["Open"])
+    }
+
+    /// All of them, with a file that could run something. Nothing is opened here: the window has other closures for that.
+    func testEachWayToOpenAsksFirst() async throws {
+        let listing = listing([item("install.command", 5), item("notes.txt", 5)]), engine = ListEngine { listing }
+        engine.onEntry = { name, folder in
+            let file = folder.appending(exactName: name)
+            FileManager.default.createFile(atPath: file.exactPath, contents: Data("x".utf8))
+            chmod(file.exactPath, 0o755)
+            return ExtractedEntry(path: file)
+        }
+        queue = JobQueue(engine: engine)
+        controller = ArchiveWindowController(archive: archive, engine: engine, temporary: TemporaryFolders(in: folder), queue: queue, defaults: defaults, drop: { _, _ in }, add: { _ in })
+        var questions: [Question] = [], opened: [String] = [], shown: [String] = [], button: Int?
+        controller.askUser = { question, _ in
+            questions.append(question)
+            return button.map { Answer(button: $0, password: "", isChecked: false) }
+        }
+        controller.openFile = { opened.append($0.lastPathComponent); return true }
+        controller.showFile = { shown.append($0.lastPathComponent) }
+        try await settle()
+        func select(_ name: String) throws { list.selectRowIndexes([try XCTUnwrap(rows.firstIndex(of: name))], byExtendingSelection: false) }
+        try select("install.command")
+        let bar = makeMainMenu(recent: RecentMenu { [] })
+        let inBar = try XCTUnwrap(bar.items[1].submenu?.items.first { $0.title == "Open Selected Item" }), inContext = try XCTUnwrap(list.menu?.items.first { $0.title == "Open" })
+        XCTAssertEqual(inBar.action, inContext.action)
+        XCTAssertEqual(list.doubleAction.map(NSStringFromSelector), "doubleClicked")
+        let ways: [() throws -> Void] = [{ try self.press("\r") }, { _ = self.controller.perform(inBar.action!, with: nil) }, { _ = self.controller.perform(inContext.action!, with: inContext) }]
+        for (count, way) in ways.enumerated() {
+            try way()
+            try await waitHere(while: questions.count <= count)
+            try await settle()
+        }
+        XCTAssertEqual(opened + shown, [])
+        let question = try XCTUnwrap(questions.first)
+        XCTAssertEqual(question.title, "Do you want to open \"install.command\"?")
+        XCTAssertEqual(question.buttons, ["Open Anyway", "Show in Finder"])
+        XCTAssertEqual(question.cancel, "Cancel")
+        XCTAssertFalse(question.hasDefault)
+        for (number, count) in [(1, 4), (0, 5)] {
+            button = number
+            try press("\r")
+            try await waitHere(while: questions.count < count || opened.count + shown.count < count - 3)
+        }
+        XCTAssertEqual(shown, ["install.command"])
+        XCTAssertEqual(opened, ["install.command"])
+        try select("notes.txt")
+        try press("\r")
+        try await waitHere(while: opened.count < 2)
+        XCTAssertEqual(questions.count, 5)
+        try await settle()
+    }
+
+    /// Nothing is left out silently.
+    func testWhatTheWindowSaysAboutTheArchive() async throws {
+        var listing = listing(holiday + [item("__MACOSX/._notes.txt", 4)])
+        listing.formatLabel = "ISO • without its UDF part • without its Rock Ridge part"
+        let ready = listing
+        try await open { ready }
+        let window = try XCTUnwrap(controller.window)
+        func height() async throws -> CGFloat {
+            window.layoutIfNeeded()
+            try await settle()
+            window.layoutIfNeeded()
+            return window.contentLayoutRect.height - controller.list.scroll.frame.height
+        }
+        let two = try await height()
+        controller.window?.close()
+        listing.formatLabel = "ISO"
+        let whole = listing
+        try await open { whole }
+        let none = try await height()
+        XCTAssertGreaterThan(two, none + 40)
+        for part in [UnreadPart.udf, .rockRidge, .other] { XCTAssertTrue(part.text.contains("disk image"), part.text) }
+        XCTAssertTrue(copyNoteText.contains("3 days"))
     }
 
     /// With the keyboard alone, and also for a message that came later.
@@ -704,6 +785,8 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
         controller.window?.close()
         controller.extractToOther(nil)
         try await settle()
+        // The form would be a window of its own.
+        XCTAssertFalse(NSApp.windows.contains(where: \.isVisible))
         XCTAssertTrue(queue.jobs.isEmpty)
     }
 
@@ -759,7 +842,7 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
         // Without a window of the app, as it would ask for the password on the screen.
         for (name, code) in [("reading", ""), ("locked", "password_required")] {
             let browser = ArchiveBrowser(archive: archive, engine: ListEngine { throw EngineError(code: code, message: "") }, temporary: TemporaryFolders(in: folder),
-                                         order: .init(), askPassword: { _ in nil }, confirmLarge: { _ in false }, openFile: { _ in false })
+                                         order: .init(), askPassword: { _ in nil }, confirmLarge: { _ in false }, confirmOpen: { _ in .cancel }, openFile: { _ in false }, showFile: { _ in })
             if name == "locked" {
                 browser.load()
                 try await waitHere(while: browser.state == .reading)
@@ -768,6 +851,19 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 200), styleMask: [.titled], backing: .buffered, defer: true)
             window.isReleasedWhenClosed = false
             window.contentView = NSHostingView(rootView: ArchiveStateView(browser: browser).frame(width: 500, height: 200))
+            try await save(window, name)
+            window.close()
+        }
+
+        var disk = self.listing(holiday + [item("__MACOSX/._notes.txt", 4)])
+        disk.formatLabel = "ISO • without its UDF part • without its Rock Ridge part"
+        let inPart = disk
+        for (name, width) in [("disk-image", 760.0), ("disk-image-narrow", 480)] {
+            try await open { inPart }
+            controller.browser.showsCopyNote = true
+            let window = try XCTUnwrap(controller.window)
+            window.setContentSize(NSSize(width: width, height: 480))
+            try await settle()
             try await save(window, name)
             window.close()
         }

@@ -25,9 +25,10 @@ import XCTest
         let form = await make([try folder.file("a.zip")])
         XCTAssertEqual(form.folder, folder.url)
         XCTAssertEqual(form.existing, .ask)
-        XCTAssertFalse(form.canUseOwnFolders)
         let target = folder.folder("t")
         form.folder = target
+        form.usesOwnFolders = false
+        XCTAssertEqual(form.target, target)
         XCTAssertEqual(form.jobs().map(\.work), [.extract(ExtractRequest(archivePath: folder.url.appending(exactName: "a.zip"), target: .custom(target)))])
         XCTAssertNil(form.jobs()[0].existing)
         form.password = "p"
@@ -42,12 +43,45 @@ import XCTest
         XCTAssertTrue(form.replaces)
     }
 
+    /// As in 7-Zip.
+    func testOneArchiveGetsAFolderWithItsName() async throws {
+        let archive = try folder.file("my photos.tar.gz"), form = await make([archive])
+        XCTAssertTrue(form.usesOwnFolders)
+        XCTAssertEqual(form.ownFolderName, "my photos")
+        let proposed = folder.url.appending(exactName: "my photos")
+        XCTAssertEqual(form.target, proposed)
+        XCTAssertEqual(form.jobs().map(\.work), [.extract(ExtractRequest(archivePath: archive, target: .custom(proposed)))])
+        // Remembered without the name, which is about this archive only.
+        form.folder = folder.folder("t")
+        XCTAssertEqual(form.target, folder.url.appending(exactName: "t").appending(exactName: "my photos"))
+        form.save()
+        let next = await make([archive])
+        XCTAssertEqual(next.recentFolders.map(\.lastPathComponent), ["t"])
+        let isNew = await next.canStart()
+        XCTAssertTrue(isNew)
+        // It can exist. The files go into it, and the user is asked about those with the same names.
+        XCTAssertEqual(mkdir(proposed.exactPath, 0o755), 0)
+        var isRight = await next.canStart()
+        XCTAssertTrue(isRight)
+        // But not as a file.
+        rmdir(proposed.exactPath)
+        try folder.file("my photos")
+        isRight = await next.canStart()
+        XCTAssertFalse(isRight)
+        XCTAssertEqual(next.trouble, "\"my photos\" is a file, not a folder.")
+        next.usesOwnFolders = false
+        XCTAssertNil(next.trouble)
+        isRight = await next.canStart()
+        XCTAssertTrue(isRight)
+    }
+
     func testAFolderForEachArchive() async throws {
         let other = folder.folder("other")
         let archives = [try folder.file("a.zip"), try folder.file("b.tar.gz"), URL(exactPath: other.exactPath + "/A.7z"), try folder.file("a.7z")]
         let form = await make(archives)
-        XCTAssertTrue(form.canUseOwnFolders)
         XCTAssertTrue(form.usesOwnFolders)
+        XCTAssertNil(form.ownFolderName)
+        XCTAssertEqual(form.target, folder.url)
         func targets() -> [String] {
             form.jobs().map { job in
                 guard case .extract(let request) = job.work, case .custom(let target) = request.target else { return "?" }

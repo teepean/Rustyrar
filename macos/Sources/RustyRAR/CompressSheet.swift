@@ -101,7 +101,7 @@ struct CompressSheet: View {
             if form.level == .ultra {
                 Caption(text: L("Smallest file. Slower, and uses more memory."), isImportant: true)
             } else if form.format != .sevenZ, form.level == .maximum {
-                Caption(text: L("For the smallest file, choose 7Z and Ultra."))
+                Caption(text: L("For the smallest file, choose 7Z and Ultra."), isImportant: true)
             }
         }
     }

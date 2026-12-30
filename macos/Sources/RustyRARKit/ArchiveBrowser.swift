@@ -83,12 +83,16 @@ import Foundation
     @Published public var showsCopyNote = false
     public private(set) var unsafePaths: [String] = []
     public private(set) var unsafeCount = 0
+    /// Parts of a disc image that the engine can't use.
+    public private(set) var unreadParts: [UnreadPart] = []
 
     private let engine: ArchiveEngine
     private let temporary: TemporaryFolders
     private let askPassword: @MainActor (PasswordQuestion) async -> String?
     private let confirmLarge: @MainActor (ExtractWarning) async -> Bool
+    private let confirmOpen: @MainActor (EntryNode) async -> OpenAnswer
     private let openFile: @MainActor (URL) -> Bool
+    private let showFile: @MainActor (URL) -> Void
     private let freeSpace: @Sendable (URL) -> UInt64?
     private let searchDelay: Duration
 
@@ -114,24 +118,29 @@ import Foundation
     private var previewFolder: URL?
     private var openings: [Activity.ID: (node: EntryNode, task: Task<Void, Never>)] = [:]
     private var hasToldAboutCopies = false
-    private var isClosed = false
+    public private(set) var isClosed = false
 
     /// - Parameters:
     ///   - askPassword: nil if the user gives none. The question goes away when its task is cancelled.
     ///   - confirmLarge: asks before a copy is opened that a job would ask about too. False means no.
+    ///   - confirmOpen: asks before a copy is opened that could run something.
     ///   - openFile: false if no app can open it.
+    ///   - showFile: shows the copy in Finder instead.
     public convenience init(archive: URL, engine: ArchiveEngine, temporary: TemporaryFolders, order: RowOrder,
                             askPassword: @escaping @MainActor (PasswordQuestion) async -> String?,
                             confirmLarge: @escaping @MainActor (ExtractWarning) async -> Bool,
-                            openFile: @escaping @MainActor (URL) -> Bool) {
+                            confirmOpen: @escaping @MainActor (EntryNode) async -> OpenAnswer,
+                            openFile: @escaping @MainActor (URL) -> Bool, showFile: @escaping @MainActor (URL) -> Void) {
         self.init(archive: archive, engine: engine, temporary: temporary, order: order, askPassword: askPassword,
-                  confirmLarge: confirmLarge, openFile: openFile, freeSpace: { RustyRARKit.freeSpace(at: $0) }, searchDelay: .milliseconds(200))
+                  confirmLarge: confirmLarge, confirmOpen: confirmOpen, openFile: openFile, showFile: showFile,
+                  freeSpace: { RustyRARKit.freeSpace(at: $0) }, searchDelay: .milliseconds(200))
     }
 
     init(archive: URL, engine: ArchiveEngine, temporary: TemporaryFolders, order: RowOrder = RowOrder(),
          askPassword: @escaping @MainActor (PasswordQuestion) async -> String?,
          confirmLarge: @escaping @MainActor (ExtractWarning) async -> Bool,
-         openFile: @escaping @MainActor (URL) -> Bool,
+         confirmOpen: @escaping @MainActor (EntryNode) async -> OpenAnswer,
+         openFile: @escaping @MainActor (URL) -> Bool, showFile: @escaping @MainActor (URL) -> Void,
          freeSpace: @escaping @Sendable (URL) -> UInt64?, searchDelay: Duration) {
         self.archive = archive
         self.engine = engine
@@ -139,7 +148,9 @@ import Foundation
         self.order = order
         self.askPassword = askPassword
         self.confirmLarge = confirmLarge
+        self.confirmOpen = confirmOpen
         self.openFile = openFile
+        self.showFile = showFile
         self.freeSpace = freeSpace
         self.searchDelay = searchDelay
         folderName = (try? engine.destination(of: archive, target: .toFolder).lastPathComponent) ?? ""
@@ -197,6 +208,7 @@ import Foundation
         stamp = content.stamp
         unsafePaths = content.listing.unsafePaths
         unsafeCount = content.listing.unsafeCount
+        unreadParts = content.listing.unreadParts
         zipBombRatio = content.listing.zipBombRatio
         dragLimit = Self.dragLimit(content.listing.format, max(content.tree.size.known, content.listing.archiveSize))
         rows = Rows(tree: content.tree, found: nil)
@@ -385,6 +397,9 @@ import Foundation
                                     size: rows.tree.size(of: node), zipBombRatio: zipBombRatio, drag: drag))
     }
 
+    /// The archive has data of macOS that no row shows.
+    public var hidesMacFiles: Bool { rows.tree.hidesSomething }
+
     fileprivate var canDeliver: Bool { trouble == nil && !isRefused }
 
     /// "128 items, 240 MB", and what is found or selected.
@@ -459,21 +474,41 @@ import Foundation
                 return
             }
             end(activity)
-            openings[activity] = nil
             switch result {
             case .success(let file):
-                guard openFile(file.url) else {
-                    discard(file.folder)
-                    message = fill(L("No app was found that can open \"%@\"."), displayName(node.name))
-                    return
+                // Until then, the same file is not opened a second time.
+                let answer = await permission(for: file, node)
+                guard !Task.isCancelled else { return discard(file.folder) }
+                openings[activity] = nil
+                switch answer {
+                case .cancel: return discard(file.folder)
+                case .showInFinder: showFile(file.url)
+                case .open:
+                    guard openFile(file.url) else {
+                        discard(file.folder)
+                        message = fill(L("No app was found that can open \"%@\"."), displayName(node.name))
+                        return
+                    }
                 }
                 if !hasToldAboutCopies {
                     hasToldAboutCopies = true
                     showsCopyNote = true
                 }
-            case .failure(let error): tell(error, node)
+            case .failure(let error):
+                openings[activity] = nil
+                tell(error, node)
             }
         })
+    }
+
+    /// Asks the user if opening the copy could run something. All ways to open a file come through here.
+    private func permission(for file: Copy, _ node: EntryNode) async -> OpenAnswer {
+        // If that can't be found out, the user decides too.
+        guard (try? await onDisk { try couldRun(file.url) }) ?? true else { return .open }
+        await turns.take()
+        defer { turns.give() }
+        guard !Task.isCancelled, !isClosed else { return .cancel }
+        return await confirmOpen(node)
     }
 
     /// Cancels every copy that is being made.
@@ -519,11 +554,11 @@ import Foundation
     private struct NotShown: Error { let note: Copy }
 
     /// Nothing is asked for Quick Look, as moving through the rows would cause question after question.
-    private func explain(_ warning: ExtractWarning) async throws -> NotShown {
+    private func explain(_ reason: String) async throws -> NotShown {
         let folder = try await onDisk { [temporary] in try temporary.make(for: .preview) }
         let note = folder.appending(exactName: "note.txt")
         // With the mark at the start, no reader takes it for another encoding.
-        let text = "\u{FEFF}" + warning.quickLookText
+        let text = "\u{FEFF}" + quickLookText(reason)
         do {
             try await onDisk {
                 guard FileManager.default.createFile(atPath: note.exactPath, contents: Data(text.utf8)) else {
@@ -543,7 +578,7 @@ import Foundation
         let free = try await onDisk { [freeSpace, temporary] in freeSpace(temporary.own(purpose)) }
         try Task.checkCancellation()
         guard let warning = need.warning(free: free) else { return }
-        if purpose == .preview { throw try await explain(warning) }
+        if purpose == .preview { throw try await explain(warning.quickLookReason) }
         await turns.take()
         defer { turns.give() }
         try Task.checkCancellation()
@@ -576,6 +611,12 @@ import Foundation
                 // as the mark of a download, without which macOS would not ask before it runs a program.
                 if let skipped = copy.skipped.first(where: { !$0.isAbout(archive) || entry == $0.path }) { throw NotUsed(errorDescription: displayName(skipped.reason)) }
                 guard try await onDisk({ [kind = node.kind] in try isKind(kind, copy.path) }) else { throw NotUsed(errorDescription: anotherKindText) }
+                if purpose == .preview, try await onDisk({ try couldRun(copy.path) }) {
+                    guard let text = try await onDisk({ try harmlessText(copy.path, in: folder) }) else {
+                        throw try await explain(L("This file is not shown here, because it could run something when it is opened."))
+                    }
+                    return .success(Copy(folder: folder, url: text))
+                }
                 return .success(Copy(folder: folder, url: copy.path))
             } catch {
                 discard(folder)

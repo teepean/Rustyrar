@@ -11,6 +11,8 @@ public enum MailEnding: Sendable {
 /// Opens a new message with attachments. In tests, something else stands in for the system.
 @MainActor public protocol MailService {
     func canCompose(_ files: [URL]) -> Bool
+    /// The name of the default app for email, if that is a web browser.
+    func browser() -> String?
     func compose(_ files: [URL], subject: String, _ end: @escaping @MainActor (MailEnding) -> Void)
 }
 
@@ -44,12 +46,17 @@ public enum MailEnding: Sendable {
     /// over. Then nobody knows yet whether the mail app has it. If it refuses later, the user is still told, but only if
     /// the app has not ended by then. The app must not end before this returns.
     public func compose(_ archive: URL) async {
-        if let service = service(), service.canCompose([archive]), await handOver(archive, service) != .failed { return }
+        let service = service()
+        // A browser would open a page without the archive, and the system would still say that it has the message.
+        if let browser = service?.browser() {
+            return await showInFinder(archive, fill(L("Email opens in \"%@\" on this Mac. A browser can't take an attachment from another app. The archive is ready in Finder, so that you can drag it into your message."), browser))
+        }
+        if let service, service.canCompose([archive]), await handOver(archive, service) != .failed { return }
         await showInFinder(archive)
     }
 
-    private func showInFinder(_ archive: URL) async {
-        var text = L("Your mail app can't accept attachments from other apps. The archive is ready in Finder.")
+    private func showInFinder(_ archive: URL, _ reason: String = L("Your mail app can't accept attachments from other apps. The archive is ready in Finder.")) async {
+        var text = reason
         var place = archive
         if let kept = try? await onDisk({ [keptFolder] in Self.keep(archive, in: keptFolder) }) {
             place = kept
@@ -119,6 +126,13 @@ public enum MailEnding: Sendable {
     /// The service holds its delegate only weakly.
     private var keep: SystemMail?
 
+    /// Only asks which apps there are. Nothing opens.
+    public func browser() -> String? {
+        guard let mail = URL(string: "mailto:"), let web = URL(string: "https://example.com") else { return nil }
+        return browserName(mail: NSWorkspace.shared.urlForApplication(toOpen: mail).map(DefaultApp.init(at:)),
+                           web: NSWorkspace.shared.urlsForApplications(toOpen: web).map(DefaultApp.init(at:)))
+    }
+
     public func canCompose(_ files: [URL]) -> Bool { service?.canPerform(withItems: files) ?? false }
 
     public func compose(_ files: [URL], subject: String, _ end: @escaping @MainActor (MailEnding) -> Void) {
@@ -141,4 +155,10 @@ public enum MailEnding: Sendable {
     public func sharingService(_ sharingService: NSSharingService, didFailToShareItems items: [Any], error: Error) {
         finish((error as? CocoaError)?.code == .userCancelled ? .cancelled : .failed)
     }
+}
+
+/// The name of the app for email, if it is also one for web pages. The same app can be there more than once.
+func browserName(mail: DefaultApp?, web: [DefaultApp]) -> String? {
+    guard let mail, let identifier = mail.identifier?.lowercased() else { return nil }
+    return web.contains { $0.identifier?.lowercased() == identifier } ? mail.name : nil
 }

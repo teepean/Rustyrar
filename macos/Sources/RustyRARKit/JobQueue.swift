@@ -302,7 +302,7 @@ import Foundation
             job.leftFiles = left
             job.canTryAgain = retries[id] != nil
             job.result = result
-            job.skipped = result?.summary?.skipped ?? []
+            job.skipped = result?.skipped ?? []
             job.state = state
             if job.mustBeRead { unseen.insert(id) }
         }
@@ -402,10 +402,15 @@ import Foundation
         case .test(let archive):
             try await check([archive], running)
             var password: String?
-            let summary = try await withPassword(&password, archive, running) { [engine] password in
+            var summary = try await withPassword(&password, archive, running) { [engine] password in
                 try await engine.test(archive, password: password, job: running.engineJob, progress: progress)
             }
             guard summary.ok else { throw EngineError(code: "damaged", message: "") }
+            // An engine that does not tell what it has left out of a disk image says it in the listing.
+            if summary.skipped == nil, summary.format == .iso {
+                summary.skipped = try await engine.list(archive, password: password).unreadParts
+                    .map { SkippedEntry(path: archive.lastPathComponent, reason: $0.testText) }
+            }
             return .tested(summary)
         case .checksum(let files, let kinds):
             // A file that is missing or can't be read is in the report.
@@ -828,6 +833,12 @@ extension JobResult {
         }
     }
 
+    /// What was left out or altered.
+    var skipped: [SkippedEntry] {
+        if case .tested(let summary) = self { return summary.skipped ?? [] }
+        return summary?.skipped ?? []
+    }
+
     var userText: String {
         let text: String
         switch self {
@@ -836,7 +847,8 @@ extension JobResult {
             text = summary.volumeCount > 1 ? fill(L("Created \"%@\" and the other files of this archive, %@ in all."),
                                                   summary.outputPath.lastPathComponent, summary.volumeCount.formatted())
                 : fill(L("Created \"%@\"."), summary.outputPath.lastPathComponent)
-        case .tested: text = L("No problems were found.")
+        // The notes come below it.
+        case .tested: text = skipped.isEmpty ? L("No problems were found.") : L("No damage was found. There is something else to know:")
         case .checksums(let report):
             let count = report.failures
             text = count == 0 ? L("The checksums are ready.") : count == 1 ? L("1 item could not be read. The others are ready.")

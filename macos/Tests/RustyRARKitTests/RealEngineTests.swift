@@ -70,7 +70,7 @@ private final class WatchedEngine: ArchiveEngine, @unchecked Sendable {
     private func make(_ archive: URL, _ engine: ArchiveEngine = RustEngine()) -> ArchiveBrowser {
         ArchiveBrowser(archive: archive, engine: engine, temporary: TemporaryFolders(in: folder.folder("tmp \(UUID().uuidString)")), order: .init(),
                        askPassword: { _ in nil }, confirmLarge: { [unowned self] in await prompter.confirmLarge($0) },
-                       openFile: { [unowned self] in opened.append($0); return true })
+                       confirmOpen: { _ in .cancel }, openFile: { [unowned self] in opened.append($0); return true }, showFile: { _ in })
     }
 
     private func open(_ archive: URL) async throws {
@@ -240,7 +240,14 @@ private final class WatchedEngine: ArchiveEngine, @unchecked Sendable {
             browser.open(file)
             try await settle()
             XCTAssertEqual(opened.first.flatMap(read), "hello", "\(name): \(browser.message ?? "")")
-            // Who extracts is told.
+            // The window tells it, and who tests or extracts is told too.
+            XCTAssertEqual(browser.unreadParts, [name == "udf.iso" ? .udf : .rockRidge], name)
+            queue = JobQueue(engine: RustEngine(), email: { _ in }, freeSpace: { _ in nil })
+            queue.add(.test(browser.archive))
+            await queue.waitUntilFinished()
+            XCTAssertTrue(queue.jobs[0].isProblem, name)
+            XCTAssertEqual(queue.jobs[0].details.count, 1)
+            XCTAssertNotEqual(queue.jobs[0].state, .done("No problems were found."))
             queue = JobQueue(engine: RustEngine(), email: { _ in }, freeSpace: { _ in nil })
             queue.prompter = prompter
             queue.add(.extract(ExtractRequest(archivePath: browser.archive, target: .toFolder)))
@@ -351,7 +358,7 @@ private final class WatchedEngine: ArchiveEngine, @unchecked Sendable {
         let free = Shared<UInt64?>(10_000_000_000), looks = Shared(0)
         let copies = folder.folder("copies"), temporary = TemporaryFolders(in: copies)
         browser = ArchiveBrowser(archive: folder.url.appending(exactName: "big.gz"), engine: RustEngine(), temporary: temporary,
-                                 askPassword: { _ in nil }, confirmLarge: { _ in false }, openFile: { [unowned self] in opened.append($0); return true },
+                                 askPassword: { _ in nil }, confirmLarge: { _ in false }, confirmOpen: { _ in .cancel }, openFile: { [unowned self] in opened.append($0); return true }, showFile: { _ in },
                                  freeSpace: { _ in
                                      // Once before and once at the start, and then another program fills the disk.
                                      looks.change { $0 += 1; return $0 } > 2 ? 100_000_000 : free.value

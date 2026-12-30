@@ -12,6 +12,11 @@ public struct DefaultApp: Equatable, Sendable {
         self.identifier = identifier
         self.name = name
     }
+
+    init(at url: URL) {
+        let name = FileManager.default.displayName(atPath: url.exactPath)
+        self.init(identifier: Bundle(url: url)?.bundleIdentifier, name: singleLine(name.hasSuffix(".app") ? String(name.dropLast(4)) : name))
+    }
 }
 
 /// The apps that open files when the user double-clicks them. In tests, something else stands in for the system.
@@ -212,8 +217,7 @@ private func isCancel(_ error: NSError) -> Bool {
 
     public func app(for type: UTType) -> DefaultApp? {
         guard let url = NSWorkspace.shared.urlForApplication(toOpen: type) else { return nil }
-        let name = FileManager.default.displayName(atPath: url.exactPath)
-        return DefaultApp(identifier: Bundle(url: url)?.bundleIdentifier, name: singleLine(name.hasSuffix(".app") ? String(name.dropLast(4)) : name))
+        return DefaultApp(at: url)
     }
 
     public func makeDefault(for type: UTType) async throws {

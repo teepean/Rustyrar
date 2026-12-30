@@ -29,7 +29,7 @@ import XCTest
 
     private func open(_ archive: URL, _ engine: ArchiveEngine = RustEngine()) async throws {
         browser = ArchiveBrowser(archive: archive, engine: engine, temporary: TemporaryFolders(in: folder.folder("tmp \(UUID().uuidString)")), order: .init(),
-                                 askPassword: { _ in nil }, confirmLarge: { _ in false }, openFile: { [unowned self] in opened.append($0); return true })
+                                 askPassword: { _ in nil }, confirmLarge: { _ in false }, confirmOpen: { _ in .cancel }, openFile: { [unowned self] in opened.append($0); return true }, showFile: { _ in })
         browser.load()
         while browser.state == .reading { try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertEqual(browser.state, .open)
