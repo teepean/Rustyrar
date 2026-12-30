@@ -96,6 +96,40 @@ public struct ArchiveListing: Codable, Equatable, Sendable {
     public var hasUnknownSizes: Bool { sizesIncomplete == true || entries.contains { $0.sizeUnknown == true } }
     public var unsafePaths: [String] { unsafeEntries ?? [] }
     public var unsafeCount: Int { max(unsafeEntryCount ?? 0, unsafePaths.count) }
+    /// The engine tells these only in the label: "ISO • without its UDF part".
+    public var unreadParts: [UnreadPart] {
+        formatLabel.components(separatedBy: " • ").filter { $0.hasPrefix("without its ") }.map {
+            $0 == "without its UDF part" ? .udf : $0 == "without its Rock Ridge part" ? .rockRidge : .other
+        }
+    }
+}
+
+/// A part of a disc image that the engine has not used.
+public enum UnreadPart: Equatable, Sendable {
+    /// It can have more files.
+    case udf
+    /// It has the full names and the links.
+    case rockRidge
+    /// One that is newer than this app.
+    case other
+
+    /// In the archive window.
+    public var text: String {
+        switch self {
+        case .udf: return L("This disk image can have more files than you see here, in a part that RustyRAR can't read. To see all of them, choose Open With > DiskImageMounter in Finder.")
+        case .rockRidge: return L("Names in this disk image can be shortened here, and links can be missing, because RustyRAR can't use a part of it. To see it as it is, choose Open With > DiskImageMounter in Finder.")
+        case .other: return L("RustyRAR can't read a part of this disk image, so something can be missing here. To see all of it, choose Open With > DiskImageMounter in Finder.")
+        }
+    }
+
+    /// After a test, below the name of the archive.
+    public var testText: String {
+        switch self {
+        case .udf: return L("a part of it (UDF) can't be read and was not tested; it can have more files")
+        case .rockRidge: return L("a part of it (Rock Ridge) can't be used and was not tested; it has the full names and the links")
+        case .other: return L("a part of it can't be read and was not tested")
+        }
+    }
 }
 
 // ---- extract ----
@@ -231,6 +265,8 @@ public struct TestSummary: Codable, Equatable, Sendable {
     public var bytesVerified: UInt64
     public var elapsedMs: UInt64
     public var ok: Bool
+    /// What was not tested, or is not as it should be. Nil if the engine does not tell.
+    public var skipped: [SkippedEntry]?
 }
 
 struct EntryRequest: Codable {

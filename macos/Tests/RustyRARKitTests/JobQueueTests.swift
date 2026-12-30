@@ -340,6 +340,36 @@ final class JobQueueTests: XCTestCase {
         XCTAssertEqual(queue.jobs[0].state, .done("No problems were found."))
     }
 
+    /// An older engine says only in the label of the listing what it can't read of a disc image.
+    func testATestTellsWhatWasLeftOut() async throws {
+        let archive = try folder.file("a.iso"), note = SkippedEntry(path: "a.iso", reason: "its UDF part was not read"), lists = Shared(0)
+        for (skipped, label, count) in [([note], "ISO", 1), (nil, "ISO • without its UDF part", 1), (nil, "ISO • without its UDF part • without its Rock Ridge part", 2),
+                                        ([], "ISO", 0), (nil, "ISO", 0)] as [([SkippedEntry]?, String, Int)] {
+            engine.onTest = { path, _, _ in
+                var result = tested(path)
+                result.format = .iso
+                result.skipped = skipped
+                return result
+            }
+            engine.onList = { path, _ in
+                lists.change { $0 += 1 }
+                var listing = listing(path)
+                listing.formatLabel = label
+                return listing
+            }
+            queue = makeQueue(engine)
+            queue.add(.test(archive))
+            await queue.waitUntilFinished()
+            let job = queue.jobs[0]
+            XCTAssertEqual(job.skipped.count, count, label)
+            XCTAssertEqual(job.state, .done(count == 0 ? "No problems were found." : "No damage was found. There is something else to know:"))
+            XCTAssertEqual(job.isProblem, count > 0)
+            XCTAssertTrue(job.skipped.allSatisfy { $0.path == "a.iso" && !$0.reason.isEmpty })
+        }
+        // Not needed if the engine tells.
+        XCTAssertEqual(lists.value, 3)
+    }
+
     func testCancelAtPasswordLeavesNothing() async throws {
         let source = try folder.file("a.txt")
         for format in [ArchiveFormat.zip, .sevenZ] {

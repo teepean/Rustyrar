@@ -157,6 +157,7 @@
 "Go" = "Go";
 "Help" = "Help";
 "Hide Others" = "Hide Others";
+"Hidden Mac files are not shown" = "Hidden Mac files are not shown";
 "Hide RustyRAR" = "Hide RustyRAR";
 "It can have another password than the other items." = "It can have another password than the other items.";
 "It can't be replaced now, because RustyRAR could not check whether it is still needed." = "It can't be replaced now, because RustyRAR could not check whether it is still needed.";
@@ -178,11 +179,13 @@
 "Name" = "Name";
 "Name of the archive" = "Name of the archive";
 "New Archive" = "New Archive";
+"Names in this disk image can be shortened here, and links can be missing, because RustyRAR can't use a part of it. To see it as it is, choose Open With > DiskImageMounter in Finder." = "Names in this disk image can be shortened here, and links can be missing, because RustyRAR can't use a part of it. To see it as it is, choose Open With > DiskImageMounter in Finder.";
 "New Archives" = "New Archives";
 "New Archive…" = "New Archive…";
 "No app opens it" = "No app opens it";
 "No app was found that can open \"%@\"." = "No app was found that can open \"%@\".";
 "No problems were found." = "No problems were found.";
+"No damage was found. There is something else to know:" = "No damage was found. There is something else to know:";
 "Normal" = "Normal";
 "Not all of the selected items arrived, so nothing was done. Please try again." = "Not all of the selected items arrived, so nothing was done. Please try again.";
 "Nothing can be extracted from this archive now." = "Nothing can be extracted from this archive now.";
@@ -225,6 +228,7 @@
 "RustyRAR can't write to \"%@\". %@ Choose another folder." = "RustyRAR can't write to \"%@\". %@ Choose another folder.";
 "RustyRAR did not become the app for: %@." = "RustyRAR did not become the app for: %@.";
 "RustyRAR has several messages" = "RustyRAR has several messages";
+"RustyRAR can't read a part of this disk image, so something can be missing here. To see all of it, choose Open With > DiskImageMounter in Finder." = "RustyRAR can't read a part of this disk image, so something can be missing here. To see all of it, choose Open With > DiskImageMounter in Finder.";
 "RustyRAR is still working. Quit anyway?" = "RustyRAR is still working. Quit anyway?";
 "RustyRAR now opens all of these types, except disk images." = "RustyRAR now opens all of these types, except disk images.";
 "RustyRAR opens the selected types when you double-click them. macOS may ask you to confirm. Select All leaves disk images out." = "RustyRAR opens the selected types when you double-click them. macOS may ask you to confirm. Select All leaves disk images out.";
@@ -274,6 +278,7 @@
 "The disk is almost full." = "The disk is almost full.";
 "The disk is full." = "The disk is full.";
 "The disk is read-only." = "The disk is read-only.";
+"The copy stays in the temporary folder of your user, without encryption, for about %@ days. RustyRAR removes it the next time that it starts after that." = "The copy stays in the temporary folder of your user, without encryption, for about %@ days. RustyRAR removes it the next time that it starts after that.";
 "The first file will be \"%@\"." = "The first file will be \"%@\".";
 "The folder for temporary files can't be used." = "The folder for temporary files can't be used.";
 "The name can't begin with a dot, because Finder would not show the archive." = "The name can't begin with a dot, because Finder would not show the archive.";
@@ -299,6 +304,8 @@
 "This file is not shown here, because it is very large (%@)." = "This file is not shown here, because it is very large (%@).";
 "This file is not shown here, because the archive unpacks to so much more than its own size that it may be harmful." = "This file is not shown here, because the archive unpacks to so much more than its own size that it may be harmful.";
 "This file is not shown here. It needs %@ on the disk, and %@ is free." = "This file is not shown here. It needs %@ on the disk, and %@ is free.";
+"This disk image can have more files than you see here, in a part that RustyRAR can't read. To see all of them, choose Open With > DiskImageMounter in Finder." = "This disk image can have more files than you see here, in a part that RustyRAR can't read. To see all of them, choose Open With > DiskImageMounter in Finder.";
+"This file is not shown here, because it could run something when it is opened." = "This file is not shown here, because it could run something when it is opened.";
 "This folder is empty." = "This folder is empty.";
 "Threads" = "Threads";
 "To deselect a type, choose another app in Finder: select such a file, choose File > Get Info, choose the app under \"Open with\", and click Change All." = "To deselect a type, choose another app in Finder: select such a file, choose File > Get Info, choose the app under \"Open with\", and click Change All.";
@@ -329,6 +336,9 @@
 "and %@ more" = "and %@ more";
 "at least %@" = "at least %@";
 "compress these items and prepare an email with them" = "compress these items and prepare an email with them";
+"a part of it (Rock Ridge) can't be used and was not tested; it has the full names and the links" = "a part of it (Rock Ridge) can't be used and was not tested; it has the full names and the links";
+"a part of it (UDF) can't be read and was not tested; it can have more files" = "a part of it (UDF) can't be read and was not tested; it can have more files";
+"a part of it can't be read and was not tested" = "a part of it can't be read and was not tested";
 "compute checksums of these items" = "compute checksums of these items";
 "disk image" = "disk image";
 "extract these archives into a folder that you choose" = "extract these archives into a folder that you choose";

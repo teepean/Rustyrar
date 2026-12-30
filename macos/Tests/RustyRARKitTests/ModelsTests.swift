@@ -53,6 +53,30 @@ final class ModelsTests: XCTestCase {
         try check(ProgressEvent.self, "event")
     }
 
+    /// Results of a test from before and after the engine tells what it has left out.
+    func testATestWithAndWithoutNotes() throws {
+        let start = #"{"archivePath":"/x/a.iso","format":"iso","filesTested":1,"bytesVerified":5,"elapsedMs":1,"ok":true"#
+        func skipped(_ rest: String) throws -> [SkippedEntry]? { try JSONDecoder().decode(TestSummary.self, from: Data((start + rest + "}").utf8)).skipped }
+        XCTAssertNil(try skipped(""))
+        XCTAssertEqual(try skipped(#","skipped":[]"#), [])
+        XCTAssertEqual(try skipped(#","skipped":[{"path":"a.iso","reason":"why"}]"#), [SkippedEntry(path: "a.iso", reason: "why")])
+    }
+
+    /// As in `libarchive_fmt.rs`.
+    func testPartsOfADiscImageThatWereNotRead() {
+        func parts(_ label: String) -> [UnreadPart] {
+            var listing = listing(URL(exactPath: "/x/a.iso"))
+            listing.formatLabel = label
+            return listing.unreadParts
+        }
+        XCTAssertEqual(parts("ISO"), [])
+        XCTAssertEqual(parts("RAR • 3 volumes"), [])
+        XCTAssertEqual(parts("ISO • without its UDF part"), [.udf])
+        XCTAssertEqual(parts("ISO • without its Rock Ridge part"), [.rockRidge])
+        XCTAssertEqual(parts("ISO • without its UDF part • without its Rock Ridge part"), [.udf, .rockRidge])
+        XCTAssertEqual(parts("ISO • without its HFS part"), [.other])
+    }
+
     func testHugeNumbers() throws {
         var text = String(decoding: try example("list reply"), as: UTF8.self)
         text = text.replacingOccurrences(of: "\"totalUncompressed\": 10", with: "\"totalUncompressed\": 18446744073709551615")

@@ -272,6 +272,8 @@ struct QuestionView: View {
 
 struct DetailList: View {
     let lines: [String]
+    /// About 50 letters fit into a row.
+    private var rows: Int { lines.prefix(4).reduce(0) { $0 + 1 + $1.count / 50 } }
 
     var body: some View {
         ScrollView {
@@ -283,7 +285,7 @@ struct DetailList: View {
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(height: lines.count > 3 ? 120 : 64)
+        .frame(height: rows > 3 ? 120 : 64)
         .background(Color(nsColor: .textBackgroundColor))
         .border(Color(nsColor: .separatorColor))
     }

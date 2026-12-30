@@ -240,7 +240,14 @@ private final class WatchedEngine: ArchiveEngine, @unchecked Sendable {
             browser.open(file)
             try await settle()
             XCTAssertEqual(opened.first.flatMap(read), "hello", "\(name): \(browser.message ?? "")")
-            // Who extracts is told.
+            // The window tells it, and who tests or extracts is told too.
+            XCTAssertEqual(browser.unreadParts, [name == "udf.iso" ? .udf : .rockRidge], name)
+            queue = JobQueue(engine: RustEngine(), email: { _ in }, freeSpace: { _ in nil })
+            queue.add(.test(browser.archive))
+            await queue.waitUntilFinished()
+            XCTAssertTrue(queue.jobs[0].isProblem, name)
+            XCTAssertEqual(queue.jobs[0].details.count, 1)
+            XCTAssertNotEqual(queue.jobs[0].state, .done("No problems were found."))
             queue = JobQueue(engine: RustEngine(), email: { _ in }, freeSpace: { _ in nil })
             queue.prompter = prompter
             queue.add(.extract(ExtractRequest(archivePath: browser.archive, target: .toFolder)))

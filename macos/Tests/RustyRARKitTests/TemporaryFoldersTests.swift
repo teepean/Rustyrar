@@ -26,6 +26,9 @@ final class TemporaryFoldersTests: XCTestCase {
         XCTAssertEqual(folder.names, [])
     }
 
+    /// The window and the known limits name it.
+    func testHowLongCopiesStay() { XCTAssertEqual(TemporaryFolders.stayDays, 3) }
+
     func testAFolderOfOthersIsNotUsed() throws {
         let folders = TemporaryFolders(in: folder.url)
         let other = folder.folder("other")

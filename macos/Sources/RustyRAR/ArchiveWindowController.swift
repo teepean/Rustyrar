@@ -225,7 +225,8 @@ import SwiftUI
 
     /// Reads new messages aloud, as they do not get the keyboard.
     private func announceNews() {
-        var text = browser.trouble.map(troubleText) ?? browser.message ?? (browser.unsafeCount > 0 ? unsafeText(browser.unsafeCount) : "")
+        var text = browser.trouble.map(troubleText) ?? browser.message
+            ?? (browser.unsafeCount > 0 ? unsafeText(browser.unsafeCount) : browser.unreadParts.map(\.text).joined(separator: "\n"))
         if case .failed(let reason) = browser.state { text = reason }
         guard text != announced else { return }
         announced = text
@@ -563,6 +564,12 @@ private func troubleText(_ trouble: ArchiveBrowser.Trouble) -> String {
 /// Messages above the list, which stay until they are dealt with.
 struct ArchiveNotices: View {
     @ObservedObject var browser: ArchiveBrowser
+@MainActor var copyNoteText: String {
+    L("The opened file is a temporary copy. Changes are not saved into the archive. To keep the file, save it in another place.") + " "
+        + fill(L("The copy stays in the temporary folder of your user, without encryption, for about %@ days. RustyRAR removes it the next time that it starts after that."),
+               "\(TemporaryFolders.stayDays)")
+}
+
     let loadAgain: () -> Void
     let showUnsafe: () -> Void
     /// What the notices need at the width that they have.
@@ -578,7 +585,7 @@ struct ArchiveNotices: View {
                 }
                 if browser.unsafeCount > 0 { notice("shield", unsafeText(browser.unsafeCount)) { Button(L("Show Names…"), action: showUnsafe) } }
                 if browser.showsCopyNote {
-                    notice("info.circle", L("The opened file is a temporary copy. Changes are not saved into the archive. To keep the file, save it in another place.")) {
+                    notice("info.circle", copyNoteText, lines: nil) {
                         Button(L("OK")) { browser.showsCopyNote = false }
                     }
                 }
@@ -593,13 +600,17 @@ struct ArchiveNotices: View {
             Color.clear.onAppear { onHeight(place.size.height) }.onChange(of: place.size.height) { onHeight($0) }
         })
         .frame(maxHeight: .infinity, alignment: .top)
+                ForEach(browser.unreadParts.indices, id: \.self) { index in
+                    notice("info.circle", browser.unreadParts[index].text, lines: nil) { EmptyView() }
+                }
     }
 
-    private func notice(_ symbol: String, _ text: String, @ViewBuilder button: () -> some View) -> some View {
+    /// - Parameter lines: names can be very long. Nil for a text without any.
+    private func notice(_ symbol: String, _ text: String, lines: Int? = 4, @ViewBuilder button: () -> some View) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: symbol).foregroundColor(.secondary).frame(width: 16).accessibilityHidden(true)
-                Text(verbatim: text).font(.callout).lineLimit(4).truncationMode(.middle).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: text).font(.callout).lineLimit(lines).truncationMode(.middle).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
                 // There can be several with the same title.
                 button().controlSize(.small).accessibilityHint(text)
@@ -676,6 +687,7 @@ struct ArchiveStatus: View {
     }
 
     @ViewBuilder private func bar(_ activity: ArchiveBrowser.Activity) -> some View {
+                    if browser.hidesMacFiles { Text(L("Hidden Mac files are not shown")).lineLimit(1).truncationMode(.tail).layoutPriority(-1) }
         if let percent = activity.percent {
             ProgressView(value: percent, total: 100).controlSize(.small)
         } else {

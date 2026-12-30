@@ -83,6 +83,8 @@ import Foundation
     @Published public var showsCopyNote = false
     public private(set) var unsafePaths: [String] = []
     public private(set) var unsafeCount = 0
+    /// Parts of a disc image that the engine can't use.
+    public private(set) var unreadParts: [UnreadPart] = []
 
     private let engine: ArchiveEngine
     private let temporary: TemporaryFolders
@@ -206,6 +208,7 @@ import Foundation
         if content.hasChanged { trouble = .changed }
         watch = FileWatch(archive) { [weak self] in self?.look() }
         // The order or the search may have changed meanwhile.
+        unreadParts = content.listing.unreadParts
         update()
     }
 
@@ -394,6 +397,9 @@ import Foundation
         if selected > 0 { return part(selected, L("%@ of %@ selected")) }
         if let found = rows.found { return part(found.count, L("%@ of %@ found")) }
         return all
+    /// The archive has data of macOS that no row shows.
+    public var hidesMacFiles: Bool { rows.tree.hidesSomething }
+
     }
 
     // ---- Copies of entries ----

@@ -11,7 +11,8 @@ public final class TemporaryFolders: @unchecked Sendable {
     }
 
     /// How long an opened copy stays after its last change, when its process is gone.
-    static let stay: TimeInterval = 3 * 24 * 3600
+    static let stay = TimeInterval(stayDays * 24 * 3600)
+    public static let stayDays = 3
     private let parent: URL
     private let process: String
     private let lock = NSLock()
