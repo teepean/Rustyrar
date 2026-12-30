@@ -137,6 +137,8 @@ import XCTest
         settings.select(.fileTypes)
         try await settle()
         let before = settings.window.frame
+        // A page that is as high as the screen allows scrolls instead.
+        try XCTSkipIf(before.height + 30 > (NSScreen.main?.visibleFrame.height ?? 800) - 120, "The screen is too low.")
         system.allows = false
         await settings.apps.use(settings.apps.rows[0])
         try await settle()

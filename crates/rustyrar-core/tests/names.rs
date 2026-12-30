@@ -99,6 +99,10 @@ fn no_name_is_too_strange() {
         if matches!(name.as_str(), "." | "..") {
             continue;
         }
+        // On Windows, no name has these: they separate folders and disks.
+        if cfg!(windows) && name.contains(['\\', ':']) {
+            continue;
+        }
         volume::split_numbered_suffix(&name);
         volume::split_rar_part_suffix(&name);
         volume::split_legacy_rar_r_suffix(&name);

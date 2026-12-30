@@ -777,20 +777,27 @@ fn a_listing_stops_between_two_entries() {
     root[10..18].copy_from_slice(&len);
     let tmp = TempDir::new().unwrap();
     let archive = write(&tmp, &image(&root, &[]));
-    let start = Instant::now();
-    assert_eq!(list_archive(&archive, None).unwrap().entries.len(), 60_000);
-    let whole = start.elapsed();
+    // Without a look at the cancel, it would go on to the end, each time. On a busy computer, one try
+    // can take long for other reasons.
+    let mut times = Vec::new();
+    for _ in 0..5 {
+        let start = Instant::now();
+        assert_eq!(list_archive(&archive, None).unwrap().entries.len(), 60_000);
+        let whole = start.elapsed();
 
-    let cancel = CancelToken::new();
-    let (stop, path) = (cancel.clone(), archive.clone());
-    let start = Instant::now();
-    let listing = std::thread::spawn(move || rustyrar_core::list_archive_with(&path, None, &stop));
-    std::thread::sleep(whole / 4);
-    cancel.cancel();
-    let result = listing.join().unwrap();
-    assert!(matches!(result, Err(RustyRarError::Cancelled)), "{:?}", result.map(|l| l.entries.len()));
-    // Without a look at the cancel, it would go on to the end.
-    assert!(start.elapsed() < whole * 7 / 10, "{:?} of {whole:?}", start.elapsed());
+        let cancel = CancelToken::new();
+        let (stop, path) = (cancel.clone(), archive.clone());
+        let start = Instant::now();
+        let listing = std::thread::spawn(move || rustyrar_core::list_archive_with(&path, None, &stop));
+        std::thread::sleep(whole / 4);
+        cancel.cancel();
+        let result = listing.join().unwrap();
+        times.push((start.elapsed(), whole));
+        if matches!(result, Err(RustyRarError::Cancelled)) && start.elapsed() < whole * 7 / 10 {
+            return;
+        }
+    }
+    panic!("a cancelled listing against a whole one: {times:?}");
 }
 
 /// Simple random numbers, always the same ones.

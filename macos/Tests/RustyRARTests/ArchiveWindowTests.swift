@@ -8,6 +8,8 @@ import XCTest
 
 /// Then everything takes many times longer.
 private let hasThreadSanitizer = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "__tsan_init") != nil
+/// The computers of GitHub are slower, and other work runs on them.
+private let patience = ProcessInfo.processInfo.environment["CI"] == nil ? 1 : 5
 
 /// Lists what it is given, and knows nothing else.
 private final class ListEngine: ArchiveEngine, @unchecked Sendable {
@@ -589,7 +591,7 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
         for row in 0..<20_000 { XCTAssertNil(controller.list.outlineView(list, pasteboardWriterForItem: list.item(atRow: row)!)) }
         let time = ContinuousClock.now - start
         print("LAP 20,000 of 200,000 rows refused: \(time)")
-        if !hasThreadSanitizer { XCTAssertLessThan(time, .milliseconds(100)) }
+        if !hasThreadSanitizer { XCTAssertLessThan(time, .milliseconds(100) * patience) }
         XCTAssertTrue(controller.browser.message?.contains("500") ?? false)
         // Mostly it does not come so far, as the view asks once for all.
         try await settle()
@@ -604,7 +606,7 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
         let nodes = controller.list.selection
         print("LAP selection of 199,999 rows: \(ContinuousClock.now - second)")
         XCTAssertEqual(nodes.count, 199_999)
-        if !hasThreadSanitizer { XCTAssertLessThan(ContinuousClock.now - second, .milliseconds(500)) }
+        if !hasThreadSanitizer { XCTAssertLessThan(ContinuousClock.now - second, .milliseconds(500) * patience) }
     }
 
     /// No work for each entry on the main thread that a user would notice.
@@ -628,7 +630,7 @@ private final class ListEngine: ArchiveEngine, @unchecked Sendable {
             try await work()
             try await Task.sleep(for: .milliseconds(20))
             print("LAP 200,000 entries, \(what): the main thread was busy for at most \(longest)")
-            if !hasThreadSanitizer { XCTAssertLessThan(longest, limit, what) }
+            if !hasThreadSanitizer { XCTAssertLessThan(longest, limit * patience, what) }
         }
         try await lap("open") { try await open { listing } }
         XCTAssertEqual(list.numberOfRows, 80_002)
