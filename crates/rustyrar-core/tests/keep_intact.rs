@@ -216,6 +216,11 @@ const DETAIL_FORMATS: [ArchiveFormat; 5] = [
     ArchiveFormat::TarZst,
 ];
 
+/// Only the `tar` of macOS reads 7Z.
+fn system_reads(format: ArchiveFormat) -> bool {
+    format != ArchiveFormat::SevenZ || cfg!(target_os = "macos")
+}
+
 /// Extract with the tool of the system into the new folder `dest`.
 fn system_extract(archive: &Path, format: ArchiveFormat, dest: &Path) {
     fs::create_dir(dest).unwrap();
@@ -433,7 +438,7 @@ fn folder_link_is_stored_as_a_link() {
                 let mut target = String::new();
                 io::Read::read_to_string(&mut entry, &mut target).unwrap();
                 assert_eq!(target, "../../secret");
-            } else if password.is_none() {
+            } else if password.is_none() && system_reads(format) {
                 let dest = fx.path("system");
                 system_extract(&archive, format, &dest);
                 let target = fs::read_link(dest.join("src/outside")).unwrap();
@@ -829,7 +834,7 @@ fn progress_reaches_all_files_also_with_links() {
 fn link_targets_are_stored_as_they_are() {
     let long = format!("{}end/", "a//./".repeat(40));
     let targets = ["a//b/./c/", "./x", long.as_str()];
-    for format in DETAIL_FORMATS {
+    for format in DETAIL_FORMATS.into_iter().filter(|format| system_reads(*format)) {
         let fx = Fixture::new();
         fs::create_dir(fx.path("src")).unwrap();
         // Also a name that needs the long form, together with a long target.

@@ -30,6 +30,12 @@ use crate::security::normalize_archive_entry_path;
 use crate::volume::{MultiVolumeReader, VolumeKind, VolumeSet, resolve_volume_set};
 use crate::RustyRarError;
 
+// UnRAR calls functions of this library, but `unrar_sys` does not name it. A program that gets it from
+// nowhere else, such as the tests of this crate, could not be linked.
+#[cfg(windows)]
+#[link(name = "advapi32")]
+unsafe extern "system" {}
+
 /// An archive as UnRAR can open it.
 struct Source {
     volumes: VolumeSet,
