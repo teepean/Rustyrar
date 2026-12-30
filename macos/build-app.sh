@@ -39,8 +39,11 @@ LANGUAGES="$(/usr/bin/python3 -I "$REPO_ROOT/scripts/export-strings.py" --check 
   printf '%s\n' "$LANGUAGES" "Run scripts/export-strings.py, and build again." >&2
   exit 1
 }
-ICON="$MACOS_DIR/App/RustyRAR.icns"
-[[ -f "$ICON" ]] || { echo "The icon $ICON is missing. Run macos/make-icon.sh, which draws it, and build again." >&2; exit 1; }
+# The logo of the project, a square with 256 pixels. The icons are made from it.
+LOGO="$REPO_ROOT/.github/assets/logo.png"
+[[ -f "$LOGO" ]] || { echo "The logo $LOGO is missing. The icons of the app are made from it." >&2; exit 1; }
+LOGO_SIZE="$(sips -g pixelWidth -g pixelHeight "$LOGO" | awk '/pixel/ { print $2 }' | xargs)"
+[[ "$LOGO_SIZE" == "256 256" ]] || { echo "The logo $LOGO must have 256 x 256 pixels, not ${LOGO_SIZE:-an unknown size}." >&2; exit 1; }
 
 remove_output "$APP"
 remove_output "$WORK"
@@ -95,8 +98,18 @@ combine RustyRARFinderSync "$APPEX/Contents/MacOS/RustyRARFinderSync"
 sed "s/__VERSION__/$VERSION/g" "$MACOS_DIR/App/Info.plist" > "$APP/Contents/Info.plist"
 sed "s/__VERSION__/$VERSION/g" "$MACOS_DIR/FinderSync/Info.plist" > "$APPEX/Contents/Info.plist"
 
-cp "$ICON" "$APP/Contents/Resources/RustyRAR.icns"
-cp "$MACOS_DIR/FinderSync/MenuIcon.png" "$APPEX/Contents/Resources/MenuIcon.png"
+scaled_logo() { sips -z "$1" "$1" "$LOGO" --out "$2" > /dev/null; } # pixels, output
+# Not 16 and 32 pixels: macOS 27 puts a grey plate behind images that small, whatever their shape.
+# Without them it makes them from the larger ones, and then there is none.
+ICONS="$WORK/RustyRAR.iconset"
+mkdir "$ICONS"
+scaled_logo 64 "$ICONS/icon_32x32@2x.png"
+scaled_logo 128 "$ICONS/icon_128x128.png"
+cp "$LOGO" "$ICONS/icon_128x128@2x.png"
+cp "$LOGO" "$ICONS/icon_256x256.png"
+iconutil -c icns "$ICONS" -o "$APP/Contents/Resources/RustyRAR.icns"
+# For the menu in Finder, which shows it with 16 points.
+scaled_logo 32 "$APPEX/Contents/Resources/MenuIcon.png"
 # The licences of the libraries in the app. About RustyRAR shows them.
 if [[ -f "$REPO_ROOT/THIRD-PARTY-NOTICES.md" ]]; then
   cp "$REPO_ROOT/THIRD-PARTY-NOTICES.md" "$APP/Contents/Resources/THIRD-PARTY-NOTICES.md"

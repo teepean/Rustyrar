@@ -16,9 +16,8 @@ final class FinderSync: FIFinderSync {
         guard let url = Bundle.main.url(forResource: "MenuIcon", withExtension: "png"),
               let image = NSImage(contentsOf: url)
         else { return nil }
+        // The logo in its own colours, which can be seen in a light and a dark menu and in the selected line.
         image.size = NSSize(width: 16, height: 16)
-        // In the colour of the text, also in a dark menu and in the selected line.
-        image.isTemplate = true
         return image
     }()
 
