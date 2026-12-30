@@ -11,8 +11,11 @@ import XCTest
     private(set) var asked: [UTType] = []
     /// Those for which macOS makes up a type.
     var undeclared: Set<String> = []
+    /// Those of an app.
+    var declared: [String: UTType] = [:]
 
     func type(for suffix: String) -> UTType? {
+        if let type = declared[suffix] { return type }
         if undeclared.contains(suffix) { return UTType(filenameExtension: "rustyrar-test-" + suffix) }
         // Two names of one type, as on a real Mac.
         return UTType(importedAs: "dev.rustyrar.test." + (suffix == "tbz" ? "tbz2" : suffix))
@@ -59,11 +62,58 @@ import XCTest
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("App/Info.plist")
         let info = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: file), format: nil) as? [String: Any])
         let suffixes = DefaultApps.declaredSuffixes(in: info)
-        XCTAssertEqual(suffixes.count, 20)
+        XCTAssertEqual(suffixes.count, 22)
         XCTAssertTrue(Set(["zip", "7z", "rar", "iso", "001", "r00"]).isSubset(of: suffixes))
         make(suffixes)
         XCTAssertEqual(apps.rows.flatMap(\.suffixes).sorted(), suffixes.sorted())
         XCTAssertEqual(DefaultApps.declaredSuffixes(in: nil), [])
+    }
+
+    private func info() throws -> [String: Any] {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("App/Info.plist")
+        return try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: file), format: nil) as? [String: Any])
+    }
+
+    /// macOS makes up a type for the others, and may not let the user choose an app for that.
+    func testTypesThatMacOSDoesNotDeclare() async throws {
+        let info = try info()
+        var types: [String: String] = [:]
+        for type in info["UTImportedTypeDeclarations"] as? [[String: Any]] ?? [] {
+            let id = try XCTUnwrap(type["UTTypeIdentifier"] as? String)
+            XCTAssertTrue(Set(["public.data", "public.archive"]).isSubset(of: type["UTTypeConformsTo"] as? [String] ?? []), id)
+            XCTAssertFalse((type["UTTypeDescription"] as? String ?? "").isEmpty, id)
+            // Nothing here gives any file an icon.
+            XCTAssertEqual(Set(type.keys), ["UTTypeIdentifier", "UTTypeConformsTo", "UTTypeDescription", "UTTypeTagSpecification"])
+            for suffix in (type["UTTypeTagSpecification"] as? [String: Any])?["public.filename-extension"] as? [String] ?? [] {
+                XCTAssertNil(types.updateValue(id, forKey: suffix), suffix)
+            }
+        }
+        XCTAssertEqual(Set(types.keys), ["zst", "tzst", "zstd", "lha", "lzh", "rar", "r00", "001"])
+        let suffixes = DefaultApps.declaredSuffixes(in: info)
+        for suffix in suffixes where types[suffix] == nil { XCTAssertTrue(UTType(filenameExtension: suffix)?.isDeclared ?? false, suffix) }
+        // Settings with these types.
+        make([])
+        system.declared = types.mapValues { UTType(importedAs: $0, conformingTo: .archive) }
+        apps = DefaultApps(suffixes: suffixes.filter { types[$0] != nil }, identifier: FakeDefaultApps.us, system: system, quickestAnswer: .seconds(60))
+        XCTAssertEqual(apps.rows.map(\.suffixes), [["rar"], ["tzst"], ["zst", "zstd"], ["lha", "lzh"], ["001"], ["r00"]])
+        XCTAssertFalse(apps.rows.contains { $0.type.isDynamic })
+        let result = await apps.useAll()
+        XCTAssertEqual(result.changed, 6)
+        XCTAssertTrue(apps.rows.allSatisfy(\.isOurs))
+    }
+
+    /// The names that the Finder menu takes for archives.
+    func testEachNameOfTheFinderMenuIsAType() throws {
+        let suffixes = DefaultApps.declaredSuffixes(in: try info())
+        for name in ["gzip", "bz", "zip", "7z", "rar", "tar", "gz", "zst", "bz2", "xz", "iso", "cab", "lha", "lzh", "tgz", "tzst", "tbz2", "tbz", "txz", "zstd", "001", "r00"] {
+            XCTAssertTrue(suffixes.contains(name), name)
+        }
+    }
+
+    /// Without it, Finder shows external disks with the icon of RustyRAR.
+    func testTheIconForDisks() throws {
+        let icons = try info()["CFBundleIcons"] as? [String: Any]
+        XCTAssertEqual((icons?["CFBundlePrimaryIcon"] as? [String: String]), ["CFBundleSymbolName": "externaldrive"])
     }
 
     func testTicking() async {
