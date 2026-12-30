@@ -32,8 +32,8 @@ import Foundation
     @Published public var folder: URL { didSet { trouble = nil } }
     @Published public var existing = Existing.ask
     @Published public var password = ""
-    /// Gives each of several archives a folder with its name.
-    @Published public var usesOwnFolders: Bool
+    /// Gives each archive a folder with its name, as 7-Zip does.
+    @Published public var usesOwnFolders = true { didSet { trouble = nil } }
     /// Why the extraction could not start, for the user.
     @Published public private(set) var trouble: String?
     @Published public private(set) var isStarting = false
@@ -59,12 +59,19 @@ import Foundation
         let usual = archives.first?.folder ?? URL(exactPath: NSHomeDirectory())
         folder = usual
         recentFolders = Array(recent.filter { $0 != usual }.prefix(Self.folderLimit))
-        usesOwnFolders = archives.count > 1
+        ownFolderName = archives.count == 1 ? Self.folderName(of: archives[0], engine) : nil
+    }
+
+    private static func folderName(of archive: URL, _ engine: ArchiveEngine) -> String? {
+        try? engine.destination(of: archive, target: .toFolder).lastPathComponent
     }
 
     /// The folder that the first archive is in.
     public var usualFolder: URL { archives.first?.folder ?? folder }
-    public var canUseOwnFolders: Bool { archives.count > 1 }
+    /// The name of the folder for a single archive. Nil for several.
+    public let ownFolderName: String?
+    /// Where the files of a single archive go. For several, the folder that all of them are put into.
+    public var target: URL { usesOwnFolders ? ownFolderName.map { folder.appending(exactName: $0) } ?? folder : folder }
     /// Then the button to extract is not on the Return key.
     public var replaces: Bool { existing == .replace }
 
@@ -74,7 +81,7 @@ import Foundation
         isStarting = true
         defer { isStarting = false }
         trouble = nil
-        let found = try? await onDisk { [archives, folder] in firstMissing(of: archives).map(missingText) ?? RustyRARKit.problem(withFolder: folder) }
+        let found = try? await onDisk { [archives, target] in firstMissing(of: archives).map(missingText) ?? RustyRARKit.problem(withFolder: target) }
         trouble = found ?? problem()
         return trouble == nil
     }
@@ -84,7 +91,7 @@ import Foundation
         var used: Set<String> = []
         return archives.map { archive in
             var target = folder
-            if canUseOwnFolders, usesOwnFolders, let name = try? engine.destination(of: archive, target: .toFolder).lastPathComponent {
+            if usesOwnFolders, let name = Self.folderName(of: archive, engine) {
                 // Archives with the same name get folders of their own too.
                 var number = 1
                 repeat {

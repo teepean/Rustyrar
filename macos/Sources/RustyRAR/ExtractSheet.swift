@@ -18,11 +18,17 @@ struct ExtractSheet: View {
                     Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 12) {
                         FormRow(label: L("Extract To")) {
                             HStack {
-                                FolderText(folder: form.folder)
+                                FolderText(folder: form.target)
                                 Spacer(minLength: 8)
                                 folders
                             }
-                            if form.canUseOwnFolders { Toggle(L("Extract into a folder with the archive's name"), isOn: $form.usesOwnFolders) }
+                            if form.archives.count > 1 {
+                                Toggle(L("Extract into a folder with the archive's name"), isOn: $form.usesOwnFolders)
+                            } else if let name = form.ownFolderName {
+                                Toggle(isOn: $form.usesOwnFolders) {
+                                    Text(verbatim: fill(L("Put the files in a folder named \"%@\""), displayName(name))).lineLimit(2).truncationMode(.middle)
+                                }
+                            }
                         }
                         FormRow(label: L("Existing Files")) {
                             Picker(L("Existing Files"), selection: $form.existing) {
