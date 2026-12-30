@@ -202,4 +202,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          # A tag such as v1.0.0-beta.1. GitHub then does not call it the latest release.
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: dist/*
