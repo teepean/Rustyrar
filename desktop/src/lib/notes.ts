@@ -15,7 +15,7 @@ export interface OutcomeNotes {
 export function outcomeNotes(outcome: JobFinishedPayload | null): OutcomeNotes | null {
   if (!outcome) return null;
   const skipped = outcome.summary?.skipped ?? outcome.testSummary?.skipped ?? [];
-  const unmarked = outcome.unmarkedFiles;
+  const unmarked = outcome.unmarkedFiles ?? 0;
   if (skipped.length === 0 && unmarked === 0) return null;
 
   const notes = skipped.slice(0, MAX_NOTES).map((note) => `${note.path}: ${note.reason}`);
