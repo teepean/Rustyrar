@@ -4,6 +4,8 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
+use std::thread::sleep;
+use std::time::Duration;
 use tempfile::TempDir;
 
 /// A disk image without extended attributes and without a rename that never replaces, detached when
@@ -52,11 +54,21 @@ impl Disk {
 
 impl Drop for Disk {
     fn drop(&mut self) {
-        let status = Command::new("hdiutil")
-            .args(["detach", "-quiet", "-force"])
-            .arg(&self.mount)
-            .status();
-        if !status.is_ok_and(|status| status.success()) {
+        let detach = || {
+            let mut command = Command::new("hdiutil");
+            command
+                .args(["detach", "-quiet", "-force"])
+                .arg(&self.mount);
+            command.status().is_ok_and(|status| status.success())
+        };
+        // On a busy Mac, the system can still use a new disk for a moment.
+        let detached = (0..10).any(|attempt| {
+            if attempt > 0 {
+                sleep(Duration::from_secs(1));
+            }
+            detach()
+        });
+        if !detached {
             let message = format!("a test image is still mounted at {}", self.mount.display());
             // A second panic would abort without the first one's message.
             assert!(std::thread::panicking(), "{message}");
