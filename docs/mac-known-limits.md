@@ -8,22 +8,33 @@ How to install and set up the app is in the [README](../README.md#mac-app).
 - **Disks may show RustyRAR's icon after an update.** Nothing on the disks has changed. Relaunch Finder once: hold Option, right-click Finder in the Dock and choose **Relaunch**.
 - **Older versions of macOS may show a document icon for disks.** This has been reported for macOS 15.8.3. It does not change the disks either.
 
+- **macOS may ask again for access to your folders after an update.** This is because RustyRAR is not signed with a paid Apple certificate, so macOS can take each version for a new app. Choose **Allow** if you want to go on using RustyRAR in that folder.
+
 ## Making Archives
 
 - **An existing archive can't be changed.** You can't add files to it or delete files from it. If `name.7z` exists, **Add to "name.7z"** makes a new archive called `name 2.7z`.
 - **RAR archives can be opened, but not made.**
 - **Some Mac details are not stored.** Tags and other extra information from Finder are left out. Dates, permissions and links are kept if the format can hold them.
+- **A browser can't take the archive for an email.** If email opens in a web browser on your Mac, **Compress and Email** shows the archive in Finder, and you drag it into your message yourself.
 - **A mail app can fail without a message.** RustyRAR waits about a minute for the mail app. If the mail app gives up later, you may not be told. Check that the message has its attachment before you send it.
 
 ## Extracting
 
 - **Archives with unsafe paths can be looked at, but nothing can be extracted from them.** An unsafe path would put a file outside of the folder that you chose. One such item is enough.
-- **Disk images can have a part that RustyRAR can't read.** Some ISO files, often those for Windows, keep their files in a part called UDF. RustyRAR tells you after extracting if there is one. macOS can usually open such an image itself: in Finder, choose **Open With > DiskImageMounter**.
-- **A few disk images show shortened names and lose links.** This can happen to ISO files with deeply nested folders and very long names. RustyRAR tells you after extracting. The window of the archive doesn't say it. macOS can often open such an image itself, as above.
+- **Disk images can have a part that RustyRAR can't read.** Some ISO files, often those for Windows, keep their files in a part called UDF. The window of the archive says so, and RustyRAR also tells you after testing or extracting. macOS can usually open such an image itself: in Finder, choose **Open With > DiskImageMounter**.
+- **A few disk images show shortened names and lose links.** This can happen to ISO files with deeply nested folders and very long names. The window of the archive says so, and RustyRAR also tells you after testing or extracting. macOS can often open such an image itself, as above.
 - **Archives with an enormous number of files can't be opened.** For TAR and 7Z, the limit is about 1.3 million files if their names, with their folders, are about 100 letters long. With shorter names it can be more.
 - **Some TAR.XZ and TAR.BZ2 archives from a Mac can't be opened.** They have a file with a very large custom icon, or an old font, of more than about 0.7 MB. The same files in a TAR, TAR.GZ or TAR.ZST are no problem.
 - **Not every archive that unpacks to something enormous gives a warning.** GZ and BZ2 files don't tell their size, and neither does a damaged XZ file. If you don't know where such a file is from, look at the free space on your disk while it is extracted, and cancel if it gets too much.
 - **An older file of yours can end up under another name.** See [below](#files-that-are-left).
+
+## Opening Files in an Archive
+
+- **An opened file is a temporary copy.** Changes to it are not saved into the archive. To keep it, save it in another place.
+- **The copy stays for some days, without encryption, also if the archive has a password.** Another app may still be using it, so RustyRAR does not remove it when you close the window. It removes copies that are older than three days, but only when it starts. macOS may remove them sooner.
+- **Where the copies are:** in folders whose names begin with `dev.rustyrar.native.opened.`, in the temporary folder of your user. To get there, choose **Go > Go to Folder…** in Finder and enter the path that the command `getconf DARWIN_USER_TEMP_DIR` prints in Terminal. You can delete these folders yourself when nothing in them is open.
+- **RustyRAR asks before it opens something that could run.** This is about programs, scripts, installers, disk images, links and the like. Not every danger can be recognized: a document can have macros, and the app that opens it decides about those.
+- **Quick Look shows scripts as plain text only,** and does not show programs, installers and disk images from an archive.
 
 ## Files That Are Left
 
