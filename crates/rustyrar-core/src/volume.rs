@@ -1143,6 +1143,13 @@ impl ArchiveSink {
         }
     }
 
+    /// End the file at the current position, whatever was written after it before. Not for a split
+    /// archive.
+    pub(crate) fn end_here(&mut self) -> io::Result<()> {
+        let end = self.stream_position()?;
+        self.temp()?.as_file().set_len(end)
+    }
+
     /// Flush buffers, commit volume files, and return `(primary_output_path, volume_count)`.
     ///
     /// This replaces an older archive, so it is the last chance to pause or cancel. What is left of
@@ -1409,6 +1416,19 @@ impl Seek for ArchiveSink {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_file_ends_where_it_is_told_to() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("a");
+        let mut sink = ArchiveSink::create(&path, None, false).unwrap();
+        sink.write_all(b"a long first version").unwrap();
+        sink.seek(SeekFrom::Start(2)).unwrap();
+        sink.write_all(b"new").unwrap();
+        sink.end_here().unwrap();
+        sink.commit(&CancelToken::new(), &mut Vec::new()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"a new");
+    }
 
     #[test]
     fn parses_human_volume_sizes() {

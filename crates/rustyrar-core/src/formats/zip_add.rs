@@ -12,7 +12,7 @@ use zip::{ZipArchive, ZipWriter};
 
 use crate::RustyRarError;
 use crate::formats::add::{
-    create_sink, encrypted, new_items, not_kept, not_the_same, pass_on_mark,
+    create_sink, encrypted, new_items, not_kept, not_read_back, not_the_same, pass_on_mark,
 };
 use crate::formats::zip_fmt::{write_items, zip_error};
 use crate::formats::zip_names::{decode_entry_names, is_dir_name};
@@ -50,7 +50,9 @@ pub(crate) fn add_to_zip(
         mut skipped,
     } = new_items(path, inputs, known)?;
     let file_count = items.iter().filter(|item| !item.is_dir()).count() as u64;
-    tracker.set_totals(file_count, total_bytes.saturating_add(old_index.start));
+    // What is new is read back at the end.
+    let new_bytes = total_bytes.saturating_mul(2);
+    tracker.set_totals(file_count, new_bytes.saturating_add(old_index.start));
 
     let mut sink = create_sink(path, unchanged)?;
     old_file.seek(SeekFrom::Start(0))?;
@@ -97,6 +99,7 @@ pub(crate) fn add_to_zip(
         comment: old_index.comment,
     };
     sink.write_all(&index.end_records(old_count + new_count))?;
+    sink.end_here()?;
     pass_on_mark(&[path.to_owned()], &mut sink, path, tracker, &mut skipped)?;
 
     let written = Cancellable::new(sink.temp()?.reopen()?, cancel);
@@ -109,6 +112,18 @@ pub(crate) fn add_to_zip(
     if !has_all {
         return Err(not_the_same());
     }
+    let bytes_processed = tracker.bytes_done();
+    for (i, item) in (old.len()..).zip(&items) {
+        let name = &item.archive_path;
+        tracker.set_current_file(name);
+        let mut entry = new.by_index(i).map_err(|e| not_read_back(name, e))?;
+        // The library compares the checksum at the end.
+        io::copy(
+            &mut entry,
+            &mut TrackedWriter::new(io::sink(), tracker, cancel),
+        )
+        .map_err(|e| not_read_back(name, e))?;
+    }
     drop((old, new, old_file));
 
     let (output_path, volume_count) = sink.commit(cancel, &mut skipped)?;
@@ -118,7 +133,7 @@ pub(crate) fn add_to_zip(
         output_path,
         format: ArchiveFormat::Zip,
         files_processed: snap.files_done,
-        bytes_processed: snap.bytes_done,
+        bytes_processed,
         elapsed_ms: snap.elapsed_ms,
         average_speed_mb_s: snap.speed_mb_s,
         volume_count,

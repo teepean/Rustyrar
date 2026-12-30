@@ -3,7 +3,7 @@ use sevenz_rust2::{
     Archive, ArchiveEntry as Entry, ArchiveWriter, BlockDecoder, EncoderConfiguration,
     EncoderMethod, Error as LibError, NtTime, Password, PreparedBlock, SourceReader, prepare_block,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -13,7 +13,9 @@ use std::time::SystemTime;
 
 use crate::{RustyRarError, THREAD_NAME};
 use crate::extract_out::{EntryMeta, Extractor};
-use crate::formats::add::{create_sink, encrypted, new_items, not_kept, not_the_same, pass_on_mark};
+use crate::formats::add::{
+    create_sink, encrypted, new_items, not_kept, not_read_back, not_the_same, pass_on_mark,
+};
 use crate::formats::sevenz_plan::{
     Block, Order, blocks_at_once, check_advanced, physical_memory, plan_blocks, settings,
 };
@@ -919,7 +921,8 @@ fn write_items(
 }
 
 /// Add entries to an archive. The blocks with the data of the old ones are copied as they are, and
-/// the list of all entries is written again with the same details, which is checked.
+/// the list of all entries is written again with the same details, which is checked. The new entries
+/// are read back.
 pub fn add_to_7z(
     path: &Path,
     inputs: &[PathBuf],
@@ -948,7 +951,10 @@ pub fn add_to_7z(
     let new_count = items.len();
     let file_count = items.iter().filter(|item| !item.is_dir()).count() as u64;
     let old_bytes = old.pack_sizes().iter().fold(0u64, |sum, size| sum.saturating_add(*size));
-    tracker.set_totals(file_count, total_bytes.saturating_add(old_bytes));
+    // What is new is read back at the end.
+    tracker.set_totals(file_count, total_bytes.saturating_mul(2).saturating_add(old_bytes));
+    // None of these names is that of an old entry.
+    let added: HashSet<String> = items.iter().map(|item| item.archive_path.clone()).collect();
 
     let sink = CancelSink { inner: create_sink(path, unchanged)?, cancel };
     let mut writer = ArchiveWriter::new(sink).map_err(writing_error)?;
@@ -961,10 +967,23 @@ pub fn add_to_7z(
     pass_on_mark(&vol_set.volumes, &mut sink, path, tracker, &mut skipped)?;
 
     let written = Cancellable::new(BufReader::new(sink.temp()?.reopen()?), cancel);
-    let new = Reader::new(written, None, physical_memory() / 4)?.archive;
-    if new.files.len() != old.files.len() + new_count || !has_same_entries(&old, &new) {
+    let mut new = Reader::new(written, None, physical_memory() / 4)?;
+    let count = new.archive.files.len();
+    if count != old.files.len() + new_count || !has_same_entries(&old, &new.archive) {
         return Err(not_the_same());
     }
+    let bytes_processed = tracker.bytes_done();
+    let mut name = String::new();
+    // The library compares the checksums. Blocks with only old entries are not read.
+    new.for_each(cancel, |entry| added.contains(entry.name()), |entry, data| {
+        name.clear();
+        name.push_str(entry.name());
+        tracker.set_current_file(entry.name());
+        let mut sink = TrackedWriter::new(io::sink(), tracker, cancel);
+        copy(data, |piece| Ok(sink.write_all(piece)?))?;
+        Ok(true)
+    })
+    .map_err(|e| not_read_back(&name, e))?;
     drop((old, new, source));
 
     let (output_path, volume_count) = sink.commit(cancel, &mut skipped)?;
@@ -974,7 +993,7 @@ pub fn add_to_7z(
         output_path,
         format: ArchiveFormat::SevenZ,
         files_processed: snap.files_done,
-        bytes_processed: snap.bytes_done,
+        bytes_processed,
         elapsed_ms: snap.elapsed_ms,
         average_speed_mb_s: snap.speed_mb_s,
         volume_count,

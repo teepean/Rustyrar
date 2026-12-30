@@ -1,6 +1,7 @@
 //! What adding to a ZIP and to a 7Z archive have in common.
 
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -159,6 +160,13 @@ pub(super) fn not_the_same() -> RustyRarError {
     RustyRarError::Other(
         "the new archive does not have everything of the old one, which stays as it was".to_owned(),
     )
+}
+
+/// A new entry is damaged in the new archive. The old one is still in its place.
+pub(super) fn not_read_back(name: &str, error: impl Display) -> RustyRarError {
+    RustyRarError::Other(format!(
+        "'{name}' cannot be read back from the new archive, and the old one stays as it was: {error}"
+    ))
 }
 
 /// The place for the new archive, beside the old one, with its mode and its mark.

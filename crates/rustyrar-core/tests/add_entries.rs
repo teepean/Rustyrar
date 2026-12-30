@@ -11,9 +11,11 @@ use rustyrar_core::{
 };
 use std::fs::{self, File};
 use std::io::{Cursor, Write};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{FileExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::TempDir;
 use zip::write::{FullFileOptions, SimpleFileOptions};
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -485,6 +487,86 @@ fn a_cancel_or_another_program_changes_nothing() {
         let change = move || fs::write(&path, "of somebody else").unwrap();
         assert!(add_with(&archive, &large, &CancelToken::new(), change).is_err());
         assert_untouched(&archive, b"of somebody else");
+    }
+}
+
+/// What is new is read back before the old archive is replaced.
+#[test]
+fn a_new_entry_that_the_disk_damages_is_noticed() {
+    let mut noise = 1u32;
+    let next = || {
+        noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (noise >> 24) as u8
+    };
+    let data: Vec<u8> = std::iter::repeat_with(next).take(256 << 10).collect();
+    for format in BOTH {
+        let fx = Fixture::new();
+        let archive = fx.archive(format, None);
+        let before = fs::read(&archive).unwrap();
+        let large = fx.write("large.bin", &data);
+        let (folder, damaged) = (fx.path("box"), Arc::new(AtomicBool::new(false)));
+        let done = damaged.clone();
+        let tracker = ProgressTracker::new("add", 0, 0, move |event| {
+            // Events are throttled. This way every step gets one.
+            if !done.load(Ordering::SeqCst) {
+                std::thread::sleep(MIN_EVENT_GAP);
+            }
+            // The last part of the work is to read the start of the new entry.
+            let is_checked =
+                event.bytes_total > 0 && event.bytes_done > event.bytes_total - (256 << 10);
+            if !is_checked || done.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let files = fs::read_dir(&folder).unwrap().flatten().map(|e| e.path());
+            let is_temp = |path: &PathBuf| path.extension().is_some_and(|end| end == "tmp");
+            let temp = files.into_iter().find(is_temp).unwrap();
+            let file = File::options().read(true).write(true).open(temp).unwrap();
+            let (at, mut byte) = (200 << 10, [0]);
+            file.read_exact_at(&mut byte, at).unwrap();
+            file.write_all_at(&[!byte[0]], at).unwrap();
+        });
+        std::thread::sleep(MIN_EVENT_GAP * 2);
+        let level = CompressionLevel::Fast;
+        let result =
+            add_entries_to_archive(&archive, &[large], level, &tracker, &CancelToken::new());
+        assert!(damaged.load(Ordering::SeqCst), "{format:?}");
+        let text = result.unwrap_err().to_string();
+        assert!(
+            text.contains("'large.bin' cannot be read back"),
+            "{format:?}: {text}"
+        );
+        assert_untouched(&archive, &before);
+    }
+}
+
+/// The new entries are read twice, but count once in the result.
+#[test]
+fn the_progress_has_the_check_and_the_result_has_not() {
+    for format in BOTH {
+        let fx = Fixture::new();
+        let archive = fx.archive(format, None);
+        let large = fx.write("large.bin", vec![7; 3 << 20]);
+        let tracker = ProgressTracker::noop("add");
+        let level = CompressionLevel::Fast;
+        let summary =
+            add_entries_to_archive(&archive, &[large], level, &tracker, &CancelToken::new())
+                .unwrap();
+        let end = tracker.snapshot();
+        assert_eq!(
+            (end.bytes_done, end.percent),
+            (end.bytes_total, 100.0),
+            "{format:?}"
+        );
+        assert_eq!(
+            end.bytes_done - summary.bytes_processed,
+            3 << 20,
+            "{format:?}"
+        );
+        assert_eq!(
+            (summary.files_processed, end.files_done),
+            (1, 1),
+            "{format:?}"
+        );
     }
 }
 
