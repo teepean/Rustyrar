@@ -130,6 +130,7 @@ rustyrar.exe create small.7z .\folder --dictionary 128M --word 128 --solid-block
 ```text
 crates/rustyrar-core   Standalone Rust archive, encryption & security engine
 crates/rustyrar-cli    Standalone command-line tool (rustyrar.exe)
+crates/rustyrar-ffi    C interface to the engine
 desktop/               Tauri v2 + React + TypeScript + Tailwind + shadcn/ui + GSAP GUI
 scripts/               NSIS Windows installer & HKCU context menu scripts
 scripts/bench-7z.sh    Compare Ultra 7Z sizes with 7-Zip's best (needs 7z)

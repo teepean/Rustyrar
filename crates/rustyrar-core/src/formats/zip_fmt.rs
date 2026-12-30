@@ -852,7 +852,7 @@ fn format_zip_time(dt: Option<zip::DateTime>) -> Option<String> {
 }
 
 pub fn build_rayon_pool(threads: usize) -> Result<rayon::ThreadPool, RustyRarError> {
-    // All threads of this crate have the same name.
+    // The C interface knows the threads of this crate by their name.
     let mut builder = rayon::ThreadPoolBuilder::new().thread_name(|_| THREAD_NAME.to_owned());
     if threads > 0 {
         builder = builder.num_threads(threads);
