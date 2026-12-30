@@ -913,7 +913,20 @@ fn inputs_with_one_name_are_an_error() {
         fx.write("p/n.txt", b"first");
         fx.write("q/n.txt", b"second");
         let output = fx.path(&format!("t.{}", format.extension()));
-        for (first, second) in [("p/n.txt", "q/n.txt"), ("p/d", "q/d")] {
+        for dir in ["q/x", "p/e", "q/e"] {
+            fs::create_dir(fx.path(dir)).unwrap();
+        }
+        fx.write("p/x", b"a file");
+        fx.write("q/x/n.txt", b"in a folder");
+        // Also two files that are in folders with one name.
+        fx.write("p/e/n.txt", b"first");
+        fx.write("q/e/n.txt", b"second");
+        for (first, second) in [
+            ("p/n.txt", "q/n.txt"),
+            ("p/x", "q/x"),
+            ("q/x", "p/x"),
+            ("p/e", "q/e"),
+        ] {
             let inputs = [fx.path(first), fx.path(second)];
             let res = fx.pack_own("t", format, &inputs, None);
             let message = res.expect_err(&format!("{format:?}")).to_string();
@@ -935,6 +948,35 @@ fn inputs_with_one_name_are_an_error() {
             .pack_own(output.to_str().unwrap(), format, &inputs, None)
             .unwrap();
         assert_eq!(listed(&archive), ["n.txt"], "{format:?}");
+    }
+}
+
+/// Two folders with one name become one in the archive, at each level.
+#[test]
+fn folders_with_one_name_are_joined() {
+    for format in CREATE_FORMATS {
+        if matches!(format, ArchiveFormat::Gz | ArchiveFormat::Zst) {
+            continue;
+        }
+        let fx = Fixture::new();
+        for dir in ["p/docs/sub", "q/docs/sub"] {
+            fs::create_dir_all(fx.path(dir)).unwrap();
+        }
+        fx.write("p/docs/a.txt", b"first");
+        fx.write("p/docs/sub/c.txt", b"third");
+        fx.write("q/docs/b.txt", b"second");
+        fx.write("q/docs/sub/d.txt", b"fourth");
+        let inputs = [fx.path("p/docs"), fx.path("q/docs")];
+        let archive = fx.pack_own("t", format, &inputs, None).unwrap();
+        let expected = [
+            "docs",
+            "docs/a.txt",
+            "docs/b.txt",
+            "docs/sub",
+            "docs/sub/c.txt",
+            "docs/sub/d.txt",
+        ];
+        assert_eq!(listed(&archive), expected, "{format:?}");
     }
 }
 

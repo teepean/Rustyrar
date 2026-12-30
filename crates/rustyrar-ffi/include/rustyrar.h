@@ -186,6 +186,8 @@
  *
  * create: a new archive.
  *   {inputs, outputPath, format, level, password?, threads, volumeSize?, advanced?, overwrite?}
+ *   Two folders in `inputs` with the same name become one in the archive. Two files with the same
+ *   name in the archive, or a file and a folder, are an `invalid_request` that names both.
  *   `level` is "store", "fast", "normal", "maximum" or "ultra". `threads` 0 chooses the number.
  *   `password` is for "zip" and "seven_z". `volumeSize` splits the archive into files of that size,
  *   at least 4096. `advanced` is for "seven_z", see `sevenz_defaults`, and without it the level

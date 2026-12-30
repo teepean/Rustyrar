@@ -342,8 +342,8 @@ struct Collector {
     items: Vec<InputItem>,
     total_bytes: u64,
     skipped: Vec<SkippedEntry>,
-    /// The path on the disk of each name in the archive.
-    names: HashMap<String, PathBuf>,
+    /// The path on the disk of each name in the archive, and whether it is a folder.
+    names: HashMap<String, (PathBuf, bool)>,
 }
 
 impl Collector {
@@ -363,8 +363,9 @@ impl Collector {
             report(&mut self.skipped, &archive_path, "not a regular file");
             return Ok(());
         }
-        if let Some(first) = self.names.get(&archive_path) {
-            if same_path(first, path) {
+        if let Some((first, is_dir)) = self.names.get(&archive_path) {
+            // Two folders become one, with the details of the first.
+            if (*is_dir && meta.is_dir()) || same_path(first, path) {
                 return Ok(());
             }
             return Err(RustyRarError::InvalidInput(format!(
@@ -373,7 +374,7 @@ impl Collector {
                 path.display()
             )));
         }
-        self.names.insert(archive_path.clone(), path.to_path_buf());
+        self.names.insert(archive_path.clone(), (path.to_path_buf(), meta.is_dir()));
         if altered {
             let original = relative.to_string_lossy();
             report(&mut self.skipped, &original, format!("stored as \"{archive_path}\""));
