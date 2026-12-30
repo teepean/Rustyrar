@@ -3,6 +3,7 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 use zip::read::{ZipFile, ZipFileEntry};
 use zip::result::ZipError;
@@ -137,26 +138,6 @@ pub fn create_zip(
     tracker.set_totals(file_count, total_bytes);
 
     let pool = build_rayon_pool(threads)?;
-    const PARALLEL_READ_CAP: u64 = 16 * 1024 * 1024;
-    // The small files, already read. Larger ones are read while the archive is written.
-    let prepared: Vec<Option<(Vec<u8>, Vec<SkippedEntry>)>> = pool.install(|| {
-        items
-            .par_iter()
-            .map(|item| {
-                cancel.check()?;
-                if item.kind != ItemKind::File || item.size > PARALLEL_READ_CAP {
-                    return Ok(None);
-                }
-                let mut input = InputFile::open(&item.disk_path)?;
-                let mut data = Vec::new();
-                input.read_to_end(&mut data)?;
-                let mut changed = Vec::new();
-                input.report_changes(&item.archive_path, &mut changed)?;
-                Ok(Some((data, changed)))
-            })
-            .collect::<Result<Vec<_>, RustyRarError>>()
-    })?;
-
     let sink = ArchiveSink::create(output_path, volume_size, overwrite)?;
     let mut writer = ZipWriter::new(sink);
 
@@ -174,13 +155,24 @@ pub fn create_zip(
         base_options
     };
 
-    for (item, read) in items.iter().zip(prepared) {
+    // The small files are read by several threads, a batch at a time.
+    let mut batch = Vec::new().into_iter();
+    for (index, item) in items.iter().enumerate() {
+        let read = match batch.next() {
+            Some(read) => read,
+            None => {
+                let rest = &items[index..];
+                let now = &rest[..batch_len(rest)];
+                batch = pool.install(|| read_small_files(now, MAX_IN_MEMORY, cancel))?.into_iter();
+                batch.next().flatten()
+            }
+        };
         cancel.check()?;
         tracker.set_current_file(&item.archive_path);
         let path = item.disk_path.as_path();
         match &item.kind {
             ItemKind::Dir => {
-                let options = with_details(SimpleFileOptions::default(), item)?;
+                let options = with_details(SimpleFileOptions::default(), item, item.modified)?;
                 writer.add_directory(&item.archive_path, options)?;
                 continue;
             }
@@ -191,18 +183,19 @@ pub fn create_zip(
                         path.display()
                     ))
                 })?;
-                let options = with_details(file_options, item)?;
+                let options = with_details(file_options, item, item.modified)?;
                 writer.add_symlink(&item.archive_path, target, options)?;
             }
             ItemKind::File => {
-                let options = with_details(file_options, item)?;
-                if let Some((data, changed)) = read {
+                if let Some(SmallFile { data, modified, changed }) = read {
+                    let options = with_details(file_options, item, modified)?;
                     writer.start_file(&item.archive_path, options)?;
                     let mut tw = TrackedWriter::new(&mut writer, tracker, cancel);
                     tw.write_all(&data)?;
                     skipped.extend(changed);
                 } else {
                     let mut input = InputFile::open(path)?;
+                    let options = with_details(file_options, item, input.modified())?;
                     let options = options.large_file(input.size() > u32::MAX.into());
                     writer.start_file(&item.archive_path, options)?;
                     let mut tw = TrackedWriter::new(&mut writer, tracker, cancel);
@@ -238,15 +231,69 @@ pub fn create_zip(
     })
 }
 
+/// A file up to this size is read before it is written, so that several can be read at once.
+const SMALL_FILE: u64 = 16 << 20;
+/// How much content of small files is in memory at the same time.
+const MAX_IN_MEMORY: u64 = 128 << 20;
+
+/// A file that was read completely.
+struct SmallFile {
+    data: Vec<u8>,
+    modified: Option<SystemTime>,
+    /// The report if it was written to meanwhile.
+    changed: Vec<SkippedEntry>,
+}
+
+/// How many of these items are a batch: as many as fit in memory by their size, and at least one.
+fn batch_len(items: &[InputItem]) -> usize {
+    let mut size = 0;
+    let fits = |item: &&InputItem| {
+        if item.size <= SMALL_FILE {
+            size += item.size;
+        }
+        size <= MAX_IN_MEMORY
+    };
+    items.iter().take_while(fits).count()
+}
+
+/// Read the small files of a batch. `None` for everything else, and for a file that has grown so much
+/// since it was found that more than `limit` bytes would be in memory. Those are read while the
+/// archive is written.
+fn read_small_files(
+    batch: &[InputItem],
+    limit: u64,
+    cancel: &CancelToken,
+) -> Result<Vec<Option<SmallFile>>, RustyRarError> {
+    let used = AtomicU64::new(0);
+    let read = |item: &InputItem| {
+        cancel.check()?;
+        if item.kind != ItemKind::File || item.size > SMALL_FILE {
+            return Ok(None);
+        }
+        let mut input = InputFile::open(&item.disk_path)?;
+        let size = input.size();
+        if size > SMALL_FILE || used.fetch_add(size, Ordering::Relaxed) + size > limit {
+            return Ok(None);
+        }
+        let mut data = Vec::with_capacity(size as usize);
+        input.read_to_end(&mut data)?;
+        let mut changed = Vec::new();
+        input.report_changes(&item.archive_path, &mut changed)?;
+        Ok(Some(SmallFile { data, modified: input.modified(), changed }))
+    };
+    batch.par_iter().map(read).collect()
+}
+
 /// Add the mode and date of `item` to the options of its entry.
 fn with_details<'k>(
     mut options: FileOptions<'k, 'static, ()>,
     item: &InputItem,
+    modified: Option<SystemTime>,
 ) -> Result<FullFileOptions<'k, 'static>, RustyRarError> {
     if let Some(mode) = item.mode {
         options = options.unix_permissions(mode);
     }
-    let Some(modified) = item.modified else {
+    let Some(modified) = modified else {
         return Ok(options.into_full_options());
     };
     // The extended timestamp has no time zone, unlike the DOS date.
@@ -767,4 +814,51 @@ pub fn build_rayon_pool(threads: usize) -> Result<rayon::ThreadPool, RustyRarErr
     builder
         .build()
         .map_err(|e| RustyRarError::Other(format!("failed to initialize worker pool: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(folder: &Path, name: &str, size: u64) -> InputItem {
+        InputItem {
+            disk_path: folder.join(name),
+            archive_path: name.to_owned(),
+            kind: ItemKind::File,
+            mode: None,
+            modified: None,
+            size,
+        }
+    }
+
+    #[test]
+    fn a_batch_has_what_fits_in_memory() {
+        let items = |sizes: &[u64]| -> Vec<InputItem> {
+            sizes.iter().map(|size| item(Path::new("d"), "a", *size)).collect()
+        };
+        let count = |sizes: &[u64]| batch_len(&items(sizes));
+        assert_eq!(count(&[0; 1000]), 1000);
+        assert_eq!(count(&[SMALL_FILE; 20]), (MAX_IN_MEMORY / SMALL_FILE) as usize);
+        // Large files are not read before they are written.
+        assert_eq!(count(&[u64::MAX, 1, SMALL_FILE + 1]), 3);
+        let mut many = vec![SMALL_FILE; 8];
+        many.push(1);
+        assert_eq!(count(&many), 8);
+    }
+
+    /// Files that have grown since they were found do not take more memory.
+    #[test]
+    fn files_that_have_grown_are_read_later() {
+        let tmp = tempfile::tempdir().unwrap();
+        let batch: Vec<InputItem> = (0..10).map(|i| item(tmp.path(), &i.to_string(), 1)).collect();
+        for item in &batch {
+            std::fs::write(&item.disk_path, [7; 1000]).unwrap();
+        }
+        let read = read_small_files(&batch, 4500, &CancelToken::new()).unwrap();
+        assert_eq!(read.iter().flatten().map(|file| file.data.len()).sum::<usize>(), 4000);
+        assert_eq!(read.len(), 10);
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert!(matches!(read_small_files(&batch, 4500, &cancel), Err(RustyRarError::Cancelled)));
+    }
 }

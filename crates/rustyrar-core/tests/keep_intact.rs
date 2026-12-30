@@ -4,7 +4,7 @@
 use rustyrar_core::extract_out::ConflictHandler;
 use rustyrar_core::{
     ArchiveFormat, CancelToken, CompressionLevel, ConflictChoice, CreateOptions, ExtractOptions,
-    ExtractTarget, OperationSummary, PreviewContent, ProgressEvent, ProgressPhase, ProgressTracker, RustyRarError,
+    ExtractTarget, MIN_EVENT_GAP, OperationSummary, PreviewContent, ProgressEvent, ProgressPhase, ProgressTracker, RustyRarError,
     SevenZAdvanced, create_archive,
     extract_archive_with, extract_entry_to, list_archive, preview_entry, sevenz_defaults, test_archive,
 };
@@ -18,6 +18,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
+
+/// Longer than the time without progress events that every tracker keeps between two of them.
+const GAP: Duration = MIN_EVENT_GAP.saturating_mul(2);
 
 const ITEMS: [&str; 3] = ["run.sh", "link", "ro"];
 
@@ -614,6 +617,37 @@ fn a_file_that_changes_while_it_is_read_is_reported() {
             assert_eq!(len, first_len(format), "{format:?} {what}");
         }
     }
+}
+
+/// It was found long before it is read, so the date has to be that of the content.
+#[test]
+fn a_file_gets_the_date_that_it_has_when_it_is_read() {
+    let new = SystemTime::UNIX_EPOCH + Duration::from_secs(DATE as u64 + 1000);
+    for format in [ArchiveFormat::Zip, ArchiveFormat::SevenZ, ArchiveFormat::Tar, ArchiveFormat::TarGz, ArchiveFormat::TarZst] {
+        let job = create_while(format, Some(LARGE), move |_, b| set_date(b, new));
+        let summary = job.result.as_ref().unwrap();
+        job.fx.extract(&job.output).unwrap();
+        let date = fs::metadata(job.fx.out().join("b.bin")).unwrap().modified().unwrap();
+        assert_eq!(date, new, "{format:?}");
+        assert!(summary.skipped.is_empty(), "{format:?}: {:?}", summary.skipped);
+    }
+
+    // In a 7Z the dates of a whole block are needed before its first file is read.
+    let fx = Fixture::new();
+    let (a, b) = (fx.path("a.bin"), fx.path("b.bin"));
+    for path in [&a, &b] {
+        File::create(path).unwrap().set_len(LARGE).unwrap();
+        set_date(path, SystemTime::UNIX_EPOCH);
+    }
+    let archive = fx.path("t.7z");
+    let mut opts = create_opts(&archive, ArchiveFormat::SevenZ, &[a, b.clone()], None);
+    let settings = sevenz_defaults(CompressionLevel::Normal, 2 * LARGE);
+    opts.advanced = Some(SevenZAdvanced { solid_block_size: 4 * LARGE, ..settings });
+    let (tracker, _) = act_mid_entry(move || set_date(&b, new));
+    let summary = create_archive(&opts, &tracker, &CancelToken::new()).unwrap();
+    assert_eq!(summary.skipped.len(), 1, "{:?}", summary.skipped);
+    assert_eq!(summary.skipped[0].path, "b.bin");
+    assert!(summary.skipped[0].reason.contains("old date"), "{:?}", summary.skipped);
 }
 
 fn make_pipe(path: &Path) {
@@ -1606,20 +1640,20 @@ fn no_wrong_password_for_an_ordinary_zip_looks_like_damage() {
 fn the_password_phase_of_a_zip_starts_before_its_entries_are_opened() {
     let fx = Fixture::new();
     let archive = fx.write("t.zip", &aes_zip(60));
-    let shown = Arc::new(Mutex::new(None));
-    let seen = shown.clone();
+    let cancel = CancelToken::new();
+    let token = cancel.clone();
     let tracker = ProgressTracker::new("extract", 0, 0, move |event| {
         if event.phase == Some(ProgressPhase::CheckingPassword) {
-            seen.lock().unwrap().get_or_insert_with(std::time::Instant::now);
+            token.cancel();
         }
     });
-    let start = std::time::Instant::now();
     let opts = fx.opts(&archive, Some("wrong"));
-    let result = extract_archive_with(&opts, 1, &tracker, &CancelToken::new(), None);
-    let (whole, shown) = (start.elapsed(), shown.lock().unwrap().unwrap().elapsed());
+    // The cancel is noticed between two entries. If all were open by then, and the phase was only for
+    // what comes after, the answer would be that they all refuse the password.
+    let result = extract_archive_with(&opts, 1, &tracker, &cancel, None);
+    assert!(matches!(result, Err(RustyRarError::Cancelled)), "{result:?}");
+    let result = extract_archive_with(&opts, 1, &ProgressTracker::noop("x"), &CancelToken::new(), None);
     assert!(matches!(result, Err(RustyRarError::InvalidPassword)), "{result:?}");
-    // Nearly all of the time goes into the keys.
-    assert!(shown * 2 > whole, "shown for {shown:?} of {whole:?}");
 }
 
 /// With AES the password was checked on its own, so a wrong checksum is damage.
@@ -2687,20 +2721,19 @@ fn a_rar_made_on_windows_gives_no_mode() {
 }
 
 /// A tracker that calls `act` once, when the first bytes of an entry are done, and stores how many
-/// those were. Progress is reported at most every 60 ms, hence the sleeps.
+/// those were. Progress is throttled, hence the sleeps.
 fn act_mid_entry(act: impl Fn() + Send + Sync + 'static) -> (ProgressTracker, Arc<AtomicU64>) {
     let at = Arc::new(AtomicU64::new(0));
     let seen = at.clone();
-    let gap = Duration::from_millis(70);
     let tracker = ProgressTracker::new("test", 0, 0, move |ev| {
         if ev.bytes_done == 0 {
-            std::thread::sleep(gap);
+            std::thread::sleep(GAP);
         } else if ev.files_done == 0 && seen.load(Ordering::SeqCst) == 0 {
             seen.store(ev.bytes_done, Ordering::SeqCst);
             act();
         }
     });
-    std::thread::sleep(gap);
+    std::thread::sleep(GAP);
     (tracker, at)
 }
 
@@ -2784,14 +2817,13 @@ fn the_preview_of_a_rar_shows_the_last_entry_of_a_name() {
 
 /// Calls `on_event` with every event, and lets the next one come after the next block.
 fn every_event(on_event: impl Fn(&ProgressEvent) + Send + Sync + 'static) -> ProgressTracker {
-    let gap = Duration::from_millis(70);
     let tracker = ProgressTracker::new("test", 0, 0, move |event| {
         on_event(&event);
         if event.percent < 50.0 {
-            std::thread::sleep(gap);
+            std::thread::sleep(GAP);
         }
     });
-    std::thread::sleep(gap);
+    std::thread::sleep(GAP);
     tracker
 }
 

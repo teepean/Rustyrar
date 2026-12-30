@@ -4,11 +4,12 @@ use sevenz_rust2::{
     EncoderMethod, Error as LibError, NtTime, Password, PreparedBlock, SourceReader, prepare_block,
 };
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use crate::{RustyRarError, THREAD_NAME};
 use crate::extract_out::{EntryMeta, Extractor};
@@ -19,7 +20,7 @@ use crate::formats::{
     Cancellable, InputFile, InputItem, Inputs, ItemKind, Listed, MAX_REFUSALS, Names,
     PASSWORD_CHECK_LEN,
     ReadProblem, TargetBudget,
-    add_symlink, collect_input_items, refusal,
+    add_symlink, collect_input_items, refusal, report,
     format_unix_timestamp, from_windows_time,
     is_symlink_mode, make_entry, matches_selection, read_link_target, read_problem, unix_seconds,
 };
@@ -818,19 +819,25 @@ pub fn create_7z(
     let mut packed = Vec::new();
     for item in items {
         cancel.check()?;
-        let is_empty = match item.kind {
-            ItemKind::Dir => true,
-            ItemKind::Symlink(_) => false,
+        let modified = match item.kind {
+            ItemKind::Dir => item.modified,
             // It may have been written to since it was found.
-            ItemKind::File => item.size == 0 && InputFile::open(&item.disk_path)?.size() == 0,
+            ItemKind::File if item.size == 0 => {
+                let input = InputFile::open(&item.disk_path)?;
+                if input.size() > 0 {
+                    packed.push(item);
+                    continue;
+                }
+                input.modified()
+            }
+            ItemKind::File | ItemKind::Symlink(_) => {
+                packed.push(item);
+                continue;
+            }
         };
-        if !is_empty {
-            packed.push(item);
-            continue;
-        }
         tracker.set_current_file(&item.archive_path);
         writer
-            .push_archive_entry::<File>(archive_entry(&item), None)
+            .push_archive_entry::<File>(archive_entry(&item, modified), None)
             .map_err(writing_error)?;
         if !item.is_dir() {
             tracker.inc_files(1);
@@ -907,7 +914,7 @@ fn thread_count(requested: usize, level: CompressionLevel) -> usize {
 }
 
 /// The entry with its details, but without its data.
-fn archive_entry(item: &InputItem) -> Entry {
+fn archive_entry(item: &InputItem, modified: Option<SystemTime>) -> Entry {
     let name = item.archive_path.clone();
     let mut entry = match item.kind {
         // This would follow the link.
@@ -917,7 +924,7 @@ fn archive_entry(item: &InputItem) -> Entry {
     };
     entry.is_directory = item.is_dir();
     entry.has_stream = !item.is_dir();
-    let modified = item.modified.and_then(|time| NtTime::try_from(time).ok());
+    let modified = modified.and_then(|time| NtTime::try_from(time).ok());
     entry.has_last_modified_date = modified.is_some();
     entry.last_modified_date = modified.unwrap_or_default();
     if let Some(mode) = item.mode {
@@ -942,14 +949,22 @@ struct Job<'a> {
 
 impl Job<'_> {
     /// The entries of the block and where to read them.
+    ///
+    /// The library wants all entries first, but only so many files can be open. So the dates are
+    /// looked up here, and a file that has another one when it is read is reported.
     fn open<'j>(&'j self, block: &'j Block) -> (Vec<Entry>, Vec<SourceReader<BlockFile<'j>>>) {
-        let entries = block.items.iter().map(archive_entry).collect();
-        let sources = block
-            .items
-            .iter()
-            .map(|item| BlockFile { job: self, item, state: FileState::New }.into())
-            .collect();
-        (entries, sources)
+        let open = |item: &'j InputItem| {
+            let modified = match item.kind {
+                // If this fails, so does reading it.
+                ItemKind::File => {
+                    fs::metadata(&item.disk_path).and_then(|meta| meta.modified()).ok()
+                }
+                _ => item.modified,
+            };
+            let source = BlockFile { job: self, item, modified, state: FileState::New };
+            (archive_entry(item, modified), source.into())
+        };
+        block.items.iter().map(open).unzip()
     }
 
     /// Compress each block on a thread of its own.
@@ -1001,6 +1016,8 @@ impl Job<'_> {
 struct BlockFile<'j> {
     job: &'j Job<'j>,
     item: &'j InputItem,
+    /// The date that its entry has.
+    modified: Option<SystemTime>,
     state: FileState,
 }
 
@@ -1046,7 +1063,11 @@ impl BlockFile<'_> {
         if n == 0 {
             if let FileState::File(input) = &self.state {
                 let mut skipped = self.job.skipped.lock().unwrap_or_else(|e| e.into_inner());
-                input.get_ref().report_changes(&self.item.archive_path, &mut skipped)?;
+                let (input, name) = (input.get_ref(), &self.item.archive_path);
+                if input.modified() != self.modified {
+                    report(&mut skipped, name, "changed while the archive was made, and has its old date");
+                }
+                input.report_changes(name, &mut skipped)?;
             }
             self.state = FileState::Done;
             tracker.inc_files(1);

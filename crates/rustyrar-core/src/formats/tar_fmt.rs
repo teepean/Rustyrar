@@ -336,18 +336,18 @@ pub fn write_tar_items<W: Write>(
         match &item.kind {
             ItemKind::Dir => {
                 let meta = fs::metadata(path).map_err(failed)?;
-                let mut header = tar_header(&meta, item);
+                let mut header = tar_header(&meta, item, item.modified);
                 builder.append_data(&mut header, &item.archive_path, io::empty())?;
             }
             ItemKind::Symlink(target) => {
                 let meta = fs::symlink_metadata(path).map_err(failed)?;
-                let mut header = tar_header(&meta, item);
+                let mut header = tar_header(&meta, item, item.modified);
                 append_symlink(builder, &mut header, &item.archive_path, target)?;
                 tracker.inc_files(1);
             }
             ItemKind::File => {
                 let mut input = InputFile::open(path)?;
-                let mut header = tar_header(&input.metadata()?, item);
+                let mut header = tar_header(&input.metadata()?, item, input.modified());
                 header.set_size(input.size());
                 let mut data = TrackedReader::new(&mut input, tracker, cancel);
                 builder.append_data(&mut header, &item.archive_path, &mut data)?;
@@ -387,14 +387,18 @@ fn append_symlink<W: Write>(
     builder.append_data(header, name, io::empty())
 }
 
-fn tar_header(meta: &fs::Metadata, item: &InputItem) -> tar::Header {
+fn tar_header(
+    meta: &fs::Metadata,
+    item: &InputItem,
+    modified: Option<SystemTime>,
+) -> tar::Header {
     let mut header = tar::Header::new_gnu();
     header.set_metadata(meta);
     // The entry type has the file type.
     if let Some(mode) = item.mode {
         header.set_mode(mode & 0o777);
     }
-    if let Some(modified) = item.modified {
+    if let Some(modified) = modified {
         header.set_mtime(unix_seconds(modified));
     }
     header

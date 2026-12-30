@@ -235,6 +235,11 @@ impl InputFile {
         self.size
     }
 
+    /// The date when the file was opened. It belongs to what is read, unlike that of the item.
+    pub fn modified(&self) -> Option<SystemTime> {
+        self.modified
+    }
+
     pub fn metadata(&self) -> io::Result<fs::Metadata> {
         self.data.get_ref().metadata().map_err(|e| input_error(&self.path, e))
     }
