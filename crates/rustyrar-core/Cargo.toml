@@ -21,6 +21,9 @@ unrar_sys = "0.5"
 chrono.workspace = true
 base64.workspace = true
 crc32fast.workspace = true
+md-5.workspace = true
+sha1.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 encoding_rs.workspace = true
 chardetng.workspace = true
@@ -40,7 +43,6 @@ bzip2 = { version = "0.6", default-features = false, features = ["static"] }
 
 [dev-dependencies]
 serde_json.workspace = true
-sha1 = "0.11"
 
 # `RUSTFLAGS="--cfg path_ids" cargo test` runs the way files are identified on Windows.
 [lints.rust]

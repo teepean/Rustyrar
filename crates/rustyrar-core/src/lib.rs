@@ -1,3 +1,4 @@
+pub mod checksum;
 pub mod detect;
 mod download_mark;
 pub mod extract_out;
@@ -11,6 +12,7 @@ pub mod volume;
 
 use thiserror::Error;
 
+pub use checksum::{ChecksumKind, FileChecksums, checksum_files};
 pub use detect::{archive_folder_stem, detect_by_extension, detect_format};
 pub use extract_out::{ConflictHandler, EntryMeta, Extractor, OutFile, ReplaceCheck};
 pub use formats::sevenz_plan::sevenz_defaults;
