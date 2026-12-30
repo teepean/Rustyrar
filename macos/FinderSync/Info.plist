@@ -3,9 +3,9 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
-	<string>zh-Hant</string>
+	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>RustyRAR Finder Extension</string>
+	<string>RustyRAR</string>
 	<key>CFBundleExecutable</key>
 	<string>RustyRARFinderSync</string>
 	<key>CFBundleIdentifier</key>

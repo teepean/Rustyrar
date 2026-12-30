@@ -27,6 +27,17 @@ let package = Package(
         // Everything of the app that is not a window.
         .target(name: "RustyRARKit", dependencies: ["CRustyRAR", "FinderShared"]),
         .testTarget(name: "RustyRARKitTests", dependencies: ["RustyRARKit"]),
+
+        // `build-app.sh` puts these two into the app.
+        .executableTarget(name: "RustyRAR", dependencies: ["RustyRARKit", "FinderShared"]),
+        .testTarget(name: "RustyRARTests", dependencies: ["RustyRAR", "RustyRARKit"]),
+        .executableTarget(
+            name: "RustyRARFinderSync",
+            dependencies: ["FinderShared"],
+            swiftSettings: [.unsafeFlags(["-application-extension"])],
+            // As Xcode does for extensions: the system's own code is the main program.
+            linkerSettings: [.unsafeFlags(["-Xlinker", "-e", "-Xlinker", "_NSExtensionMain", "-Xlinker", "-application_extension"])]
+        ),
     ],
     swiftLanguageModes: [.v5]
 )
