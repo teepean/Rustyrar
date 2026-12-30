@@ -1,8 +1,8 @@
 //! Cancelling and pausing the creation of an archive when all of the input is read already.
 
 use rustyrar_core::{
-    ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, ProgressTracker, RustyRarError,
-    create_archive,
+    ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, MIN_EVENT_GAP, ProgressTracker,
+    RustyRarError, create_archive,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+
+/// Longer than the time without progress events that every tracker keeps between two of them.
+const GAP: Duration = MIN_EVENT_GAP.saturating_mul(2);
 
 /// Every format that RustyRAR creates.
 const FORMATS: [ArchiveFormat; 7] = [
@@ -54,10 +57,10 @@ fn when_read(act: impl Fn() + Send + Sync + 'static) -> ProgressTracker {
             *done = true;
             act();
         }
-        // There is at most one event in 60 ms. This way every step gets one.
-        thread::sleep(Duration::from_millis(70));
+        // Events are throttled. This way every step gets one.
+        thread::sleep(GAP);
     });
-    thread::sleep(Duration::from_millis(80));
+    thread::sleep(GAP);
     tracker
 }
 

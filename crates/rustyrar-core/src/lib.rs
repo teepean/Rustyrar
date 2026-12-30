@@ -25,7 +25,7 @@ pub use ops::{
     extract_entry_to, list_archive, list_archive_with, preview_entry, resolve_extract_destination,
     test_archive, zip_bomb_ratio,
 };
-pub use progress::{CancelToken, ProgressEvent, ProgressPhase, ProgressTracker};
+pub use progress::{CancelToken, MIN_EVENT_GAP, ProgressEvent, ProgressPhase, ProgressTracker};
 pub use security::normalize_archive_entry_path;
 pub use volume::{
     MIN_VOLUME_SIZE, MultiVolumeReader, MultiVolumeWriter, VolumeKind, VolumeSet,

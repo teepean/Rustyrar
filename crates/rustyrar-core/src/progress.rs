@@ -98,6 +98,10 @@ pub struct ProgressEvent {
     pub phase: Option<ProgressPhase>,
 }
 
+/// Between two events there is at least this much time, unless one is important. It is counted from
+/// the creation of the tracker too.
+pub const MIN_EVENT_GAP: Duration = Duration::from_millis(60);
+
 /// Thread-safe progress tracker with throttled callback emission.
 pub struct ProgressTracker {
     operation: String,
@@ -275,7 +279,7 @@ impl ProgressTracker {
         let now_ms = self.started.elapsed().as_millis() as u64;
         if !force {
             let prev = self.last_emit_ms.load(Ordering::Relaxed);
-            if now_ms.saturating_sub(prev) < 60 {
+            if now_ms.saturating_sub(prev) < MIN_EVENT_GAP.as_millis() as u64 {
                 return;
             }
             if self

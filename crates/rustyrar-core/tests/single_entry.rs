@@ -3,7 +3,7 @@
 
 use rustyrar_core::{
     ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, ExtractOptions, ExtractTarget,
-    ExtractedEntry, PreviewContent, ProgressTracker, RustyRarError, SevenZAdvanced, create_archive,
+    ExtractedEntry, MIN_EVENT_GAP, PreviewContent, ProgressTracker, RustyRarError, SevenZAdvanced, create_archive,
     extract_archive, extract_entry_to, list_archive, preview_entry, sevenz_defaults,
 };
 use std::collections::BTreeMap;
@@ -17,6 +17,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
+
+/// Longer than the time without progress events that every tracker keeps between two of them.
+const GAP: Duration = MIN_EVENT_GAP.saturating_mul(2);
 
 const MARK: &[u8] = b"0083;00000000;Test;";
 const QUARANTINE: &str = "com.apple.quarantine";
@@ -798,10 +801,9 @@ fn cancel_while_writing_leaves_nothing() {
         // How much was done, and how large the temporary file was.
         let (at, on_disk) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let (done, size, token, out) = (at.clone(), on_disk.clone(), cancel.clone(), fx.path("out"));
-        // Progress is reported at most every 60 ms.
-        let gap = Duration::from_millis(70);
+        // Progress is throttled.
         let tracker = ProgressTracker::new("extract", 0, 0, move |event| {
-            std::thread::sleep(gap);
+            std::thread::sleep(GAP);
             // The first piece can still be in the buffer.
             if event.bytes_done >= 1 << 16 && !token.is_cancelled() {
                 let files = fs::read_dir(&out).unwrap().map(|e| e.unwrap().metadata().unwrap().len());
@@ -810,7 +812,7 @@ fn cancel_while_writing_leaves_nothing() {
                 token.cancel();
             }
         });
-        std::thread::sleep(gap);
+        std::thread::sleep(GAP);
         let result = extract_entry_to(&archive, "b", None, &fx.path("out"), &tracker, &cancel);
         let at = at.load(Ordering::SeqCst);
         assert!(at > 0 && at < LEN as u64, "{name}: cancelled at {at}");

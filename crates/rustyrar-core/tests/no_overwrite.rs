@@ -4,7 +4,8 @@
 mod disk;
 
 use rustyrar_core::{
-    ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, OperationSummary, ProgressTracker,
+    ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, MIN_EVENT_GAP,
+    OperationSummary, ProgressTracker,
     RustyRarError, create_archive, test_archive,
 };
 use std::fs::{self, File};
@@ -13,6 +14,9 @@ use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tempfile::TempDir;
+
+/// Longer than the time without progress events that every tracker keeps between two of them.
+const GAP: Duration = MIN_EVENT_GAP.saturating_mul(2);
 
 const FORMATS: [ArchiveFormat; 7] = [
     ArchiveFormat::Zip,
@@ -415,19 +419,18 @@ fn a_folder_with_the_name_of_a_volume_fails_before_the_work() {
     assert_eq!(names_in(&fx.out), ["t.x.001", "t.x.002"]);
 }
 
-/// A tracker that calls `act` once, while the input is being read. Progress is reported at most
-/// every 60 ms, hence the sleeps.
+/// A tracker that calls `act` once, while the input is being read. Progress is throttled,
+/// hence the sleeps.
 fn act_mid_work(act: impl Fn() + Send + Sync + 'static) -> ProgressTracker {
-    let gap = Duration::from_millis(70);
     let done = AtomicBool::new(false);
     let tracker = ProgressTracker::new("create", 0, 0, move |event| {
         if event.bytes_done == 0 {
-            std::thread::sleep(gap);
+            std::thread::sleep(GAP);
         } else if !done.swap(true, Ordering::SeqCst) {
             act();
         }
     });
-    std::thread::sleep(gap);
+    std::thread::sleep(GAP);
     tracker
 }
 

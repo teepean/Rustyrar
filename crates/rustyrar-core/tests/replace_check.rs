@@ -2,11 +2,13 @@
 
 use rustyrar_core::extract_out::{ConflictHandler, EntryMeta, Extractor, ReplaceCheck};
 use rustyrar_core::{
-    ArchiveFormat, CancelToken, ConflictChoice, ExtractOptions, ExtractTarget, OperationSummary,
-    ProgressTracker, RustyRarError, extract_archive_checked,
+    ArchiveFormat, CancelToken, ConflictChoice, OperationSummary, ProgressTracker, RustyRarError,
 };
+#[cfg(unix)]
+use rustyrar_core::{ExtractOptions, ExtractTarget, extract_archive_checked};
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -84,6 +86,7 @@ fn done(ex: Extractor<'_>) -> OperationSummary {
     ex.finish(ArchiveFormat::Tar, 1).unwrap()
 }
 
+#[cfg(unix)]
 fn skipped(summary: &OperationSummary) -> Vec<&str> {
     summary.skipped.iter().map(|s| s.path.as_str()).collect()
 }

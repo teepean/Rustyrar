@@ -156,6 +156,7 @@ fn zip_of(fx: &Fixture, names: &[&str]) -> PathBuf {
 }
 
 /// The attributes are those of 7-Zip on Unix.
+#[cfg(unix)]
 fn sevenz_link(name: &str) -> SevenZEntry {
     let mut entry = SevenZEntry::new_file(name);
     entry.has_windows_attributes = true;
@@ -939,6 +940,7 @@ fn a_single_file_can_have_an_unsafe_name() {
 }
 
 impl Fixture {
+    #[cfg(unix)]
     fn assert_refused_alone(&self, archive: &Path) {
         for result in [self.extract(archive, &[]).err(), self.extract_entry(archive, "ok").err()] {
             assert!(matches!(result, Some(RustyRarError::UnsafePath { .. })), "{result:?}");
