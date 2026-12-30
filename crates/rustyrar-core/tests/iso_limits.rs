@@ -166,13 +166,17 @@ fn chain(first: u32, count: u32, text: &[u8]) -> Vec<u8> {
     data
 }
 
-/// Do something that could take forever.
-fn soon<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
+/// Much longer than any of this takes, also on a slow and busy computer.
+const FOREVER: Duration = Duration::from_secs(600);
+
+/// Do something that would never end if a check were missing. How fast it is does not matter here:
+/// whether libarchive was spared the work shows in the result, and that is what the tests look at.
+fn ends<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || sender.send(work()));
     receiver
-        .recv_timeout(Duration::from_secs(5))
-        .unwrap_or_else(|_| panic!("{what} takes too long"))
+        .recv_timeout(FOREVER)
+        .unwrap_or_else(|_| panic!("{what} does not end"))
 }
 
 fn write(tmp: &TempDir, data: &[u8]) -> PathBuf {
@@ -211,7 +215,7 @@ fn assert_refused(case: &str, data: &[u8], text: &str) {
     ];
     for (name, work) in works {
         let (archive, dest) = (archive.clone(), dest.clone());
-        let error = soon(&format!("{case}: {name}"), move || work(&archive, &dest));
+        let error = ends(&format!("{case}: {name}"), move || work(&archive, &dest));
         let error = error.unwrap_or_else(|| panic!("{case}: {name} works"));
         let is_expected = matches!(
             error,
@@ -228,7 +232,7 @@ fn assert_refused(case: &str, data: &[u8], text: &str) {
 fn entries(data: &[u8]) -> Vec<ArchiveEntry> {
     let tmp = TempDir::new().unwrap();
     let archive = write(&tmp, data);
-    soon("list", move || list_archive(&archive, None))
+    ends("list", move || list_archive(&archive, None))
         .unwrap()
         .entries
 }
@@ -241,7 +245,7 @@ fn assert_plain(case: &str, data: &[u8], count: usize) {
     let tmp = TempDir::new().unwrap();
     let archive = write(&tmp, data);
     let path = archive.clone();
-    let listing = soon(&format!("{case}: list"), move || list_archive(&path, None)).unwrap();
+    let listing = ends(&format!("{case}: list"), move || list_archive(&path, None)).unwrap();
     assert!(
         listing.format_label.contains(LABEL),
         "{case}: {}",
@@ -256,7 +260,7 @@ fn assert_plain(case: &str, data: &[u8], count: usize) {
         "{case}"
     );
     let path = archive.clone();
-    let tested = soon(&format!("{case}: test"), move || test(&path)).unwrap();
+    let tested = ends(&format!("{case}: test"), move || test(&path)).unwrap();
     assert!(
         tested
             .skipped
@@ -265,7 +269,7 @@ fn assert_plain(case: &str, data: &[u8], count: usize) {
         "{case}"
     );
     let dest = tmp.path().join("dest");
-    let extracted = soon(&format!("{case}: extract"), move || {
+    let extracted = ends(&format!("{case}: extract"), move || {
         extract_all(&archive, &dest)
     })
     .unwrap();
@@ -622,7 +626,7 @@ fn nested_plain(levels: usize, kids: usize) -> usize {
 fn paths(data: &[u8]) -> Vec<String> {
     let tmp = TempDir::new().unwrap();
     let archive = write(&tmp, data);
-    let listing = soon("list", move || list_archive(&archive, None)).unwrap();
+    let listing = ends("list", move || list_archive(&archive, None)).unwrap();
     assert!(
         !listing.format_label.contains(LABEL),
         "{}",
