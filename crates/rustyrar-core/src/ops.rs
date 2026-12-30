@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::detect::{archive_folder_stem, detect_format, detect_format_with};
 use crate::extract_out::{ConflictHandler, Extractor, ReplaceCheck};
-use crate::formats::{rar_fmt, sevenz_fmt, tar_fmt, zip_add, zip_fmt, zip_utf8, zstd_fmt};
+use crate::formats::{libarchive_fmt, rar_fmt, sevenz_fmt, tar_fmt, zip_add, zip_fmt, zip_utf8, zstd_fmt};
 use crate::model::{
     ArchiveFormat, ArchiveListing, CompressionLevel, ConflictChoice, CreateOptions, ExtractOptions,
     ExtractTarget, ExtractedEntry, NameEncoding, OperationSummary, PreviewContent, TestSummary,
@@ -59,6 +59,13 @@ fn list(
             tar_fmt::list_tar(archive_path, format, cancel)
         }
         ArchiveFormat::Zst => zstd_fmt::list_zst(archive_path, cancel),
+        ArchiveFormat::Bz2
+        | ArchiveFormat::Xz
+        | ArchiveFormat::TarBz2
+        | ArchiveFormat::TarXz
+        | ArchiveFormat::Iso
+        | ArchiveFormat::Cab
+        | ArchiveFormat::Lha => libarchive_fmt::list(archive_path, format, cancel),
     };
     hint_at_lost_volume(result, &volumes)
 }
@@ -81,6 +88,7 @@ pub fn zip_bomb_ratio(listing: &ArchiveListing) -> Option<u64> {
         None
     }
 }
+
 
 /// Resolve the effective output directory for `ExtractTarget`.
 pub fn resolve_extract_destination(archive_path: &Path, target: &ExtractTarget) -> PathBuf {
@@ -202,7 +210,7 @@ pub fn extract_entry_to(
     let name = normalize_archive_entry_path(entry)?;
     let is_one_file = matches!(
         format,
-        ArchiveFormat::Gz | ArchiveFormat::Zst
+        ArchiveFormat::Gz | ArchiveFormat::Zst | ArchiveFormat::Bz2 | ArchiveFormat::Xz
     );
     // These formats ignore what is selected.
     let is_listed = || -> Result<bool, RustyRarError> {
@@ -249,6 +257,13 @@ fn extract_into<'a>(
             tar_fmt::extract_tar(path, format, selected, &ex)
         }
         ArchiveFormat::Zst => zstd_fmt::extract_zst(path, &ex),
+        ArchiveFormat::Bz2
+        | ArchiveFormat::Xz
+        | ArchiveFormat::TarBz2
+        | ArchiveFormat::TarXz
+        | ArchiveFormat::Iso
+        | ArchiveFormat::Cab
+        | ArchiveFormat::Lha => libarchive_fmt::extract(path, format, selected, &ex),
     };
     hint_at_lost_volume(result, volumes)?;
     Ok(ex)
@@ -329,7 +344,14 @@ pub fn create_archive(
             cancel,
         ),
         // The formats without `supports_create()`, which were refused above.
-        ArchiveFormat::Rar => Err(RustyRarError::UnsupportedFormat(format!(
+        ArchiveFormat::Rar
+        | ArchiveFormat::Bz2
+        | ArchiveFormat::Xz
+        | ArchiveFormat::TarBz2
+        | ArchiveFormat::TarXz
+        | ArchiveFormat::Iso
+        | ArchiveFormat::Cab
+        | ArchiveFormat::Lha => Err(RustyRarError::UnsupportedFormat(format!(
             "creating {} archives is not supported",
             opts.format.label()
         ))),
@@ -421,6 +443,15 @@ pub fn test_archive(
             tar_fmt::test_tar(archive_path, format, tracker, cancel)
         }
         ArchiveFormat::Zst => zstd_fmt::test_zst(archive_path, tracker, cancel),
+        ArchiveFormat::Bz2
+        | ArchiveFormat::Xz
+        | ArchiveFormat::TarBz2
+        | ArchiveFormat::TarXz
+        | ArchiveFormat::Iso
+        | ArchiveFormat::Cab
+        | ArchiveFormat::Lha => {
+            libarchive_fmt::test(archive_path, format, tracker, cancel)
+        }
     };
     cancelled_or(hint_at_lost_volume(result, &volumes), cancel)
 }
@@ -456,6 +487,15 @@ pub fn preview_entry_with(
             tar_fmt::preview_tar_or_gz(archive_path, format, entry_path)
         }
         ArchiveFormat::Zst => zstd_fmt::preview_zst(archive_path, entry_path),
+        ArchiveFormat::Bz2
+        | ArchiveFormat::Xz
+        | ArchiveFormat::TarBz2
+        | ArchiveFormat::TarXz
+        | ArchiveFormat::Iso
+        | ArchiveFormat::Cab
+        | ArchiveFormat::Lha => {
+            libarchive_fmt::preview(archive_path, format, entry_path)
+        }
     };
     hint_at_lost_volume(result, &volumes)
 }

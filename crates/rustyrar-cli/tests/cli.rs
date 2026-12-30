@@ -111,7 +111,8 @@ fn the_help_names_every_format_to_extract() {
     let out = run(tmp.path(), &["extract", "--help"]);
     let help = String::from_utf8(out.stdout).unwrap();
     for format in [
-        ".zip", ".rar", ".7z", ".tar", ".tar.gz", ".tar.zst", ".gz", ".zst",
+        ".zip", ".rar", ".7z", ".tar", ".tar.gz", ".tar.zst", ".gz", ".zst", ".bz2", ".xz",
+        ".tar.bz2", ".tar.xz", ".iso", ".cab", ".lha", ".lzh",
     ] {
         let is_named = [",", ")"]
             .iter()

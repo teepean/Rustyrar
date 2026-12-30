@@ -74,8 +74,16 @@ Right-click any archive in Windows Explorer and choose **Extract Here**, **Extra
 | `.tar.zst` / `.tzst` | Yes | Yes | Yes | - |
 | `.gz` | Yes | Yes | Yes | - |
 | `.zst` | Yes | Yes | Yes | - |
+| `.bz2`† | Yes | Yes | Extract-only | - |
+| `.xz`† | Yes | Yes | Extract-only | - |
+| `.tar.bz2` / `.tbz2` / `.tbz`† | Yes | Yes | Extract-only | - |
+| `.tar.xz` / `.txz`† | Yes | Yes | Extract-only | - |
+| `.iso`† | Yes | Yes | Extract-only | - |
+| `.cab`† | Yes | Yes | Extract-only | - |
+| `.lha` / `.lzh`† | Yes | Yes | Extract-only | - |
 
-<sub>*RAR creation uses a proprietary format; RustyRAR cannot create .rar files and uses the bundled UnRAR library (C/C++) to extract them. Use `.7z` or `.zip` when creating archives.</sub>
+<sub>*RAR creation uses a proprietary format; RustyRAR cannot create .rar files and uses the bundled UnRAR library (C/C++) to extract them. Use `.7z` or `.zip` when creating archives.</sub><br>
+<sub>†Read-only, and on macOS only.</sub>
 
 ## Files That Can Be Left
 

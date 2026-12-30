@@ -34,6 +34,9 @@ windows-sys = { version = "0.59", features = ["Win32_Globalization"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 xattr = "1"
+# Only for `static`: `zip` uses this crate too. Without it, the build takes the library of Homebrew if
+# `pkg-config` finds one, and the app would need it on every Mac.
+bzip2 = { version = "0.6", default-features = false, features = ["static"] }
 
 [dev-dependencies]
 serde_json.workspace = true

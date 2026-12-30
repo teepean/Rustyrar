@@ -13,6 +13,14 @@ pub enum ArchiveFormat {
     TarZst,
     Gz,
     Zst,
+    // Only for reading, and only on macOS.
+    Bz2,
+    Xz,
+    TarBz2,
+    TarXz,
+    Iso,
+    Cab,
+    Lha,
 }
 
 impl ArchiveFormat {
@@ -27,6 +35,13 @@ impl ArchiveFormat {
             Self::TarZst => "TAR.ZST",
             Self::Gz => "GZ",
             Self::Zst => "ZST",
+            Self::Bz2 => "BZ2",
+            Self::Xz => "XZ",
+            Self::TarBz2 => "TAR.BZ2",
+            Self::TarXz => "TAR.XZ",
+            Self::Iso => "ISO",
+            Self::Cab => "CAB",
+            Self::Lha => "LHA",
         }
     }
 
@@ -41,6 +56,13 @@ impl ArchiveFormat {
             Self::TarZst => "tar.zst",
             Self::Gz => "gz",
             Self::Zst => "zst",
+            Self::Bz2 => "bz2",
+            Self::Xz => "xz",
+            Self::TarBz2 => "tar.bz2",
+            Self::TarXz => "tar.xz",
+            Self::Iso => "iso",
+            Self::Cab => "cab",
+            Self::Lha => "lha",
         }
     }
 

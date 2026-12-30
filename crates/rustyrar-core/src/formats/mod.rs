@@ -1,4 +1,10 @@
 mod add;
+#[cfg(target_os = "macos")]
+mod cab_table;
+#[cfg(target_os = "macos")]
+mod iso_table;
+#[cfg(target_os = "macos")]
+pub mod libarchive_fmt;
 pub(crate) mod link_notes;
 mod rar_end;
 pub mod rar_fmt;
@@ -7,6 +13,8 @@ pub mod sevenz_plan;
 mod tar_entries;
 pub mod tar_fmt;
 mod tar_sparse;
+#[cfg(target_os = "macos")]
+mod xz_index;
 pub(crate) mod zip_add;
 pub mod zip_fmt;
 mod zip_names;
@@ -27,6 +35,68 @@ use crate::progress::CancelToken;
 use crate::security::normalize_archive_entry_path;
 use crate::volume::{VolumeSet, old_archive};
 use crate::RustyRarError;
+
+/// Other systems do not come with libarchive, so there its formats are recognised and refused.
+#[cfg(not(target_os = "macos"))]
+pub mod libarchive_fmt {
+    use super::*;
+    use crate::model::{PreviewContent, TestSummary};
+    use crate::progress::ProgressTracker;
+
+    fn unsupported<T>(format: ArchiveFormat) -> Result<T, RustyRarError> {
+        let label = format.label();
+        Err(RustyRarError::UnsupportedFormat(format!("{label} is not supported on this system")))
+    }
+
+    pub(crate) fn holds_tar(_path: &Path, _format: ArchiveFormat, _cancel: &CancelToken) -> bool {
+        false
+    }
+
+    pub fn list(
+        _path: &Path,
+        format: ArchiveFormat,
+        _cancel: &CancelToken,
+    ) -> Result<ArchiveListing, RustyRarError> {
+        unsupported(format)
+    }
+
+    pub fn extract(
+        _path: &Path,
+        format: ArchiveFormat,
+        _selected: &[String],
+        _ex: &Extractor<'_>,
+    ) -> Result<(), RustyRarError> {
+        unsupported(format)
+    }
+
+    pub fn test(
+        _path: &Path,
+        format: ArchiveFormat,
+        _tracker: &ProgressTracker,
+        _cancel: &CancelToken,
+    ) -> Result<TestSummary, RustyRarError> {
+        unsupported(format)
+    }
+
+    pub fn preview(
+        _path: &Path,
+        format: ArchiveFormat,
+        _entry_path: &str,
+    ) -> Result<PreviewContent, RustyRarError> {
+        unsupported(format)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn recognised_and_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a.tar.xz");
+        fs::write(&path, b"\xfd7zXZ\0").unwrap();
+        assert_eq!(crate::detect_format(&path).unwrap(), ArchiveFormat::TarXz);
+        let error = crate::list_archive(&path, None).unwrap_err().to_string();
+        assert!(error.ends_with("TAR.XZ is not supported on this system"), "{error}");
+    }
+}
 
 /// Reported with the name of the archive.
 pub(crate) const EXTRA_DATA: &str = "extra data after the end of the archive was ignored";
