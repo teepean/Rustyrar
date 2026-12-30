@@ -749,7 +749,8 @@ fn link_target(raw: &[sys::WCHAR], from_unix: bool) -> Option<String> {
     if target.is_empty() {
         return None;
     }
-    Some(if from_unix { target } else { target.replace('\\', "/") })
+    // On Windows, the library has already turned every `/` into `\`.
+    Some(if from_unix && !cfg!(windows) { target } else { target.replace('\\', "/") })
 }
 
 /// Entry name from the header. Windows keeps the wide field, other systems the narrow one.
