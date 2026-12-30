@@ -338,17 +338,21 @@ fn what_cannot_be_kept_is_refused() {
         let archive = fx.archive(format, Some("secret"));
         assert_refused(
             &archive,
-            &[new.clone()],
+            std::slice::from_ref(&new),
             "cannot add entries to an encrypted archive",
         );
 
         let archive = fx.archive(format, None);
-        assert_refused(&archive, &[archive.clone()], "cannot be added to itself");
+        assert_refused(
+            &archive,
+            std::slice::from_ref(&archive),
+            "cannot be added to itself",
+        );
         assert_refused(&archive, &[fx.path("missing")], "does not exist");
         let mut bytes = fs::read(&archive).unwrap();
         bytes.extend(b"something else");
         fs::write(&archive, bytes).unwrap();
-        assert_refused(&archive, &[new.clone()], "data after its end");
+        assert_refused(&archive, std::slice::from_ref(&new), "data after its end");
 
         fx.write(
             "tree/large",
@@ -460,7 +464,7 @@ fn a_read_only_archive_or_folder_is_refused() {
             fs::set_permissions(&path, fs::Permissions::from_mode(back)).unwrap();
         }
         // An input that cannot be read is found while the new archive is made.
-        fs::set_permissions(&new, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&new, fs::Permissions::from_mode(0o0)).unwrap();
         if File::open(&new).is_err() {
             assert_refused(&archive, &[new], "denied");
         }
