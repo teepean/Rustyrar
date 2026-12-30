@@ -39,7 +39,10 @@ const MAX_MOVED: usize = 20_000;
 /// up to 7.6 s to list and 13.5 s to test, with a cancel seen within 0.7 s; the number of folders
 /// that are read adds to that, whatever the steps are. Ordinary images are far below: a million
 /// folders that are 20 levels deep count 40 million of the first kind.
-const MAX_STEPS: Steps = Steps { folders: FOLDER_STEPS, others: OTHER_STEPS };
+const MAX_STEPS: Steps = Steps {
+    folders: FOLDER_STEPS,
+    others: OTHER_STEPS,
+};
 const FOLDER_STEPS: u64 = 48_000_000;
 const OTHER_STEPS: u64 = 96_000_000;
 /// The folder that holds the moved ones is in the root folder, and they are in it.
@@ -86,7 +89,9 @@ impl Steps {
     /// An entry at `depth`, in `moved` moved folders.
     fn add(&mut self, is_dir: bool, depth: usize, moved: u64) {
         if is_dir {
-            self.folders = self.folders.saturating_add((2 + moved).saturating_mul(depth as u64));
+            self.folders = self
+                .folders
+                .saturating_add((2 + moved).saturating_mul(depth as u64));
         } else {
             self.others = self.others.saturating_add(2 * depth as u64);
         }
@@ -103,7 +108,9 @@ fn damaged(reason: &str) -> RustyRarError {
 
 /// The number at `at`. The formats also store it in the other byte order, after this one.
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
-    let bytes = bytes.get(at..at + 4).and_then(|bytes| bytes.try_into().ok());
+    let bytes = bytes
+        .get(at..at + 4)
+        .and_then(|bytes| bytes.try_into().ok());
     bytes.map_or(0, u32::from_le_bytes)
 }
 
@@ -130,7 +137,9 @@ fn check_within(file: &File, cancel: &CancelToken, most: Steps) -> Result<Checke
     let mut block_size = None;
     // Real discs have only a few.
     for sector in FIRST_SECTOR..FIRST_SECTOR + 256 {
-        let Some(volume) = walk.read(sector * SECTOR as u64, SECTOR)? else { break };
+        let Some(volume) = walk.read(sector * SECTOR as u64, SECTOR)? else {
+            break;
+        };
         if &volume[1..6] != b"CD001" || volume[0] == 255 {
             break;
         }
@@ -171,7 +180,10 @@ fn check_within(file: &File, cancel: &CancelToken, most: Steps) -> Result<Checke
             for other in others {
                 walk.additions = Some(Additions::default());
                 // The main volume has them, so they are missed if another one stops them.
-                if !matches!(walk.volume(*other)?, RockRidge::Simple | RockRidge::SimpleInAll) {
+                if !matches!(
+                    walk.volume(*other)?,
+                    RockRidge::Simple | RockRidge::SimpleInAll
+                ) {
                     rock_ridge = RockRidge::Unusual;
                     break;
                 }
@@ -179,7 +191,10 @@ fn check_within(file: &File, cancel: &CancelToken, most: Steps) -> Result<Checke
             }
         }
         if matches!(rock_ridge, RockRidge::Simple | RockRidge::SimpleInAll) {
-            return Ok(Checked { rock_ridge, entries });
+            return Ok(Checked {
+                rock_ridge,
+                entries,
+            });
         }
         walk.additions = None;
     } else {
@@ -195,7 +210,10 @@ fn check_within(file: &File, cancel: &CancelToken, most: Steps) -> Result<Checke
         walk.volume(root)?;
         entries = walk.entries.max(entries);
     }
-    Ok(Checked { rock_ridge, entries })
+    Ok(Checked {
+        rock_ridge,
+        entries,
+    })
 }
 
 struct Walk<'a> {
@@ -290,7 +308,10 @@ const HOLDER_NAMES: [&[u8]; 2] = [b"rr_moved", b".rr_moved"];
 impl Walk<'_> {
     /// `None` if the file ends before.
     fn read(&mut self, start: u64, len: usize) -> Result<Option<Vec<u8>>, RustyRarError> {
-        if start.checked_add(len as u64).is_none_or(|end| end > self.size) {
+        if start
+            .checked_add(len as u64)
+            .is_none_or(|end| end > self.size)
+        {
             return Ok(None);
         }
         let mut data = vec![0; len];
@@ -325,7 +346,10 @@ impl Walk<'_> {
         if self.additions.is_some() && !area.starts_with(START) {
             return Ok(RockRidge::Missing);
         }
-        let area = area.get(START.len()..).and_then(|area| area.strip_prefix(&[0])).unwrap_or_default();
+        let area = area
+            .get(START.len()..)
+            .and_then(|area| area.strip_prefix(&[0]))
+            .unwrap_or_default();
         let mut own = Found::new(true);
         own.read(area, false);
         let Some(folder) = self.entry(&first, area, None)? else {
@@ -342,11 +366,16 @@ impl Walk<'_> {
             }
             let start = u64::from(folder.block) * self.block_size as u64;
             let len = (folder.size as usize).next_multiple_of(self.block_size);
-            let Some(data) = self.read(start, len)? else { continue };
+            let Some(data) = self.read(start, len)? else {
+                continue;
+            };
             for (block, data) in (folder.block..).zip(data.chunks(self.block_size)) {
                 self.count(block)?;
                 let mut at = 0;
-                while at + 33 < data.len() && data[at] != 0 && at + usize::from(data[at]) <= data.len() {
+                while at + 33 < data.len()
+                    && data[at] != 0
+                    && at + usize::from(data[at]) <= data.len()
+                {
                     let data = &data[at..];
                     at += usize::from(data[0]);
                     let area = area_of(data)?;
@@ -368,8 +397,12 @@ impl Walk<'_> {
             }
             return Ok(RockRidge::Unusual);
         };
-        let moved = additions.moves_are_simple().filter(|_| additions.have_own_areas());
-        let Some(moved) = moved else { return Ok(RockRidge::Unusual) };
+        let moved = additions
+            .moves_are_simple()
+            .filter(|_| additions.have_own_areas());
+        let Some(moved) = moved else {
+            return Ok(RockRidge::Unusual);
+        };
         let steps = Steps {
             folders: self.steps.folders.saturating_add(moved.folders),
             others: self.steps.others.saturating_add(moved.others),
@@ -405,11 +438,24 @@ impl Walk<'_> {
         }
         let is_dir = data[25] & IS_DIR != 0;
         let depth = parent.map_or(0, |parent| parent.depth + 1);
-        let mut folder = Folder { block: u32_at(data, 2), size: u32_at(data, 10), depth, moved: None };
+        let mut folder = Folder {
+            block: u32_at(data, 2),
+            size: u32_at(data, 10),
+            depth,
+            moved: None,
+        };
         if self.additions.is_some() {
-            let Some(found) = self.simple(area, is_dir)? else { return Ok(None) };
-            let Some(additions) = &mut self.additions else { return Ok(None) };
-            if depth == 1 && is_dir && additions.named.is_none() && HOLDER_NAMES.contains(&&name_of(data, area)[..]) {
+            let Some(found) = self.simple(area, is_dir)? else {
+                return Ok(None);
+            };
+            let Some(additions) = &mut self.additions else {
+                return Ok(None);
+            };
+            if depth == 1
+                && is_dir
+                && additions.named.is_none()
+                && HOLDER_NAMES.contains(&&name_of(data, area)[..])
+            {
                 additions.named = Some(folder.block);
             }
             match additions.add(&found, &folder, parent) {
@@ -444,8 +490,12 @@ impl Walk<'_> {
                 return Ok(None);
             }
             let place = u64::from(block) * self.block_size as u64 + u64::from(start);
-            let Some(area) = self.read(place, len as usize)? else { return Ok(None) };
-            let Some(additions) = &mut self.additions else { return Ok(None) };
+            let Some(area) = self.read(place, len as usize)? else {
+                return Ok(None);
+            };
+            let Some(additions) = &mut self.additions else {
+                return Ok(None);
+            };
             additions.areas.push((place, len));
             additions.areas_len += u64::from(len);
             // This also ends a chain that leads back to itself.
@@ -457,7 +507,11 @@ impl Walk<'_> {
             }
         }
         // The mark for a place is a file by its flag, whatever its mode says.
-        let is_right = if found.place.is_some() { !is_dir } else { found.is_dir == is_dir };
+        let is_right = if found.place.is_some() {
+            !is_dir
+        } else {
+            found.is_dir == is_dir
+        };
         Ok(is_right.then_some(found))
     }
 }
@@ -467,11 +521,19 @@ impl Walk<'_> {
 /// itself (`parse_file_info`, `parse_rockridge_NM1`). `area` has the simple form.
 fn name_of(data: &[u8], mut area: &[u8]) -> Vec<u8> {
     let mut name = &data[33..33 + usize::from(data[32])];
-    name = name.strip_suffix(b";1").filter(|_| name.len() > 2).unwrap_or(name);
-    name = name.strip_suffix(b".").filter(|_| name.len() > 1).unwrap_or(name);
+    name = name
+        .strip_suffix(b";1")
+        .filter(|_| name.len() > 2)
+        .unwrap_or(name);
+    name = name
+        .strip_suffix(b".")
+        .filter(|_| name.len() > 1)
+        .unwrap_or(name);
     let (mut name, mut goes_on) = (name.to_vec(), false);
     while let [a, b, len @ (4..), version, ..] = *area {
-        let Some((addition, rest)) = area.split_at_checked(len.into()) else { break };
+        let Some((addition, rest)) = area.split_at_checked(len.into()) else {
+            break;
+        };
         area = rest;
         if [a, b, version] != *b"NM\x01" {
             continue;
@@ -508,13 +570,20 @@ impl Additions {
     /// than the file.
     fn have_own_areas(&mut self) -> bool {
         self.areas.sort_unstable();
-        self.areas.windows(2).all(|two| two[0].0 + u64::from(two[0].1) <= two[1].0)
+        self.areas
+            .windows(2)
+            .all(|two| two[0].0 + u64::from(two[0].1) <= two[1].0)
     }
 
     /// Take note of an entry, which leads to `folder` if it is one, and is stored in `parent`. Returns
     /// the moved folder that it is or is in, or `None` if it has something to do with moved folders in
     /// another way than common programs write it.
-    fn add(&mut self, found: &Found, folder: &Folder, parent: Option<&Folder>) -> Option<Option<usize>> {
+    fn add(
+        &mut self,
+        found: &Found,
+        folder: &Folder,
+        parent: Option<&Folder>,
+    ) -> Option<Option<usize>> {
         let inside = parent.and_then(|parent| parent.moved);
         if let Some(moved) = inside.and_then(|inside| self.moved.get_mut(inside)) {
             let below = folder.depth - MOVED_DEPTH;
@@ -533,19 +602,33 @@ impl Additions {
                 return None;
             }
         }
-        if self.moved.len() + self.places.len() >= MAX_MOVED && (found.is_moved || found.place.is_some()) {
+        if self.moved.len() + self.places.len() >= MAX_MOVED
+            && (found.is_moved || found.place.is_some())
+        {
             return None;
         }
         if let Some(target) = found.place {
             let parent = parent.filter(|_| !found.is_moved)?;
-            self.places.push(Place { target, depth: folder.depth, parent: parent.block, inside });
+            self.places.push(Place {
+                target,
+                depth: folder.depth,
+                parent: parent.block,
+                inside,
+            });
         } else if found.is_moved {
             // All of them are in one folder, which is in the root folder.
             let parent = parent.filter(|parent| parent.depth + 1 == MOVED_DEPTH && found.is_dir)?;
             if *self.holder.get_or_insert(parent.block) != parent.block {
                 return None;
             }
-            let moved = Moved { block: folder.block, folders: 1, depths: 0, others: 0, other_depths: 0, deepest: 0 };
+            let moved = Moved {
+                block: folder.block,
+                folders: 1,
+                depths: 0,
+                others: 0,
+                other_depths: 0,
+                deepest: 0,
+            };
             self.moved.push(moved);
             return Some(Some(self.moved.len() - 1));
         }
@@ -574,7 +657,9 @@ impl Additions {
         }
         let mut places: Vec<Option<&Place>> = vec![None; self.moved.len()];
         for place in &self.places {
-            let Some(index) = by_block.get(&place.target) else { return None };
+            let Some(index) = by_block.get(&place.target) else {
+                return None;
+            };
             // libarchive refuses one in the root folder or in the holder.
             let is_allowed = place.depth >= MOVED_DEPTH && Some(place.parent) != self.holder;
             if !is_allowed || places[*index].replace(place).is_some() {
@@ -599,11 +684,15 @@ impl Additions {
                     return None;
                 }
                 around.push(index);
-                let Some(place) = places[index] else { return None };
+                let Some(place) = places[index] else {
+                    return None;
+                };
                 next = place.inside;
             }
             for index in around.into_iter().rev() {
-                let (moved, Some(place)) = (&self.moved[index], places[index]) else { return None };
+                let (moved, Some(place)) = (&self.moved[index], places[index]) else {
+                    return None;
+                };
                 let depth = match place.inside {
                     Some(_) => outer.0 + place.depth - MOVED_DEPTH,
                     None => place.depth,
@@ -615,7 +704,9 @@ impl Additions {
                 ends[index] = Some(outer);
                 // Each folder in it, also once for each moved folder around it, with all levels above.
                 let levels = (moved.folders * depth as u64).saturating_add(moved.depths);
-                steps.folders = steps.folders.saturating_add((2 + outer.1).saturating_mul(levels));
+                steps.folders = steps
+                    .folders
+                    .saturating_add((2 + outer.1).saturating_mul(levels));
                 let levels = (moved.others * depth as u64).saturating_add(moved.other_depths);
                 steps.others = steps.others.saturating_add(2 * levels);
             }
@@ -626,7 +717,14 @@ impl Additions {
 
 impl Found {
     fn new(is_dir: bool) -> Self {
-        Self { is_dir, place: None, is_moved: false, has_details: false, more: None, counts: [0; ONCE.len()] }
+        Self {
+            is_dir,
+            place: None,
+            is_moved: false,
+            has_details: false,
+            more: None,
+            counts: [0; ONCE.len()],
+        }
     }
 
     /// Each addition has a name of two letters, its length, a version and its content. Returns whether
@@ -635,10 +733,13 @@ impl Found {
     fn read(&mut self, mut area: &[u8], is_more: bool) -> bool {
         let mut has_any = false;
         while let [a @ b'A'..=b'Z', b @ b'A'..=b'Z', len @ (4..), version, ..] = *area {
-            let Some((addition, rest)) = area.split_at_checked(len.into()) else { return false };
+            let Some((addition, rest)) = area.split_at_checked(len.into()) else {
+                return false;
+            };
             let content = &addition[4..];
             // What makes libarchive see Rock Ridge in the root folder (`choose_volume`).
-            let is_detail = matches!(&[a, b], b"NM" | b"PX" | b"TF" | b"SL") || (&[a, b] == b"PN" && content.len() == 16);
+            let is_detail = matches!(&[a, b], b"NM" | b"PX" | b"TF" | b"SL")
+                || (&[a, b] == b"PN" && content.len() == 16);
             self.has_details |= is_detail && version == 1;
             if let Some(index) = ONCE.iter().position(|name| **name == [a, b]) {
                 self.counts[index] += 1;
@@ -681,12 +782,28 @@ mod tests {
     /// An entry of a folder. `mode` is for Rock Ridge.
     fn record(block: u32, flags: u8, name: &[u8], start: &[u8], mode: Option<u32>) -> Vec<u8> {
         let both = |number: u32| [number.to_le_bytes(), number.to_be_bytes()].concat();
-        let mut record = [&[0, 0][..], &both(block), &both(SECTOR as u32), &[0; 7], &[flags, 0, 0, 1, 0, 0, 1]].concat();
+        let mut record = [
+            &[0, 0][..],
+            &both(block),
+            &both(SECTOR as u32),
+            &[0; 7],
+            &[flags, 0, 0, 1, 0, 0, 1],
+        ]
+        .concat();
         record.extend([&[name.len() as u8][..], name].concat());
         record.resize(record.len().next_multiple_of(2), 0);
         record.extend(start);
         if let Some(mode) = mode {
-            record.extend([&b"PX\x24\x01"[..], &both(mode), &both(1), &both(0), &both(0)].concat());
+            record.extend(
+                [
+                    &b"PX\x24\x01"[..],
+                    &both(mode),
+                    &both(1),
+                    &both(0),
+                    &both(0),
+                ]
+                .concat(),
+            );
         }
         record[0] = record.len() as u8;
         record
@@ -706,13 +823,31 @@ mod tests {
         data[17 * SECTOR..][..7].copy_from_slice(b"\xffCD001\x01");
         for level in 0..=depth {
             let at = ROOT + level;
-            let start = if level == 0 && has_rock_ridge { &START[..] } else { &[] };
-            let mut folder = record(at, 2, b"\0", &[start, &[0][..start.len().min(1)]].concat(), kind(0o40_755));
-            folder.extend(record(at.saturating_sub(1), 2, b"\x01", &[], kind(0o40_755)));
+            let start = if level == 0 && has_rock_ridge {
+                &START[..]
+            } else {
+                &[]
+            };
+            let mut folder = record(
+                at,
+                2,
+                b"\0",
+                &[start, &[0][..start.len().min(1)]].concat(),
+                kind(0o40_755),
+            );
+            folder.extend(record(
+                at.saturating_sub(1),
+                2,
+                b"\x01",
+                &[],
+                kind(0o40_755),
+            ));
             if level < depth {
                 folder.extend(record(at + 1, 2, b"D", &[], kind(0o40_755)));
             } else {
-                (0..files).for_each(|i| folder.extend(record(0, 0, &[b'A' + i as u8], &[], kind(0o100_644))));
+                (0..files).for_each(|i| {
+                    folder.extend(record(0, 0, &[b'A' + i as u8], &[], kind(0o100_644)))
+                });
             }
             folder.resize(SECTOR, 0);
             data.extend(folder);
@@ -726,17 +861,25 @@ mod tests {
     #[test]
     fn the_steps_through_the_folders_above_have_a_limit() {
         let cancel = CancelToken::new();
-        let check = |file: &File, folders, others| check_within(file, &cancel, Steps { folders, others });
+        let check =
+            |file: &File, folders, others| check_within(file, &cancel, Steps { folders, others });
         // Ten folders at the depths 1 to 10, and five files at 11.
         for has_rock_ridge in [true, false] {
             let file = image(10, 5, has_rock_ridge);
-            let kind = if has_rock_ridge { RockRidge::Simple } else { RockRidge::Missing };
+            let kind = if has_rock_ridge {
+                RockRidge::Simple
+            } else {
+                RockRidge::Missing
+            };
             let checked = check(&file, 2 * 55, 2 * 55).unwrap();
             assert_eq!((checked.rock_ridge, checked.entries), (kind, 16));
             // Without Rock Ridge it is the same work, and nothing else is left.
             for (folders, others) in [(2 * 55 - 1, 2 * 55), (2 * 55, 2 * 55 - 1)] {
                 let error = check(&file, folders, others).err().expect("it is accepted");
-                assert!(error.to_string().contains("too deep for their number"), "{error}");
+                assert!(
+                    error.to_string().contains("too deep for their number"),
+                    "{error}"
+                );
             }
         }
         assert!(check(&image(400, 60, true), FOLDER_STEPS, OTHER_STEPS).is_ok());

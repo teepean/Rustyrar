@@ -36,7 +36,8 @@ fn file(name: &str) -> (&str, tar::EntryType, &'static str) {
 fn zip_of(names: &[&str]) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for name in names {
-        zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
         zip.write_all(NEW).unwrap();
     }
     zip.finish().unwrap().into_inner()
@@ -61,7 +62,11 @@ fn extract(
 
 /// `(path, reason)` of everything that is reported.
 fn told(summary: &OperationSummary) -> Vec<(&str, &str)> {
-    summary.skipped.iter().map(|s| (s.path.as_str(), s.reason.as_str())).collect()
+    summary
+        .skipped
+        .iter()
+        .map(|s| (s.path.as_str(), s.reason.as_str()))
+        .collect()
 }
 
 fn assert_numbered(summary: &OperationSummary, entry: &str, now: &str) {
@@ -115,10 +120,13 @@ fn no_volume_is_replaced() {
         for name in ["sp.tar.001", "sp.tar.002", "sp.tar.003"] {
             fs::write(src.join(name), vec![7; 4000]).unwrap();
         }
-        let volumes: Vec<PathBuf> =
-            (1..=4).map(|number| tmp.path().join(format!("sp.tar.00{number}"))).collect();
+        let volumes: Vec<PathBuf> = (1..=4)
+            .map(|number| tmp.path().join(format!("sp.tar.00{number}")))
+            .collect();
         let opts = CreateOptions {
-            inputs: ["001", "002", "003"].map(|end| src.join(format!("sp.tar.{end}"))).to_vec(),
+            inputs: ["001", "002", "003"]
+                .map(|end| src.join(format!("sp.tar.{end}")))
+                .to_vec(),
             output_path: tmp.path().join("sp.tar"),
             format: ArchiveFormat::Tar,
             level: CompressionLevel::Store,
@@ -136,7 +144,11 @@ fn no_volume_is_replaced() {
             assert_eq!(fs::read(tmp.path().join(&now)).unwrap(), vec![7; 4000]);
             assert_numbered(&summary, &format!("sp.tar.00{number}"), &now);
         }
-        assert!(test_archive(&volumes[0], None, &tracker, &cancel).unwrap().ok);
+        assert!(
+            test_archive(&volumes[0], None, &tracker, &cancel)
+                .unwrap()
+                .ok
+        );
     });
 }
 
@@ -148,7 +160,10 @@ fn the_entry_can_be_skipped() {
     let bytes = zip_of(&["self.zip"]);
     fs::write(&archive, &bytes).unwrap();
     let summary = extract(&archive, Some(&|_| ConflictChoice::Skip), None);
-    assert_eq!(told(&summary), [("self.zip", "a file with this name already exists")]);
+    assert_eq!(
+        told(&summary),
+        [("self.zip", "a file with this name already exists")]
+    );
     assert_eq!(fs::read(&archive).unwrap(), bytes);
     assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
 }
@@ -200,7 +215,10 @@ mod unix {
             fs::write(&archive, zip_of(&["other"])).unwrap();
             fs::hard_link(&archive, tmp.path().join("other")).unwrap();
             let summary = extract(&archive, ask, check);
-            assert_eq!(fs::read(tmp.path().join("other")).unwrap(), fs::read(&archive).unwrap());
+            assert_eq!(
+                fs::read(tmp.path().join("other")).unwrap(),
+                fs::read(&archive).unwrap()
+            );
             assert_eq!(fs::read(tmp.path().join("other 2")).unwrap(), NEW);
             assert_numbered(&summary, "other", "other 2");
         });
@@ -217,11 +235,19 @@ mod unix {
             symlink("two.zip", tmp.path().join("one.zip")).unwrap();
             let summary = extract(&tmp.path().join("one.zip"), ask, check);
             for name in ["one", "two", "real"] {
-                assert_eq!(fs::read(tmp.path().join(format!("{name}.zip"))).unwrap(), bytes);
-                assert_eq!(fs::read(tmp.path().join(format!("{name} 2.zip"))).unwrap(), NEW);
+                assert_eq!(
+                    fs::read(tmp.path().join(format!("{name}.zip"))).unwrap(),
+                    bytes
+                );
+                assert_eq!(
+                    fs::read(tmp.path().join(format!("{name} 2.zip"))).unwrap(),
+                    NEW
+                );
                 assert_numbered(&summary, &format!("{name}.zip"), &format!("{name} 2.zip"));
             }
-            assert!(tmp.path().join("one.zip").is_symlink() && tmp.path().join("two.zip").is_symlink());
+            assert!(
+                tmp.path().join("one.zip").is_symlink() && tmp.path().join("two.zip").is_symlink()
+            );
         });
     }
 }

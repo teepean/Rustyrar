@@ -8,8 +8,8 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::io::{self, Write};
 use std::panic::{self, AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
@@ -17,8 +17,8 @@ use std::time::Duration;
 use rustyrar_core::{
     ArchiveListing, CancelToken, ChecksumKind, CompressionLevel, ConflictChoice, CreateOptions,
     ExtractOptions, ExtractTarget, ExtractedEntry, FileChecksums, LeftFile, NameEncoding,
-    OperationSummary, ProgressTracker, RustyRarError, THREAD_NAME, TestSummary, checksum_files, create_archive,
-    extract_archive_checked, extract_entry_to, list_archive_cancellable,
+    OperationSummary, ProgressTracker, RustyRarError, THREAD_NAME, TestSummary, checksum_files,
+    create_archive, extract_archive_checked, extract_entry_to, list_archive_cancellable,
     resolve_extract_destination, sevenz_defaults, test_archive, zip_bomb_ratio,
 };
 use serde::de::DeserializeOwned;
@@ -44,8 +44,10 @@ pub struct rr_job {
 }
 
 pub type rr_progress_cb = Option<unsafe extern "C" fn(ctx: *mut c_void, event_json: *const c_char)>;
-pub type rr_conflict_cb = Option<unsafe extern "C" fn(ctx: *mut c_void, path: *const c_char) -> i32>;
-pub type rr_replace_cb = Option<unsafe extern "C" fn(ctx: *mut c_void, path: *const c_char) -> bool>;
+pub type rr_conflict_cb =
+    Option<unsafe extern "C" fn(ctx: *mut c_void, path: *const c_char) -> i32>;
+pub type rr_replace_cb =
+    Option<unsafe extern "C" fn(ctx: *mut c_void, path: *const c_char) -> bool>;
 
 const RR_CONFLICT_REPLACE: i32 = 0;
 const RR_CONFLICT_KEEP_BOTH: i32 = 1;
@@ -53,7 +55,10 @@ const RR_CONFLICT_KEEP_BOTH: i32 = 1;
 #[unsafe(no_mangle)]
 pub extern "C" fn rr_job_new() -> *mut rr_job {
     catch_unwind(|| {
-        let job = rr_job { cancel: CancelToken::new(), busy: AtomicBool::new(false) };
+        let job = rr_job {
+            cancel: CancelToken::new(),
+            busy: AtomicBool::new(false),
+        };
         Box::into_raw(Box::new(job))
     })
     .unwrap_or(std::ptr::null_mut())
@@ -137,16 +142,27 @@ pub unsafe extern "C" fn rr_call_checked(
     on_replace: rr_replace_cb,
     ctx: *mut c_void,
 ) -> *mut c_char {
-    let callbacks = Callbacks { on_progress, on_conflict, on_replace, ctx };
+    let callbacks = Callbacks {
+        on_progress,
+        on_conflict,
+        on_replace,
+        ctx,
+    };
     let reply = catch_unwind(AssertUnwindSafe(|| {
         // Safe: the caller promises it.
-        let (op, request, job) =
-            unsafe { (text(op, "operation"), text(request_json, "request"), job.as_ref()) };
+        let (op, request, job) = unsafe {
+            (
+                text(op, "operation"),
+                text(request_json, "request"),
+                job.as_ref(),
+            )
+        };
         let result = op.and_then(|op| call(op, request?, job, &callbacks));
         CString::new(result.unwrap_or_else(|failure| failure.reply())).ok()
     }));
     let reply = reply.ok().flatten().unwrap_or_else(|| {
-        c"{\"error\":{\"code\":\"internal\",\"message\":\"the reply could not be made\"}}".to_owned()
+        c"{\"error\":{\"code\":\"internal\",\"message\":\"the reply could not be made\"}}"
+            .to_owned()
     });
     reply.into_raw()
 }
@@ -171,7 +187,8 @@ unsafe fn text<'a>(raw: *const c_char, what: &str) -> Result<&'a str, Failure> {
     }
     // Safe: the caller promises it.
     let text = unsafe { CStr::from_ptr(raw) };
-    text.to_str().map_err(|_| Failure::request(format!("the {what} is not valid UTF-8")))
+    text.to_str()
+        .map_err(|_| Failure::request(format!("the {what} is not valid UTF-8")))
 }
 
 // ---- Requests and replies ----
@@ -242,13 +259,21 @@ struct Failure {
 
 impl Failure {
     fn request(message: String) -> Self {
-        Self { code: "invalid_request", message, left_files: Vec::new() }
+        Self {
+            code: "invalid_request",
+            message,
+            left_files: Vec::new(),
+        }
     }
 
     fn internal() -> Self {
         // Without the text of the panic, as nobody knows what is in it.
         let message = "something went wrong inside of RustyRAR".to_owned();
-        Self { code: "internal", message, left_files: Vec::new() }
+        Self {
+            code: "internal",
+            message,
+            left_files: Vec::new(),
+        }
     }
 
     fn reply(self) -> String {
@@ -263,7 +288,9 @@ fn reply(result: impl Serialize) -> Result<String, Failure> {
 fn parse<T: DeserializeOwned>(request: &str) -> Result<T, Failure> {
     serde_json::from_str(request).map_err(|e| {
         let text = e.to_string();
-        let missing = text.strip_prefix("missing field `").and_then(|rest| rest.split_once('`'));
+        let missing = text
+            .strip_prefix("missing field `")
+            .and_then(|rest| rest.split_once('`'));
         if let Some((name, _)) = missing {
             return Failure::request(format!("the request has no field '{name}'"));
         }
@@ -273,7 +300,9 @@ fn parse<T: DeserializeOwned>(request: &str) -> Result<T, Failure> {
             _ => "is not valid JSON",
         };
         let (line, column) = (e.line(), e.column());
-        Failure::request(format!("the request {problem} at line {line}, column {column}"))
+        Failure::request(format!(
+            "the request {problem} at line {line}, column {column}"
+        ))
     })
 }
 
@@ -293,14 +322,22 @@ fn without_empty(password: &Option<String>) -> Option<&str> {
 
 fn failure(error: &RustyRarError) -> Failure {
     let left_files = match error {
-        RustyRarError::FilesLeft { files, .. } => files.iter().cloned().map(|file| LeftFile {
-            path: utf8(file.path),
-            now: file.now.map(utf8),
-            ..file
-        }).collect(),
+        RustyRarError::FilesLeft { files, .. } => files
+            .iter()
+            .cloned()
+            .map(|file| LeftFile {
+                path: utf8(file.path),
+                now: file.now.map(utf8),
+                ..file
+            })
+            .collect(),
         _ => Vec::new(),
     };
-    Failure { code: code_of(error), message: error.to_string(), left_files }
+    Failure {
+        code: code_of(error),
+        message: error.to_string(),
+        left_files,
+    }
 }
 
 fn code_of(error: &RustyRarError) -> &'static str {
@@ -377,7 +414,9 @@ struct InUse<'a>(&'a rr_job);
 impl<'a> InUse<'a> {
     fn new(job: &'a rr_job) -> Result<Self, Failure> {
         if job.busy.swap(true, Ordering::AcqRel) {
-            return Err(Failure::request("the job is in use by another call".to_owned()));
+            return Err(Failure::request(
+                "the job is in use by another call".to_owned(),
+            ));
         }
         Ok(Self(job))
     }
@@ -402,9 +441,15 @@ fn call(
         return Err(failure(&RustyRarError::Cancelled));
     }
     hide_panic_texts();
-    let call = Call { op, cancel: &cancel, callbacks };
+    let call = Call {
+        op,
+        cancel: &cancel,
+        callbacks,
+    };
     thread::scope(|scope| {
-        let builder = thread::Builder::new().name(THREAD_NAME.to_owned()).stack_size(STACK_SIZE);
+        let builder = thread::Builder::new()
+            .name(THREAD_NAME.to_owned())
+            .stack_size(STACK_SIZE);
         let Ok(work) = builder.spawn_scoped(scope, || call.run(request)) else {
             return Err(Failure::internal());
         };
@@ -430,7 +475,13 @@ impl Call<'_> {
                     .map_err(|e| failure(&e))?;
                 let zip_bomb_ratio = zip_bomb_ratio(&listing);
                 let archive_path = utf8(listing.archive_path);
-                reply(ListReply { listing: ArchiveListing { archive_path, ..listing }, zip_bomb_ratio })
+                reply(ListReply {
+                    listing: ArchiveListing {
+                        archive_path,
+                        ..listing
+                    },
+                    zip_bomb_ratio,
+                })
             }
             "extract" => {
                 let opts: ExtractOptions = parse(request)?;
@@ -445,42 +496,67 @@ impl Call<'_> {
                 });
                 let on_conflict = ask.as_ref().map(|ask| ask as _);
                 let check = self.callbacks.on_replace.map(|ask| {
-                    move |path: &Path| !cancel.is_cancelled() && self.callbacks.may_replace(ask, path)
+                    move |path: &Path| {
+                        !cancel.is_cancelled() && self.callbacks.may_replace(ask, path)
+                    }
                 });
                 let may_replace = check.as_ref().map(|check| check as _);
                 let summary = self.with_progress(|tracker| {
                     extract_archive_checked(&opts, 0, tracker, cancel, on_conflict, may_replace)
                 })?;
-                reply(OperationSummary { output_path: utf8(summary.output_path), ..summary })
+                reply(OperationSummary {
+                    output_path: utf8(summary.output_path),
+                    ..summary
+                })
             }
             "create" => {
                 let opts: CreateOptions = parse(request)?;
                 let summary =
                     self.with_progress(|tracker| create_archive(&opts, tracker, cancel))?;
-                reply(OperationSummary { output_path: utf8(summary.output_path), ..summary })
+                reply(OperationSummary {
+                    output_path: utf8(summary.output_path),
+                    ..summary
+                })
             }
             "test" => {
                 let ArchiveRequest { path, password } = parse(request)?;
                 let summary = self.with_progress(|tracker| {
                     test_archive(&path, without_empty(&password), tracker, cancel)
                 })?;
-                reply(TestSummary { archive_path: utf8(summary.archive_path), ..summary })
+                reply(TestSummary {
+                    archive_path: utf8(summary.archive_path),
+                    ..summary
+                })
             }
             "extract_entry" => {
-                let EntryRequest { path, entry, password, dir } = parse(request)?;
+                let EntryRequest {
+                    path,
+                    entry,
+                    password,
+                    dir,
+                } = parse(request)?;
                 let password = without_empty(&password);
                 let ExtractedEntry { path, skipped } = self.with_progress(|tracker| {
                     extract_entry_to(&path, &entry, password, &dir, tracker, cancel)
                 })?;
-                reply(ExtractedEntry { path: utf8(path), skipped })
+                reply(ExtractedEntry {
+                    path: utf8(path),
+                    skipped,
+                })
             }
             "checksum" => {
                 let ChecksumRequest { paths, kinds } = parse(request)?;
-                let files = self.with_progress(|tracker| {
-                    checksum_files(&paths, &kinds, tracker, cancel)
-                })?;
+                let files =
+                    self.with_progress(|tracker| checksum_files(&paths, &kinds, tracker, cancel))?;
                 let files = files.into_iter();
-                reply(files.map(|f| FileChecksums { path: utf8(f.path), ..f }).collect::<Vec<_>>())
+                reply(
+                    files
+                        .map(|f| FileChecksums {
+                            path: utf8(f.path),
+                            ..f
+                        })
+                        .collect::<Vec<_>>(),
+                )
             }
             "sevenz_defaults" => {
                 let DefaultsRequest { level, total_bytes } = parse(request)?;
@@ -488,7 +564,9 @@ impl Call<'_> {
             }
             "destination" => {
                 let DestinationRequest { path, target } = parse(request)?;
-                reply(DestinationReply { path: utf8(resolve_extract_destination(&path, &target)) })
+                reply(DestinationReply {
+                    path: utf8(resolve_extract_destination(&path, &target)),
+                })
             }
             #[cfg(debug_assertions)]
             "__panic" => self.panic(request),
@@ -530,7 +608,9 @@ impl Call<'_> {
     ) {
         let mut event = tracker.snapshot();
         event.paused = self.cancel.is_paused();
-        let json = serde_json::to_string(&event).ok().and_then(|json| CString::new(json).ok());
+        let json = serde_json::to_string(&event)
+            .ok()
+            .and_then(|json| CString::new(json).ok());
         if let Some(json) = json {
             // Safe: the string lives until the callback returns.
             unsafe { on_progress(self.callbacks.ctx, json.as_ptr()) };
@@ -561,15 +641,20 @@ mod tests {
     fn example(name: &str) -> &'static str {
         let header = include_str!("../include/rustyrar.h");
         let start = format!(" *   {name}: ");
-        let mut found = header.lines().filter_map(|line| line.strip_prefix(start.as_str()));
-        let example = found.next().unwrap_or_else(|| panic!("no example for '{name}'"));
+        let mut found = header
+            .lines()
+            .filter_map(|line| line.strip_prefix(start.as_str()));
+        let example = found
+            .next()
+            .unwrap_or_else(|| panic!("no example for '{name}'"));
         assert!(found.next().is_none(), "{name}");
         example
     }
 
     /// What is written has the same fields as the example.
     fn assert_shape<T: Serialize + DeserializeOwned>(name: &str, json: Value) {
-        let read: T = serde_json::from_value(json.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let read: T =
+            serde_json::from_value(json.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(serde_json::to_value(read).unwrap(), json, "{name}");
     }
 
@@ -626,9 +711,17 @@ mod tests {
             name_encoding: None,
         };
         let zip_bomb_ratio = zip_bomb_ratio(&listing);
-        let text = reply(ListReply { listing, zip_bomb_ratio }).ok().unwrap();
+        let text = reply(ListReply {
+            listing,
+            zip_bomb_ratio,
+        })
+        .ok()
+        .unwrap();
         let json: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!((&json["ok"]["zipBombRatio"], &json["ok"]["format"]), (&json!(200), &json!("zip")));
+        assert_eq!(
+            (&json["ok"]["zipBombRatio"], &json["ok"]["format"]),
+            (&json!(200), &json!("zip"))
+        );
     }
 
     /// The disks of a Mac do not take such names, so this is tested without one.
@@ -638,9 +731,15 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let path = PathBuf::from(std::ffi::OsStr::from_bytes(b"/a/\xff.txt"));
         assert!(serde_json::to_string(&path).is_err());
-        let entry = ExtractedEntry { path: utf8(path.clone()), skipped: Vec::new() };
+        let entry = ExtractedEntry {
+            path: utf8(path.clone()),
+            skipped: Vec::new(),
+        };
         let text = reply(entry).ok().unwrap();
-        assert_eq!(text, "{\"ok\":{\"path\":\"/a/\u{fffd}.txt\",\"skipped\":[]}}");
+        assert_eq!(
+            text,
+            "{\"ok\":{\"path\":\"/a/\u{fffd}.txt\",\"skipped\":[]}}"
+        );
 
         unsafe extern "C" fn check(_: *mut c_void, path: *const c_char) -> i32 {
             let path = unsafe { CStr::from_ptr(path) };
@@ -650,7 +749,12 @@ mod tests {
             unsafe { check(ctx, path) == 1 }
         }
         let ctx = std::ptr::null_mut();
-        let callbacks = Callbacks { on_progress: None, on_conflict: None, on_replace: None, ctx };
+        let callbacks = Callbacks {
+            on_progress: None,
+            on_conflict: None,
+            on_replace: None,
+            ctx,
+        };
         assert_eq!(callbacks.ask(check, &path), ConflictChoice::KeepBoth);
         assert!(callbacks.may_replace(check_too, &path));
     }

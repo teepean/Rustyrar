@@ -262,7 +262,9 @@ fn files_behind(path: &Path) -> Vec<FileId> {
     let mut links = 0;
     while let Some(path) = todo.pop() {
         for part in path.ancestors().filter(|part| !part.as_os_str().is_empty()) {
-            let Ok(meta) = fs::symlink_metadata(part) else { continue };
+            let Ok(meta) = fs::symlink_metadata(part) else {
+                continue;
+            };
             if meta.is_symlink() {
                 ids.extend(file_id(part, &meta));
                 links += 1;
@@ -280,7 +282,10 @@ fn files_behind(path: &Path) -> Vec<FileId> {
 }
 
 fn entry_key(raw: &str) -> String {
-    let parts: Vec<&str> = raw.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    let parts: Vec<&str> = raw
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
     parts.join("/")
 }
 
@@ -289,14 +294,20 @@ impl State {
     fn key(&self, raw: &str) -> String {
         // A listing does not tell different spellings of one path apart, so one entry that was
         // chosen there means all of them.
-        let listed = self.wanted.as_ref().and_then(|_| normalize_archive_entry_path(raw).ok());
+        let listed = self
+            .wanted
+            .as_ref()
+            .and_then(|_| normalize_archive_entry_path(raw).ok());
         listed.unwrap_or_else(|| entry_key(raw))
     }
 
     /// Note what became of an entry, if it is the one that is wanted. A later one counts more.
     fn note(&mut self, name: &str, seq: u64, outcome: Result<PathBuf, String>) {
         if let Some(wanted) = self.wanted.as_mut().filter(|wanted| wanted.name == name)
-            && wanted.outcome.as_ref().is_none_or(|(earlier, _)| *earlier <= seq)
+            && wanted
+                .outcome
+                .as_ref()
+                .is_none_or(|(earlier, _)| *earlier <= seq)
         {
             wanted.outcome = Some((seq, outcome));
         }
@@ -304,7 +315,12 @@ impl State {
 
     /// Where the wanted entry is. Call when everything is in place.
     fn find_wanted(&mut self) -> Result<Option<PathBuf>, RustyRarError> {
-        let Some(Wanted { name, outcome, folder }) = self.wanted.take() else {
+        let Some(Wanted {
+            name,
+            outcome,
+            folder,
+        }) = self.wanted.take()
+        else {
             return Ok(None);
         };
         let failed = |reason| RustyRarError::Other(format!("'{name}' was not extracted: {reason}"));
@@ -335,11 +351,19 @@ impl State {
         // That file may have had another spelling, so see which of its names leads here now.
         let id = &file.identity.id;
         let is_new = replaced.is_none_or(|old| {
-            let names = self.new_files.get(&old.identity.id).map_or(&[][..], Vec::as_slice);
-            names.iter().any(|f| id_of(&f.path).is_ok_and(|now| now == *id))
+            let names = self
+                .new_files
+                .get(&old.identity.id)
+                .map_or(&[][..], Vec::as_slice);
+            names
+                .iter()
+                .any(|f| id_of(&f.path).is_ok_and(|now| now == *id))
         });
         if is_new {
-            self.new_files.entry(id.clone()).or_default().push(file.clone());
+            self.new_files
+                .entry(id.clone())
+                .or_default()
+                .push(file.clone());
         }
         self.written.insert(id.clone());
         self.made.insert(id.clone(), file.identity.clone());
@@ -478,7 +502,11 @@ impl<'a> Extractor<'a> {
     /// Extract only the entry with this normalized path, and use `finish_entry()` at the end.
     /// Entries that are neither that nor below it must not be given.
     pub(crate) fn for_entry(self, name: String) -> Self {
-        self.lock().wanted = Some(Wanted { name, outcome: None, folder: None });
+        self.lock().wanted = Some(Wanted {
+            name,
+            outcome: None,
+            folder: None,
+        });
         self
     }
 
@@ -494,12 +522,18 @@ impl<'a> Extractor<'a> {
 
     /// Mark a file that has no name of its own yet. False if that is not possible.
     fn mark_file(&self, file: &NamedTempFile) -> bool {
-        self.mark.get().is_none_or(|mark| mark.value.set_on(file.as_file(), file.path()).is_ok())
+        self.mark
+            .get()
+            .is_none_or(|mark| mark.value.set_on(file.as_file(), file.path()).is_ok())
     }
 
     /// Never follows a link.
     fn mark_dir(&self, path: &Path) {
-        if self.mark.get().is_some_and(|mark| mark.value.set_on_dir(path).is_err()) {
+        if self
+            .mark
+            .get()
+            .is_some_and(|mark| mark.value.set_on_dir(path).is_err())
+        {
             self.mark_lost();
         }
     }
@@ -508,7 +542,11 @@ impl<'a> Extractor<'a> {
     /// before.
     fn check_mark(&self, state: &mut State, path: &Path, is_set: bool) {
         // A mode can forbid reading it, which does not say that it is gone.
-        if self.mark.get().is_some_and(|mark| !mark.value.is_on(path).unwrap_or(is_set)) {
+        if self
+            .mark
+            .get()
+            .is_some_and(|mark| !mark.value.is_on(path).unwrap_or(is_set))
+        {
             state.unmarked.insert(path.to_path_buf());
         }
     }
@@ -640,7 +678,10 @@ impl<'a> Extractor<'a> {
             return Ok(());
         }
         if hard && clean_entry_path(target).is_err() {
-            state.skip(&name, format!("link to '{target}' leads outside the destination"));
+            state.skip(
+                &name,
+                format!("link to '{target}' leads outside the destination"),
+            );
             return Ok(());
         }
         let Some(slot) = self.reserve(&mut state, raw, name, true)? else {
@@ -775,7 +816,10 @@ impl<'a> Extractor<'a> {
                         let Ok(inside) = real.strip_prefix(&self.root) else {
                             let reason =
                                 format!("'{}' leads outside the destination", path.display());
-                            return Err(RustyRarError::UnsafePath { entry: entry.to_owned(), reason });
+                            return Err(RustyRarError::UnsafePath {
+                                entry: entry.to_owned(),
+                                reason,
+                            });
                         };
                         path = self.dest.join(inside);
                         path.is_dir()
@@ -793,7 +837,11 @@ impl<'a> Extractor<'a> {
             };
             let reason = || format!("'{}' exists and is not a folder", path.display());
             if let Some(wanted) = &mut state.wanted {
-                entered = if entered.is_empty() { part.to_owned() } else { entered + "/" + part };
+                entered = if entered.is_empty() {
+                    part.to_owned()
+                } else {
+                    entered + "/" + part
+                };
                 if is_dir && entered == wanted.name {
                     wanted.folder = Some(Ok(path.clone()));
                 } else if !is_dir && Path::new(&wanted.name).starts_with(&entered) {
@@ -854,7 +902,10 @@ impl<'a> Extractor<'a> {
         }
 
         let (mut choice, reason) = if slot.is_link && existing.ours && existing.is_dir {
-            (ConflictChoice::Skip, "the archive also has a folder with this name")
+            (
+                ConflictChoice::Skip,
+                "the archive also has a folder with this name",
+            )
         } else if let Some(ask) = self.on_conflict {
             // A file that keeps changing would lead to one question after the other.
             let questions = state.questions.entry(slot.key.clone()).or_default();
@@ -869,20 +920,25 @@ impl<'a> Extractor<'a> {
             state.reasons.insert(slot.key.clone(), TWICE);
             (ConflictChoice::KeepBoth, "")
         } else if !self.overwrite {
-            return Err(RustyRarError::AlreadyExists(slot.path.display().to_string()));
+            return Err(RustyRarError::AlreadyExists(
+                slot.path.display().to_string(),
+            ));
         } else {
             (ConflictChoice::Replace, "")
         };
-        if choice == ConflictChoice::Replace
-            && state.volumes.contains(&existing.identity.id)
-        {
-            state.reasons.insert(slot.key.clone(), "the archive itself is read from the file with its name");
+        if choice == ConflictChoice::Replace && state.volumes.contains(&existing.identity.id) {
+            state.reasons.insert(
+                slot.key.clone(),
+                "the archive itself is read from the file with its name",
+            );
             choice = ConflictChoice::KeepBoth;
         }
         if existing.is_dir && choice == ConflictChoice::Replace {
             choice = ConflictChoice::KeepBoth;
         }
-        state.choices.insert(slot.key.clone(), (existing.clone(), choice));
+        state
+            .choices
+            .insert(slot.key.clone(), (existing.clone(), choice));
         Ok(match choice {
             ConflictChoice::Replace => Decision::Replace(slot.path.clone(), existing),
             ConflictChoice::KeepBoth => Decision::KeepBoth,
@@ -895,11 +951,17 @@ impl<'a> Extractor<'a> {
 
     /// The last question before `path` is replaced.
     fn may_replace(&self, path: &Path) -> Result<bool, RustyRarError> {
-        let Some(ask) = self.may_replace else { return Ok(true) };
+        let Some(ask) = self.may_replace else {
+            return Ok(true);
+        };
         // A pause has to come before the question: the answer holds only for a moment.
         self.cancel.check()?;
         let allowed = ask(path);
-        if self.cancel.is_cancelled() { Err(RustyRarError::Cancelled) } else { Ok(allowed) }
+        if self.cancel.is_cancelled() {
+            Err(RustyRarError::Cancelled)
+        } else {
+            Ok(allowed)
+        }
     }
 
     /// Give a finished temporary file its real name. `None` means that it was not needed, or that
@@ -910,7 +972,11 @@ impl<'a> Extractor<'a> {
         slot: &Slot,
         mut temp: TempPath,
     ) -> Result<Option<NewFile>, RustyRarError> {
-        if state.placed.get(&slot.key).is_some_and(|p| p.seq > slot.seq) {
+        if state
+            .placed
+            .get(&slot.key)
+            .is_some_and(|p| p.seq > slot.seq)
+        {
             return Ok(None);
         }
         // The system moves the attributes with a file, but leaves them behind if it cannot.
@@ -918,7 +984,11 @@ impl<'a> Extractor<'a> {
         let mut replaced = None;
         let mut refused = false;
         let path = loop {
-            let decision = if refused { Decision::KeepBoth } else { self.decide(state, slot)? };
+            let decision = if refused {
+                Decision::KeepBoth
+            } else {
+                self.decide(state, slot)?
+            };
             let path = match decision {
                 Decision::Skip => return Ok(None),
                 Decision::Replace(path, agreed) => {
@@ -943,7 +1013,9 @@ impl<'a> Extractor<'a> {
                     }
                     if agreed.ours && !state.placed.contains_key(&slot.key) {
                         // The entry with the other name has lost its file.
-                        state.placed.retain(|_, p| p.file.identity.id != agreed.identity.id);
+                        state
+                            .placed
+                            .retain(|_, p| p.file.identity.id != agreed.identity.id);
                     }
                     replaced = Some(agreed);
                     break path;
@@ -984,7 +1056,10 @@ impl<'a> Extractor<'a> {
             }
         }
         state.note(&slot.name, slot.seq, Ok(path));
-        let placed = Placed { file: landed.clone(), seq: slot.seq };
+        let placed = Placed {
+            file: landed.clone(),
+            seq: slot.seq,
+        };
         state.placed.insert(slot.key.clone(), placed);
         Ok(Some(landed))
     }
@@ -1001,14 +1076,24 @@ impl<'a> Extractor<'a> {
 
         let is_reached = self.reach();
         // A link can have replaced an earlier link, so the last one goes first.
-        for SetAside { path, link, mut old, is_ours } in set_aside.into_iter().rev() {
+        for SetAside {
+            path,
+            link,
+            mut old,
+            is_ours,
+        } in set_aside.into_iter().rev()
+        {
             old.disable_cleanup(!is_ours);
             let hidden = old.to_path_buf();
             let is_back = is_reached(&path)
                 && link.is_some_and(|l| l.is_unchanged())
                 && old.persist(&path).is_ok();
             if !is_back && !is_ours {
-                state.stranded.push(Stranded { entry: String::new(), path, hidden });
+                state.stranded.push(Stranded {
+                    entry: String::new(),
+                    path,
+                    hidden,
+                });
             }
         }
         for file in new_files.into_values().flatten() {
@@ -1017,8 +1102,13 @@ impl<'a> Extractor<'a> {
             }
         }
         // Now all names are free that this extraction had taken.
-        let left = settle(&mut state, &is_reached).into_iter().map(|(_, file)| file);
-        self.left.lock().unwrap_or_else(|e| e.into_inner()).extend(left);
+        let left = settle(&mut state, &is_reached)
+            .into_iter()
+            .map(|(_, file)| file);
+        self.left
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(left);
         self.count_unmarked(&state, &is_reached);
         // Parents are made before what is in them.
         for (path, id) in new_dirs.into_iter().rev() {
@@ -1036,7 +1126,13 @@ impl<'a> Extractor<'a> {
         is_reached: impl Fn(&Path) -> bool,
     ) -> Vec<(String, LeftFile)> {
         let mut left = Vec::new();
-        for SetAside { path, mut old, is_ours, .. } in std::mem::take(&mut state.set_aside) {
+        for SetAside {
+            path,
+            mut old,
+            is_ours,
+            ..
+        } in std::mem::take(&mut state.set_aside)
+        {
             if is_ours {
                 continue; // Dropping it is enough.
             }
@@ -1049,9 +1145,20 @@ impl<'a> Extractor<'a> {
                     _ => continue,
                 }
             };
-            let entry = path.strip_prefix(&self.dest).unwrap_or(&path).to_string_lossy().into_owned();
+            let entry = path
+                .strip_prefix(&self.dest)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
             let reason = format!("it was replaced, but could not be deleted: {problem}");
-            left.push((entry, LeftFile { path, now: Some(old.to_path_buf()), reason }));
+            left.push((
+                entry,
+                LeftFile {
+                    path,
+                    now: Some(old.to_path_buf()),
+                    reason,
+                },
+            ));
         }
         left
     }
@@ -1092,8 +1199,10 @@ impl<'a> Extractor<'a> {
     /// Create the hard links, then the symbolic links, then check where the latter really lead.
     fn create_links(&self, state: &mut State) -> Result<(), RustyRarError> {
         let links = std::mem::take(&mut state.links);
-        let last: HashMap<&str, u64> =
-            links.iter().map(|l| (l.slot.key.as_str(), l.slot.seq)).collect();
+        let last: HashMap<&str, u64> = links
+            .iter()
+            .map(|l| (l.slot.key.as_str(), l.slot.seq))
+            .collect();
         let (hard, soft): (Vec<&Link>, Vec<&Link>) = links
             .iter()
             .filter(|l| last[l.slot.key.as_str()] == l.slot.seq)
@@ -1107,7 +1216,10 @@ impl<'a> Extractor<'a> {
         let mut created = Vec::new();
         for link in soft {
             self.cancel.check()?;
-            created.extend(self.create_symlink(state, link)?.map(|landed| (link, landed)));
+            created.extend(
+                self.create_symlink(state, link)?
+                    .map(|landed| (link, landed)),
+            );
         }
 
         // A link can lead out through another one that was created after it, so check them all
@@ -1115,8 +1227,9 @@ impl<'a> Extractor<'a> {
         // depend on one that is removed. But removing a link can bring back what it had replaced,
         // an earlier link among them, so check again until nothing is removed.
         loop {
-            let (escaping, safe): (Vec<_>, Vec<_>) =
-                created.into_iter().partition(|(link, landed)| self.leads_out(link, landed));
+            let (escaping, safe): (Vec<_>, Vec<_>) = created
+                .into_iter()
+                .partition(|(link, landed)| self.leads_out(link, landed));
             created = safe;
             if escaping.is_empty() {
                 break;
@@ -1151,8 +1264,7 @@ impl<'a> Extractor<'a> {
         }
         fs::read_link(&landed.path).map_or(true, |target| {
             // An inode identity has settled that this is the same link.
-            let is_same =
-                cfg!(all(unix, not(path_ids))) || target == Path::new(&link.target);
+            let is_same = cfg!(all(unix, not(path_ids))) || target == Path::new(&link.target);
             is_same && !self.stays_inside(parent_of(&landed.path), target)
         })
     }
@@ -1166,9 +1278,18 @@ impl<'a> Extractor<'a> {
             return Ok(());
         };
         // Already the same file. Renaming one name of a file over another does nothing.
-        let NewFile { path: source, identity } = source.file.clone();
-        let current = state.placed.get(&slot.key).map_or(&slot.path, |p| &p.file.path);
-        if state.existing(current)?.is_some_and(|e| e.identity.id == identity.id) {
+        let NewFile {
+            path: source,
+            identity,
+        } = source.file.clone();
+        let current = state
+            .placed
+            .get(&slot.key)
+            .map_or(&slot.path, |p| &p.file.path);
+        if state
+            .existing(current)?
+            .is_some_and(|e| e.identity.id == identity.id)
+        {
             return Ok(());
         }
         let temp = temp_builder().make_in(parent_of(&slot.path), |p| fs::hard_link(&source, p));
@@ -1266,7 +1387,10 @@ impl Drop for Extractor<'_> {
 
 impl NewFile {
     fn read(path: &Path) -> io::Result<Self> {
-        Ok(Self { path: path.to_path_buf(), identity: Identity::read(path)? })
+        Ok(Self {
+            path: path.to_path_buf(),
+            identity: Identity::read(path)?,
+        })
     }
 
     fn is_unchanged(&self) -> bool {
@@ -1280,7 +1404,11 @@ impl Identity {
     }
 
     fn of(path: &Path, meta: &fs::Metadata) -> io::Result<Self> {
-        Ok(Self { id: file_id(path, meta)?, len: meta.len(), modified: meta.modified().ok() })
+        Ok(Self {
+            id: file_id(path, meta)?,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
     }
 
     /// Whether `path` is a second name of this file, which was not written to.
@@ -1321,7 +1449,11 @@ impl OutFile<'_> {
     pub fn commit(self) -> Result<(), RustyRarError> {
         let extractor = self.extractor;
         extractor.cancel.check()?;
-        let temp = self.out.into_inner().into_inner().map_err(|e| e.into_error())?;
+        let temp = self
+            .out
+            .into_inner()
+            .into_inner()
+            .map_err(|e| e.into_error())?;
         // Before the mode, which may forbid it, and before the file has its name.
         let is_marked = extractor.mark_file(&temp);
         let details = set_details(temp.as_file(), self.meta);
@@ -1378,7 +1510,10 @@ fn exists(path: &Path) -> io::Result<bool> {
 
 fn numbered(path: &Path, number: u64) -> PathBuf {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let ext = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
     path.with_file_name(format!("{stem} {number}{ext}"))
 }
 
@@ -1387,7 +1522,10 @@ fn with_left_files(error: RustyRarError, left: &LeftFiles) -> RustyRarError {
     if files.is_empty() {
         return error;
     }
-    RustyRarError::FilesLeft { error: Box::new(error), files }
+    RustyRarError::FilesLeft {
+        error: Box::new(error),
+        files,
+    }
 }
 
 /// Rename to a name that must be free. Returns the file if it is not. An empty file that may be left
@@ -1425,13 +1563,25 @@ fn replace_with_link(
         put_back(state, slot, old, path);
         return Ok(Some(link));
     }
-    let is_ours =
-        agreed.ours && state.placed.values().any(|p| p.file.identity == agreed.identity);
+    let is_ours = agreed.ours
+        && state
+            .placed
+            .values()
+            .any(|p| p.file.identity == agreed.identity);
     // From here on it goes back if the extraction fails.
-    state.set_aside.push(SetAside { path: path.to_path_buf(), link: None, old, is_ours });
+    state.set_aside.push(SetAside {
+        path: path.to_path_buf(),
+        link: None,
+        old,
+        is_ours,
+    });
     let back = persist_new(link, path, &mut state.reserved)?;
     if back.is_some()
-        && let Some(SetAside { old, is_ours: false, .. }) = state.set_aside.pop()
+        && let Some(SetAside {
+            old,
+            is_ours: false,
+            ..
+        }) = state.set_aside.pop()
     {
         // Another file has taken the name just now, so this one was not replaced by the link. An
         // earlier version from the archive can go.
@@ -1445,7 +1595,11 @@ fn put_back(state: &mut State, slot: &Slot, old: TempPath, path: &Path) {
     let hidden = old.to_path_buf();
     if !matches!(give_name(old, path, &mut state.reserved), Ok(true)) {
         let entry = slot.name.clone();
-        state.stranded.push(Stranded { entry, path: path.to_path_buf(), hidden });
+        state.stranded.push(Stranded {
+            entry,
+            path: path.to_path_buf(),
+            hidden,
+        });
     }
 }
 
@@ -1469,7 +1623,12 @@ fn settle(state: &mut State, is_reached: impl Fn(&Path) -> bool) -> Vec<(String,
     let mut files = Vec::new();
     // They can be in the way of the others.
     state.reserved.retain(|reserved| reserved.remove().is_err());
-    for Stranded { entry, path, hidden } in std::mem::take(&mut state.stranded) {
+    for Stranded {
+        entry,
+        path,
+        hidden,
+    } in std::mem::take(&mut state.stranded)
+    {
         let mut rename = |path: &Path| {
             let file = TempPath::try_from_path(&hidden)?;
             give_name(file, path, &mut state.reserved)
@@ -1493,13 +1652,31 @@ fn settle(state: &mut State, is_reached: impl Fn(&Path) -> bool) -> Vec<(String,
                 }
             }
         };
-        files.push((entry, LeftFile { path, now: Some(now), reason }));
+        files.push((
+            entry,
+            LeftFile {
+                path,
+                now: Some(now),
+                reason,
+            },
+        ));
     }
     for reserved in std::mem::take(&mut state.reserved) {
         if let Err(e) = reserved.remove() {
             let path = reserved.path;
-            let entry = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            files.push((entry, LeftFile { path, now: None, reason: e.to_string() }));
+            let entry = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            files.push((
+                entry,
+                LeftFile {
+                    path,
+                    now: None,
+                    reason: e.to_string(),
+                },
+            ));
         }
     }
     files
@@ -1533,7 +1710,10 @@ fn restore_dirs(state: &mut State) {
 }
 
 fn report_details(state: &mut State, name: &str, error: &io::Error) {
-    state.report(name, format!("extracted, but its permissions or date were not set: {error}"));
+    state.report(
+        name,
+        format!("extracted, but its permissions or date were not set: {error}"),
+    );
 }
 
 #[cfg(unix)]
@@ -1551,7 +1731,11 @@ fn set_dir_details(_path: &Path, _meta: EntryMeta) -> io::Result<()> {
 #[cfg(unix)]
 fn umask() -> u32 {
     static UMASK: OnceLock<u32> = OnceLock::new();
-    *UMASK.get_or_init(|| umask_of_system().or_else(umask_of_new_file).unwrap_or(0o022))
+    *UMASK.get_or_init(|| {
+        umask_of_system()
+            .or_else(umask_of_new_file)
+            .unwrap_or(0o022)
+    })
 }
 
 /// Linux tells it.
@@ -1561,7 +1745,9 @@ fn umask_of_system() -> Option<u32> {
         return None;
     }
     let status = fs::read_to_string("/proc/self/status").ok()?;
-    let value = status.lines().find_map(|line| line.strip_prefix("Umask:"))?;
+    let value = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Umask:"))?;
     u32::from_str_radix(value.trim(), 8).ok()
 }
 
@@ -1570,7 +1756,10 @@ fn umask_of_system() -> Option<u32> {
 fn umask_of_new_file() -> Option<u32> {
     use std::os::unix::fs::PermissionsExt;
     let mut builder = temp_builder();
-    let file = builder.permissions(fs::Permissions::from_mode(0o777)).tempfile().ok()?;
+    let file = builder
+        .permissions(fs::Permissions::from_mode(0o777))
+        .tempfile()
+        .ok()?;
     let mode = file.as_file().metadata().ok()?.permissions().mode();
     Some(!mode & 0o777)
 }
@@ -1600,7 +1789,13 @@ mod tests {
 
     fn slot(path: &Path) -> Slot {
         let name = path.file_name().unwrap().to_str().unwrap().to_owned();
-        Slot { key: name.clone(), name, path: path.into(), seq: 0, is_link: true }
+        Slot {
+            key: name.clone(),
+            name,
+            path: path.into(),
+            seq: 0,
+            is_link: true,
+        }
     }
 
     fn link_in(folder: &Path) -> TempPath {
@@ -1622,12 +1817,25 @@ mod tests {
         ex.dir("prn", meta).unwrap();
         ex.symlink("lpt9", "a").unwrap();
         ex.file("console", meta).unwrap().unwrap().commit().unwrap();
-        assert!(matches!(ex.file("../a", meta), Err(RustyRarError::UnsafePath { .. })));
+        assert!(matches!(
+            ex.file("../a", meta),
+            Err(RustyRarError::UnsafePath { .. })
+        ));
         let summary = ex.finish(ArchiveFormat::Zip, 1).unwrap();
         let skipped: Vec<_> = summary.skipped.iter().map(|s| s.path.as_str()).collect();
-        assert_eq!(skipped, ["aux.c", "dir/NUL.txt", "con/a", "Com1 .log", "prn", "lpt9"]);
-        assert!(summary.skipped[1].reason.contains("'NUL.txt'"), "{:?}", summary.skipped);
-        let names: Vec<_> = fs::read_dir(tmp.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(
+            skipped,
+            ["aux.c", "dir/NUL.txt", "con/a", "Com1 .log", "prn", "lpt9"]
+        );
+        assert!(
+            summary.skipped[1].reason.contains("'NUL.txt'"),
+            "{:?}",
+            summary.skipped
+        );
+        let names: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
         assert_eq!(names, ["console"]);
     }
 
@@ -1652,7 +1860,10 @@ mod tests {
         let link = link_in(tmp.path());
         let back = replace_with_link(&mut state, &slot(&path), link, &path, &agreed).unwrap();
         assert!(back.is_none() && path.is_symlink());
-        assert_eq!(fs::read_to_string(&state.set_aside[0].old).unwrap(), "the user's");
+        assert_eq!(
+            fs::read_to_string(&state.set_aside[0].old).unwrap(),
+            "the user's"
+        );
     }
 
     #[test]
@@ -1672,7 +1883,10 @@ mod tests {
         fs::write(tmp.path().join("a 2"), "the user's too").unwrap();
         let files = settle(&mut state, |_| true);
         let now = tmp.path().join("a 3");
-        assert_eq!((&files[0].1.path, files[0].1.now.as_ref()), (&path, Some(&now)));
+        assert_eq!(
+            (&files[0].1.path, files[0].1.now.as_ref()),
+            (&path, Some(&now))
+        );
         assert_eq!(files.len(), 1);
         assert_eq!(fs::read_to_string(&now).unwrap(), "old");
         assert_eq!(fs::read_to_string(&path).unwrap(), "the user's");
@@ -1706,12 +1920,18 @@ mod tests {
                 Ok(summary) => {
                     assert!(!cancels);
                     assert_eq!(summary.skipped[0].path, "a");
-                    assert!(summary.skipped[0].reason.contains(&told), "{:?}", summary.skipped);
+                    assert!(
+                        summary.skipped[0].reason.contains(&told),
+                        "{:?}",
+                        summary.skipped
+                    );
                 }
                 Err(RustyRarError::Cancelled) => assert!(cancels && is_free),
                 Err(e) => {
                     assert!(cancels && !is_free);
-                    let RustyRarError::FilesLeft { error, files } = &e else { panic!("{e}") };
+                    let RustyRarError::FilesLeft { error, files } = &e else {
+                        panic!("{e}")
+                    };
                     assert!(matches!(**error, RustyRarError::Cancelled));
                     assert_eq!((files.len(), files[0].now.as_ref()), (1, Some(&now)));
                     assert!(e.to_string().contains(&told), "{e}");
@@ -1747,8 +1967,10 @@ mod tests {
                 Err(e) => e.to_string(),
             };
             assert!(told.contains("moved or replaced"), "{told}");
-            let names: Vec<_> =
-                fs::read_dir(&outside).unwrap().map(|e| e.unwrap().file_name()).collect();
+            let names: Vec<_> = fs::read_dir(&outside)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
             assert_eq!(names, [name], "cancels {cancels}");
         }
     }
@@ -1769,8 +1991,15 @@ mod tests {
                 fs::write(&path, "").unwrap();
             }
             let entry = "a".to_owned();
-            state.stranded.push(Stranded { entry, path: path.clone(), hidden });
-            let files: Vec<_> = settle(&mut state, |_| true).into_iter().map(|(_, f)| f).collect();
+            state.stranded.push(Stranded {
+                entry,
+                path: path.clone(),
+                hidden,
+            });
+            let files: Vec<_> = settle(&mut state, |_| true)
+                .into_iter()
+                .map(|(_, f)| f)
+                .collect();
             if is_ours {
                 assert!(files.is_empty());
                 assert_eq!(fs::read_to_string(&path).unwrap(), "old");
@@ -1791,15 +2020,24 @@ mod tests {
             reason: "taken".to_owned(),
         };
         let error = || Box::new(RustyRarError::Cancelled);
-        let few = RustyRarError::FilesLeft { error: error(), files: (1..=2).map(file).collect() };
+        let few = RustyRarError::FilesLeft {
+            error: error(),
+            files: (1..=2).map(file).collect(),
+        };
         assert_eq!(
             few.to_string(),
             "operation cancelled by user (the old '/d/1' is now '/d/1 2': taken; \
              the old '/d/2' is now '/d/2 2': taken)"
         );
-        let many = RustyRarError::FilesLeft { error: error(), files: (1..=25).map(file).collect() };
+        let many = RustyRarError::FilesLeft {
+            error: error(),
+            files: (1..=25).map(file).collect(),
+        };
         let text = many.to_string();
-        assert!(text.contains("'/d/20'") && !text.contains("'/d/21'"), "{text}");
+        assert!(
+            text.contains("'/d/20'") && !text.contains("'/d/21'"),
+            "{text}"
+        );
         assert!(text.ends_with("; and 5 more files)"), "{text}");
     }
 

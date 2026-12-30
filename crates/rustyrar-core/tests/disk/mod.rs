@@ -25,7 +25,16 @@ impl Disk {
         fs::create_dir(&mount).unwrap();
         let run = |command: &mut Command| command.status().is_ok_and(|status| status.success());
         let made = run(Command::new("hdiutil")
-            .args(["create", "-quiet", "-size", size, "-fs", file_system, "-volname", "RRTEST"])
+            .args([
+                "create",
+                "-quiet",
+                "-size",
+                size,
+                "-fs",
+                file_system,
+                "-volname",
+                "RRTEST",
+            ])
             .arg(&image))
             && run(Command::new("hdiutil")
                 .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
@@ -43,8 +52,10 @@ impl Disk {
 
 impl Drop for Disk {
     fn drop(&mut self) {
-        let status =
-            Command::new("hdiutil").args(["detach", "-quiet", "-force"]).arg(&self.mount).status();
+        let status = Command::new("hdiutil")
+            .args(["detach", "-quiet", "-force"])
+            .arg(&self.mount)
+            .status();
         if !status.is_ok_and(|status| status.success()) {
             let message = format!("a test image is still mounted at {}", self.mount.display());
             // A second panic would abort without the first one's message.

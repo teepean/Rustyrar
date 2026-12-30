@@ -229,7 +229,11 @@ fn the_same_name_twice_asks_once() {
     let asked = Mutex::new(Vec::new());
     let ask = |p: &Path| {
         asked.lock().unwrap().push(p.to_path_buf());
-        if p.ends_with("s.txt") { ConflictChoice::Skip } else { ConflictChoice::KeepBoth }
+        if p.ends_with("s.txt") {
+            ConflictChoice::Skip
+        } else {
+            ConflictChoice::KeepBoth
+        }
     };
     let ex = fx.open(false, Some(&ask));
     put(&ex, "a.txt", "first");
@@ -241,7 +245,10 @@ fn the_same_name_twice_asks_once() {
     assert_eq!(fx.read("a 2.txt"), "second");
     assert_eq!(fx.names(), ["a 2.txt", "a.txt", "s.txt"]);
     assert_eq!(skipped(&summary), ["s.txt"]);
-    assert_eq!(*asked.lock().unwrap(), [fx.dest.join("a.txt"), fx.dest.join("s.txt")]);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [fx.dest.join("a.txt"), fx.dest.join("s.txt")]
+    );
 }
 
 #[test]
@@ -298,7 +305,10 @@ fn names_that_a_mac_does_not_tell_apart_are_kept_and_reported() {
         assert_eq!(fx.read("a 2 2.txt"), "a 2.txt");
         assert_eq!(skipped(&summary), ["a.txt", "a.TXT", "a 2.txt"]);
         let reasons: Vec<_> = summary.skipped.iter().map(|s| s.reason.as_str()).collect();
-        for (reason, now) in reasons.iter().zip(["'a 2.txt'", "'a 3.TXT'", "'a 2 2.txt'"]) {
+        for (reason, now) in reasons
+            .iter()
+            .zip(["'a 2.txt'", "'a 3.TXT'", "'a 2 2.txt'"])
+        {
             assert!(reason.contains(now), "{reason}");
         }
 
@@ -323,7 +333,10 @@ fn a_file_and_a_folder_that_a_mac_does_not_tell_apart_are_no_error() {
     put(&ex, "D/x", "inside");
     put(&ex, "d", "file");
     let summary = done(ex);
-    assert_eq!((fx.read("A"), fx.read("d 2")), ("file".to_owned(), "file".to_owned()));
+    assert_eq!(
+        (fx.read("A"), fx.read("d 2")),
+        ("file".to_owned(), "file".to_owned())
+    );
     assert_eq!(skipped(&summary), ["a/b", "d"]);
 }
 
@@ -427,10 +440,22 @@ fn unsafe_names_are_errors() {
     for bad in ["../evil", "/etc/evil", "a/../../evil", "C:\\evil", ""] {
         let meta = EntryMeta::default();
         let is_unsafe = |e| matches!(e, RustyRarError::UnsafePath { .. });
-        assert!(ex.file(bad, meta).err().is_some_and(is_unsafe), "file '{bad}'");
-        assert!(ex.dir(bad, meta).err().is_some_and(is_unsafe), "dir '{bad}'");
-        assert!(ex.symlink(bad, "t").err().is_some_and(is_unsafe), "symlink '{bad}'");
-        assert!(ex.hardlink(bad, "t").err().is_some_and(is_unsafe), "hardlink '{bad}'");
+        assert!(
+            ex.file(bad, meta).err().is_some_and(is_unsafe),
+            "file '{bad}'"
+        );
+        assert!(
+            ex.dir(bad, meta).err().is_some_and(is_unsafe),
+            "dir '{bad}'"
+        );
+        assert!(
+            ex.symlink(bad, "t").err().is_some_and(is_unsafe),
+            "symlink '{bad}'"
+        );
+        assert!(
+            ex.hardlink(bad, "t").err().is_some_and(is_unsafe),
+            "hardlink '{bad}'"
+        );
     }
     assert!(!fx.parent.join("evil").exists());
 }
@@ -443,10 +468,22 @@ fn a_drive_prefix_in_a_later_segment_is_an_error() {
     let meta = EntryMeta::default();
     for bad in ["a/C:evil.txt", "./C:/evil.txt", "a/file.txt:stream"] {
         let is_unsafe = |e| matches!(e, RustyRarError::UnsafePath { .. });
-        assert!(ex.file(bad, meta).err().is_some_and(is_unsafe), "file '{bad}'");
-        assert!(ex.dir(bad, meta).err().is_some_and(is_unsafe), "dir '{bad}'");
-        assert!(ex.symlink(bad, "t").err().is_some_and(is_unsafe), "symlink '{bad}'");
-        assert!(ex.hardlink(bad, "t").err().is_some_and(is_unsafe), "hardlink '{bad}'");
+        assert!(
+            ex.file(bad, meta).err().is_some_and(is_unsafe),
+            "file '{bad}'"
+        );
+        assert!(
+            ex.dir(bad, meta).err().is_some_and(is_unsafe),
+            "dir '{bad}'"
+        );
+        assert!(
+            ex.symlink(bad, "t").err().is_some_and(is_unsafe),
+            "symlink '{bad}'"
+        );
+        assert!(
+            ex.hardlink(bad, "t").err().is_some_and(is_unsafe),
+            "hardlink '{bad}'"
+        );
     }
     // Links are never created on Windows, so a target with a drive prefix is only reported.
     ex.symlink("s", "a/C:evil.txt").unwrap();
@@ -469,7 +506,10 @@ fn writing_reports_progress_and_stops_on_cancel() {
     fx.cancel.cancel();
     assert!(out.write_all(b"more").is_err());
     assert!(matches!(out.commit(), Err(RustyRarError::Cancelled)));
-    assert!(matches!(ex.finish(ArchiveFormat::Tar, 1), Err(RustyRarError::Cancelled)));
+    assert!(matches!(
+        ex.finish(ArchiveFormat::Tar, 1),
+        Err(RustyRarError::Cancelled)
+    ));
     assert_eq!(fx.read("a.txt"), "old");
     assert_eq!(fx.names(), ["a.txt"]);
 }
@@ -586,7 +626,10 @@ mod unix {
         ex.dir("d", meta(0o7750, 1_577_836_800)).unwrap();
         done(ex);
         assert_eq!(mode(&fx.dest.join("run")), 0o755);
-        assert_eq!(fs::metadata(fx.dest.join("run")).unwrap().mtime(), 1_577_836_800);
+        assert_eq!(
+            fs::metadata(fx.dest.join("run")).unwrap().mtime(),
+            1_577_836_800
+        );
         assert_eq!(mode(&fx.dest.join("d")), 0o750);
     }
 
@@ -645,7 +688,8 @@ mod unix {
         symlink(&deep, &dest).unwrap();
         let ex = Extractor::new(&dest, false, None, &fx.tracker, &fx.cancel).unwrap();
         ex.dir("link/closed", meta(0o600, 1_000_000_000)).unwrap();
-        ex.dir("real/closed/in", meta(0o700, 1_000_000_000)).unwrap();
+        ex.dir("real/closed/in", meta(0o700, 1_000_000_000))
+            .unwrap();
         let summary = done(ex);
         let closed = deep.join("real/closed");
         assert_eq!(mode(&closed), 0o600);
@@ -675,9 +719,15 @@ mod unix {
         ex.symlink("d/up", "../run.sh").unwrap();
         ex.symlink("dangling", "not-there").unwrap();
         put(&ex, "run.sh", "x");
-        assert!(!is_link(&fx.dest.join("d/up")), "links must wait for finish");
+        assert!(
+            !is_link(&fx.dest.join("d/up")),
+            "links must wait for finish"
+        );
         let summary = done(ex);
-        assert_eq!(fs::read_link(fx.dest.join("d/up")).unwrap(), Path::new("../run.sh"));
+        assert_eq!(
+            fs::read_link(fx.dest.join("d/up")).unwrap(),
+            Path::new("../run.sh")
+        );
         assert_eq!(fx.read("d/up"), "x");
         assert!(is_link(&fx.dest.join("dangling")));
         assert!(summary.skipped.is_empty());
@@ -847,8 +897,14 @@ mod unix {
         ex.symlink("link", "file").unwrap();
         done(ex);
         assert!(!is_link(&fx.dest.join("file")));
-        assert_eq!(fs::read_link(fx.dest.join("link")).unwrap(), Path::new("file"));
-        assert_eq!(fs::read_to_string(fx.parent.join("outside")).unwrap(), "safe");
+        assert_eq!(
+            fs::read_link(fx.dest.join("link")).unwrap(),
+            Path::new("file")
+        );
+        assert_eq!(
+            fs::read_to_string(fx.parent.join("outside")).unwrap(),
+            "safe"
+        );
         assert_eq!(mode(&fx.parent.join("outside")) & 0o600, 0o600);
     }
 
@@ -861,7 +917,10 @@ mod unix {
         let ex = fx.open(true, None);
         for name in ["d/f", "d/new/f"] {
             let res = try_put(&ex, name, "x");
-            assert!(matches!(res, Err(RustyRarError::UnsafePath { .. })), "{name}");
+            assert!(
+                matches!(res, Err(RustyRarError::UnsafePath { .. })),
+                "{name}"
+            );
         }
         assert!(ex.dir("d", meta(0o777, 0)).is_err());
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
@@ -914,7 +973,15 @@ mod unix {
         let secret = fx.parent.join("secret");
         ex.dir("dir", EntryMeta::default()).unwrap();
         ex.symlink("s", "mine").unwrap();
-        let targets = ["../secret", secret.to_str().unwrap(), "way-out", "mine", "none", "dir", "s"];
+        let targets = [
+            "../secret",
+            secret.to_str().unwrap(),
+            "way-out",
+            "mine",
+            "none",
+            "dir",
+            "s",
+        ];
         for (i, target) in targets.iter().enumerate() {
             ex.hardlink(&format!("h{i}"), target).unwrap();
         }
@@ -932,7 +999,11 @@ mod unix {
             fs::write(fx.dest.join(name), "old").unwrap();
         }
         let ask = |p: &Path| {
-            if p.ends_with("gone") { ConflictChoice::Skip } else { ConflictChoice::KeepBoth }
+            if p.ends_with("gone") {
+                ConflictChoice::Skip
+            } else {
+                ConflictChoice::KeepBoth
+            }
         };
         let ex = fx.open(false, Some(&ask));
         put(&ex, "t", "new");
@@ -945,7 +1016,10 @@ mod unix {
         assert_eq!(skipped(&summary), ["gone"]);
 
         let ex = fx.open(false, None);
-        assert!(matches!(ex.symlink("s", "t"), Err(RustyRarError::AlreadyExists(_))));
+        assert!(matches!(
+            ex.symlink("s", "t"),
+            Err(RustyRarError::AlreadyExists(_))
+        ));
     }
 
     #[cfg(target_os = "macos")]

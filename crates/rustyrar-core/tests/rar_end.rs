@@ -41,7 +41,10 @@ impl Fixture {
         };
         let result = extract_archive(&opts, 1, &ProgressTracker::noop("x"), &CancelToken::new());
         let mut names: Vec<_> = fs::read_dir(out.path())
-            .map(|dir| dir.map(|e| e.unwrap().file_name().into_string().unwrap()).collect())
+            .map(|dir| {
+                dir.map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect()
+            })
             .unwrap_or_default();
         names.sort();
         (result, names)
@@ -59,7 +62,10 @@ impl Fixture {
     #[track_caller]
     fn assert_cut(&self, archive: &Path, names: &[&str]) {
         assert_too_early(test(archive));
-        assert_eq!(list_archive(archive, None).unwrap().entries.len(), names.len());
+        assert_eq!(
+            list_archive(archive, None).unwrap().entries.len(),
+            names.len()
+        );
         let (result, extracted) = self.extract(archive, &[]);
         assert_eq!(notes(&result.unwrap()), [(name_of(archive), TOO_EARLY)]);
         assert_eq!(extracted, names);
@@ -67,7 +73,12 @@ impl Fixture {
 }
 
 fn test(archive: &Path) -> Result<TestSummary, RustyRarError> {
-    test_archive(archive, None, &ProgressTracker::noop("test"), &CancelToken::new())
+    test_archive(
+        archive,
+        None,
+        &ProgressTracker::noop("test"),
+        &CancelToken::new(),
+    )
 }
 
 fn name_of(path: &Path) -> &str {
@@ -75,7 +86,11 @@ fn name_of(path: &Path) -> &str {
 }
 
 fn notes(summary: &OperationSummary) -> Vec<(&str, &str)> {
-    summary.skipped.iter().map(|s| (s.path.as_str(), s.reason.as_str())).collect()
+    summary
+        .skipped
+        .iter()
+        .map(|s| (s.path.as_str(), s.reason.as_str()))
+        .collect()
 }
 
 #[track_caller]
@@ -90,7 +105,10 @@ fn assert_too_early<T: std::fmt::Debug>(result: Result<T, RustyRarError>) {
 fn assert_next_is_missing<T: std::fmt::Debug>(result: Result<T, RustyRarError>) {
     match result {
         Err(RustyRarError::Rar(text)) => {
-            assert_eq!(text, "cannot open the archive, or its next volume is missing");
+            assert_eq!(
+                text,
+                "cannot open the archive, or its next volume is missing"
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -128,7 +146,14 @@ fn file(name: &str) -> Vec<u8> {
 }
 
 fn whole() -> Vec<u8> {
-    [SIGNATURE, &block(&MAIN), &file("a"), &file("b"), &block(&END)].concat()
+    [
+        SIGNATURE,
+        &block(&MAIN),
+        &file("a"),
+        &file("b"),
+        &block(&END),
+    ]
+    .concat()
 }
 
 #[test]
@@ -136,15 +161,31 @@ fn whole_archives_are_fine() {
     let fx = Fixture::new();
     let plain = whole();
     fx.assert_whole(&fx.write("t.rar", &plain), &["a", "b"]);
-    fx.assert_whole(&fx.write("trailing.rar", &[&plain[..], b"and more"].concat()), &["a", "b"]);
-    fx.assert_whole(&fx.write("zeros.rar", &[&plain[..], &[0; 5000]].concat()), &["a", "b"]);
+    fx.assert_whole(
+        &fx.write("trailing.rar", &[&plain[..], b"and more"].concat()),
+        &["a", "b"],
+    );
+    fx.assert_whole(
+        &fx.write("zeros.rar", &[&plain[..], &[0; 5000]].concat()),
+        &["a", "b"],
+    );
     // A program in front, with things that look a bit like the start of an archive.
     let program = [&b"MZ Rar! Rar!\x1a\x07"[..], &[7; 100_000], b"RE~^"].concat();
-    fx.assert_whole(&fx.write("program.rar", &[&program, &plain[..]].concat()), &["a", "b"]);
+    fx.assert_whole(
+        &fx.write("program.rar", &[&program, &plain[..]].concat()),
+        &["a", "b"],
+    );
     // A comment, and a record of an unknown kind at the end.
     let comment = stored(SERVICE, "CMT", 0, b"a comment\0", b"a comment\0");
     let other = [block(&[77, 2 | 4, 5]), b"12345".to_vec()].concat();
-    let parts = [SIGNATURE, &block(&MAIN), &comment, &file("a"), &other, &block(&END)];
+    let parts = [
+        SIGNATURE,
+        &block(&MAIN),
+        &comment,
+        &file("a"),
+        &other,
+        &block(&END),
+    ];
     fx.assert_whole(&fx.write("blocks.rar", &parts.concat()), &["a"]);
 }
 
@@ -197,7 +238,10 @@ fn a_chosen_entry_that_was_cut_off_is_damage() {
     };
     let found = entry(&archive, "a").unwrap();
     assert_eq!(fs::read(&found.path).unwrap(), b"some data");
-    assert_eq!((found.skipped.len(), found.skipped[0].reason.as_str()), (1, TOO_EARLY));
+    assert_eq!(
+        (found.skipped.len(), found.skipped[0].reason.as_str()),
+        (1, TOO_EARLY)
+    );
     assert_too_early(entry(&archive, "b"));
 
     let (result, names) = fx.extract(&archive, &["a"]);
@@ -209,7 +253,10 @@ fn a_chosen_entry_that_was_cut_off_is_damage() {
 
     // In a whole archive it is just not there.
     let result = entry(&fx.write("whole.rar", &bytes), "c");
-    assert!(matches!(result, Err(RustyRarError::EntryNotFound(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(RustyRarError::EntryNotFound(_))),
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -250,7 +297,13 @@ fn volumes_with_other_names_are_followed() {
     let (main, goes_on, last) = (block(&[1, 0, 1]), block(&[5, 0, 1]), block(&END));
     let first = [SIGNATURE, &main, &file("a"), &part(16, b"some"), &goes_on].concat();
     // Nothing starts in the third one.
-    let middle = [SIGNATURE, &block(&[1, 0, 3, 1]), &part(8 | 16, b" "), &goes_on].concat();
+    let middle = [
+        SIGNATURE,
+        &block(&[1, 0, 3, 1]),
+        &part(8 | 16, b" "),
+        &goes_on,
+    ]
+    .concat();
     let third = [SIGNATURE, &block(&[1, 0, 3, 2]), &part(8, b"data")].concat();
     for names in [
         ["vol1.rar", "vol2.rar", "vol3.rar"],
@@ -282,13 +335,30 @@ fn volumes_with_other_names_are_followed() {
 #[test]
 fn archives_with_any_name_are_read() {
     let whole = whole();
-    let first = [SIGNATURE, &block(&[1, 0, 1]), &file("a"), &block(&[5, 0, 1])].concat();
+    let first = [
+        SIGNATURE,
+        &block(&[1, 0, 1]),
+        &file("a"),
+        &block(&[5, 0, 1]),
+    ]
+    .concat();
     let second = [SIGNATURE, &block(&[1, 0, 3, 1]), &file("b"), &block(&END)].concat();
-    for name in ["ä", "a\u{308}", "家", "é.rar", "🎉", ".rar\u{200D}.rar", ".001İPartiso.rar"] {
+    for name in [
+        "ä",
+        "a\u{308}",
+        "家",
+        "é.rar",
+        "🎉",
+        ".rar\u{200D}.rar",
+        ".001İPartiso.rar",
+    ] {
         let fx = Fixture::new();
         fs::create_dir(fx.0.path().join(name)).unwrap();
         fx.assert_whole(&fx.write(&format!("{name}/{name}"), &whole), &["a", "b"]);
-        fx.assert_whole(&fx.write(&format!("{name}/{name}.RAR"), &whole), &["a", "b"]);
+        fx.assert_whole(
+            &fx.write(&format!("{name}/{name}.RAR"), &whole),
+            &["a", "b"],
+        );
         // Both ways to name the volumes, opened from any of them.
         for (one, two) in [("x.part1.rar", "x.part2.rar"), ("y.rar", "y.r00")] {
             let one = fx.write(&format!("{name}/{name}{one}"), &first);
@@ -323,7 +393,13 @@ fn the_older_format_is_not_checked() {
 /// Two volumes whose names only the library puts together, with the files `vol2.rar` and `b`.
 #[cfg(unix)]
 fn oddly_named(fx: &Fixture) -> [PathBuf; 2] {
-    let first = [SIGNATURE, &block(&[1, 0, 1]), &file("vol2.rar"), &block(&[5, 0, 1])].concat();
+    let first = [
+        SIGNATURE,
+        &block(&[1, 0, 1]),
+        &file("vol2.rar"),
+        &block(&[5, 0, 1]),
+    ]
+    .concat();
     let second = [SIGNATURE, &block(&[1, 0, 3, 1]), &file("b"), &block(&END)].concat();
     [fx.write("vol1.rar", &first), fx.write("vol2.rar", &second)]
 }
@@ -351,7 +427,10 @@ fn a_volume_that_only_the_library_finds_is_not_replaced() {
     assert_eq!(fs::read(&second).unwrap(), before);
     assert!(fx.0.path().join("vol2 2.rar").is_file() && fx.0.path().join("b").is_file());
     let told = notes(&summary);
-    assert!(told.len() == 1 && told[0].0 == "vol2.rar" && told[0].1.contains("'vol2 2.rar'"), "{told:?}");
+    assert!(
+        told.len() == 1 && told[0].0 == "vol2.rar" && told[0].1.contains("'vol2 2.rar'"),
+        "{told:?}"
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -374,6 +453,10 @@ fn the_mark_of_a_volume_that_only_the_library_finds_counts() {
     assert!(summary.skipped.is_empty(), "{:?}", summary.skipped);
     for name in ["", "vol2.rar", "b"] {
         let path = summary.output_path.join(name);
-        assert_eq!(xattr::get(&path, NAME).unwrap().as_deref(), Some(&b"0083;00000000;Test;"[..]), "'{name}'");
+        assert_eq!(
+            xattr::get(&path, NAME).unwrap().as_deref(),
+            Some(&b"0083;00000000;Test;"[..]),
+            "'{name}'"
+        );
     }
 }

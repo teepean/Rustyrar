@@ -21,7 +21,9 @@ const END: u64 = 5;
 /// What a walk over the blocks of one volume has found.
 #[derive(Debug, PartialEq, Eq)]
 enum Found {
-    End { is_last: bool },
+    End {
+        is_last: bool,
+    },
     /// The file is over, and there was no end.
     Cut,
     /// Another format, encrypted headers, or something that does not follow the format.
@@ -68,7 +70,11 @@ fn find_end<R: Read + Seek>(
         let mut rest = start[..known].get(4..).unwrap_or_default();
         let is_whole = rest.iter().any(|byte| byte & 0x80 == 0);
         let Some(size) = number(&mut rest) else {
-            return Ok(if is_whole || known == 7 { Found::Unknown } else { Found::Cut });
+            return Ok(if is_whole || known == 7 {
+                Found::Unknown
+            } else {
+                Found::Cut
+            });
         };
         let first = known - rest.len();
         // With the checksum and the size, so there is always some progress.
@@ -93,7 +99,9 @@ fn find_end<R: Read + Seek>(
         match kind {
             END => {
                 let flags = number(&mut fields).unwrap_or(0);
-                return Ok(Found::End { is_last: flags & 1 == 0 });
+                return Ok(Found::End {
+                    is_last: flags & 1 == 0,
+                });
             }
             ENCRYPTION => return Ok(Found::Unknown),
             _ => {}
@@ -102,7 +110,11 @@ fn find_end<R: Read + Seek>(
         if data_size > left {
             // UnRAR takes a position that is no number for a damaged header.
             let is_number = (position + header_size).checked_add(data_size).is_some();
-            return Ok(if is_number { Found::Cut } else { Found::Unknown });
+            return Ok(if is_number {
+                Found::Cut
+            } else {
+                Found::Unknown
+            });
         }
         // Both are in the file, so they fit.
         reader.seek_relative(data_size as i64)?;
@@ -113,7 +125,9 @@ fn find_end<R: Read + Seek>(
 /// Where UnRAR finds the signature. `None` if the first one is that of another version.
 fn find_signature(reader: &mut (impl Read + Seek)) -> io::Result<Option<u64>> {
     let mut start = Vec::new();
-    reader.take(SIGNATURE.len() as u64).read_to_end(&mut start)?;
+    reader
+        .take(SIGNATURE.len() as u64)
+        .read_to_end(&mut start)?;
     if start == SIGNATURE {
         return Ok(Some(0));
     }
@@ -129,7 +143,9 @@ fn find_signature(reader: &mut (impl Read + Seek)) -> io::Result<Option<u64>> {
     };
     // After the first try, it goes on behind the bytes that it has read.
     let found = std::iter::once(0).chain(7..start.len()).find(is_start);
-    Ok(found.filter(|at| start[*at..].starts_with(SIGNATURE)).map(|at| at as u64))
+    Ok(found
+        .filter(|at| start[*at..].starts_with(SIGNATURE))
+        .map(|at| at as u64))
 }
 
 /// The start of a header: the kind of the block, and the size of the data after it.
@@ -207,7 +223,11 @@ mod tests {
             assert_eq!(find(&with_data(n)), Found::Unknown, "{n}");
         }
         // A number of more than 64 bits, one without an end, and a header without the fields.
-        for header in [&[&[2, 2][..], &[0xff; 9], &[2]].concat()[..], &[2, 2, 0x80], &[2]] {
+        for header in [
+            &[&[2, 2][..], &[0xff; 9], &[2]].concat()[..],
+            &[2, 2, 0x80],
+            &[2],
+        ] {
             assert_eq!(find(&[block(header), end.clone()].concat()), Found::Unknown);
         }
         // Headers of 0 bytes, with a size in more than 3 bytes, and with the most that is possible.
@@ -222,7 +242,10 @@ mod tests {
         assert_eq!(find(&end), LAST);
         assert_eq!(find(&block(&[5, 0, 1])), Found::End { is_last: false });
         // The headers after this one are encrypted.
-        assert_eq!(find(&[&block(&[4, 0, 0, 0])[..], &[9; 50]].concat()), Found::Unknown);
+        assert_eq!(
+            find(&[&block(&[4, 0, 0, 0])[..], &[9; 50]].concat()),
+            Found::Unknown
+        );
         let mut changed = end;
         changed[0] ^= 1;
         assert_eq!(find(&changed), Found::Unknown);
@@ -252,15 +275,27 @@ mod tests {
         }
         const DATA: u64 = 20 << 20;
         let header = block(&[&[2, 2][..], &size(DATA)].concat());
-        let bytes = [SIGNATURE, &header, &vec![1; DATA as usize], &block(&[5, 0, 0])].concat();
+        let bytes = [
+            SIGNATURE,
+            &header,
+            &vec![1; DATA as usize],
+            &block(&[5, 0, 0]),
+        ]
+        .concat();
         let len = bytes.len() as u64;
         let mut counter = Counter(Cursor::new(bytes), 0);
         let cancel = CancelToken::new();
-        assert_eq!(find_end(BufReader::new(&mut counter), len, &cancel).unwrap(), LAST);
+        assert_eq!(
+            find_end(BufReader::new(&mut counter), len, &cancel).unwrap(),
+            LAST
+        );
         assert!(counter.1 < 100_000, "{}", counter.1);
         cancel.cancel();
         counter.0.set_position(0);
         let result = find_end(BufReader::new(&mut counter), len, &cancel);
-        assert!(matches!(result, Err(RustyRarError::Cancelled)), "{result:?}");
+        assert!(
+            matches!(result, Err(RustyRarError::Cancelled)),
+            "{result:?}"
+        );
     }
 }

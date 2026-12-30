@@ -4,17 +4,17 @@
 use rustyrar_core::extract_out::ConflictHandler;
 use rustyrar_core::{
     ArchiveFormat, CancelToken, CompressionLevel, ConflictChoice, CreateOptions, ExtractOptions,
-    ExtractTarget, MIN_EVENT_GAP, OperationSummary, PreviewContent, ProgressEvent, ProgressPhase, ProgressTracker, RustyRarError,
-    SevenZAdvanced, create_archive,
-    extract_archive_with, extract_entry_to, list_archive, preview_entry, sevenz_defaults, test_archive,
+    ExtractTarget, MIN_EVENT_GAP, OperationSummary, PreviewContent, ProgressEvent, ProgressPhase,
+    ProgressTracker, RustyRarError, SevenZAdvanced, create_archive, extract_archive_with,
+    extract_entry_to, list_archive, preview_entry, sevenz_defaults, test_archive,
 };
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
@@ -44,7 +44,9 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        Self { tmp: TempDir::new().unwrap() }
+        Self {
+            tmp: TempDir::new().unwrap(),
+        }
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -60,8 +62,10 @@ impl Fixture {
         symlink("run.sh", src.join("link")).unwrap();
         for (name, mode) in [("run.sh", 0o755), ("ro", 0o555)] {
             let file = File::open(src.join(name)).unwrap();
-            file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(DATE as u64)).unwrap();
-            file.set_permissions(fs::Permissions::from_mode(mode)).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(DATE as u64))
+                .unwrap();
+            file.set_permissions(fs::Permissions::from_mode(mode))
+                .unwrap();
         }
         src
     }
@@ -140,7 +144,13 @@ impl Fixture {
         ask: Option<ConflictHandler<'_>>,
     ) -> Result<OperationSummary, RustyRarError> {
         let tracker = ProgressTracker::noop("extract");
-        extract_archive_with(&self.opts(archive, password), 4, &tracker, &CancelToken::new(), ask)
+        extract_archive_with(
+            &self.opts(archive, password),
+            4,
+            &tracker,
+            &CancelToken::new(),
+            ask,
+        )
     }
 
     fn opts(&self, archive: &Path, password: Option<&str>) -> ExtractOptions {
@@ -173,7 +183,10 @@ impl Fixture {
     }
 
     fn assert_link(&self, name: &str, target: &str) {
-        assert_eq!(fs::read_link(self.out().join(name)).unwrap(), Path::new(target));
+        assert_eq!(
+            fs::read_link(self.out().join(name)).unwrap(),
+            Path::new(target)
+        );
     }
 
     fn assert_details(&self, archive: &Path) {
@@ -239,12 +252,20 @@ fn system_extract(archive: &Path, format: ArchiveFormat, dest: &Path) {
 }
 
 fn set_date(path: &Path, date: SystemTime) {
-    File::options().write(true).open(path).unwrap().set_modified(date).unwrap();
+    File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(date)
+        .unwrap();
 }
 
 fn names_in(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
-        .map(|dir| dir.map(|e| e.unwrap().file_name().into_string().unwrap()).collect())
+        .map(|dir| {
+            dir.map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect()
+        })
         .unwrap_or_default();
     names.sort();
     names
@@ -298,23 +319,34 @@ fn wrong_zip_password_leaves_nothing() {
     let fx = Fixture::new();
     let old = fx.pack("t.zip", "/usr/bin/zip", &["-qry", "-P", "right"], &ITEMS);
     let res = fx.extract_with(&old, Some("wrong"), None);
-    assert!(matches!(res, Err(RustyRarError::InvalidPassword)), "{res:?}");
+    assert!(
+        matches!(res, Err(RustyRarError::InvalidPassword)),
+        "{res:?}"
+    );
     assert!(fx.names().is_empty());
 
     // AES, with a file that needs no password before the one that does.
     let mixed = fx.path("mixed.zip");
     let mut zip = zip::ZipWriter::new(File::create(&mixed).unwrap());
-    zip.add_directory("folder", SimpleFileOptions::default()).unwrap();
-    zip.start_file("folder/open.txt", SimpleFileOptions::default()).unwrap();
+    zip.add_directory("folder", SimpleFileOptions::default())
+        .unwrap();
+    zip.start_file("folder/open.txt", SimpleFileOptions::default())
+        .unwrap();
     zip.write_all(b"open").unwrap();
     let locked = SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, "right");
     zip.start_file("locked.txt", locked).unwrap();
     zip.write_all(b"locked").unwrap();
     zip.finish().unwrap();
     let res = fx.extract_with(&mixed, Some("wrong"), None);
-    assert!(matches!(res, Err(RustyRarError::InvalidPassword)), "{res:?}");
+    assert!(
+        matches!(res, Err(RustyRarError::InvalidPassword)),
+        "{res:?}"
+    );
     let res = fx.extract_with(&mixed, None, None);
-    assert!(matches!(res, Err(RustyRarError::PasswordRequired)), "{res:?}");
+    assert!(
+        matches!(res, Err(RustyRarError::PasswordRequired)),
+        "{res:?}"
+    );
     assert!(fx.names().is_empty());
 
     fx.extract_with(&mixed, Some("right"), None).unwrap();
@@ -342,7 +374,11 @@ fn created_archives_keep_details() {
         let archive = fx.pack_own(&name, format, &inputs, password).unwrap();
 
         let summary = fx.extract_with(&archive, password, None).unwrap();
-        assert!(summary.skipped.is_empty(), "{format:?}: {:?}", summary.skipped);
+        assert!(
+            summary.skipped.is_empty(),
+            "{format:?}: {:?}",
+            summary.skipped
+        );
         assert_eq!(fx.names(), ["link", "ro", "run.sh"], "{format:?}");
         let mut outputs = vec![fx.out()];
         // `unzip` cannot read AES.
@@ -357,7 +393,10 @@ fn created_archives_keep_details() {
             assert_eq!(meta("ro").mode() & 0o7777, 0o555, "{format:?} {dir:?}");
             assert_eq!(meta("run.sh").mtime(), DATE, "{format:?} {dir:?}");
             assert_eq!(meta("ro").mtime(), DATE, "{format:?} {dir:?}");
-            assert_eq!(fs::read_link(dir.join("link")).unwrap(), Path::new("run.sh"));
+            assert_eq!(
+                fs::read_link(dir.join("link")).unwrap(),
+                Path::new("run.sh")
+            );
             assert_eq!(fs::read_to_string(dir.join("ro/f.txt")).unwrap(), "inside");
         }
     }
@@ -370,7 +409,9 @@ fn modes_are_stored_without_special_bits() {
     fs::set_permissions(src.join("run.sh"), fs::Permissions::from_mode(0o4755)).unwrap();
     let inputs = ITEMS.map(|name| src.join(name));
 
-    let archive = fx.pack_own("t.zip", ArchiveFormat::Zip, &inputs, None).unwrap();
+    let archive = fx
+        .pack_own("t.zip", ArchiveFormat::Zip, &inputs, None)
+        .unwrap();
     let mut zip = zip::ZipArchive::new(File::open(archive).unwrap()).unwrap();
     for (name, mode) in [("run.sh", 0o100755), ("ro/", 0o040555)] {
         assert_eq!(zip.by_name(name).unwrap().unix_mode(), Some(mode), "{name}");
@@ -378,7 +419,9 @@ fn modes_are_stored_without_special_bits() {
     let link = zip.by_name("link").unwrap();
     assert_eq!(link.unix_mode().unwrap() & 0o170000, 0o120000);
 
-    let archive = fx.pack_own("t.tar", ArchiveFormat::Tar, &inputs, None).unwrap();
+    let archive = fx
+        .pack_own("t.tar", ArchiveFormat::Tar, &inputs, None)
+        .unwrap();
     let mut tar = tar::Archive::new(File::open(archive).unwrap());
     let mut found = Vec::new();
     for entry in tar.entries().unwrap() {
@@ -389,7 +432,10 @@ fn modes_are_stored_without_special_bits() {
     }
     found.sort();
     let expected = [("ro", 0o555), ("ro/f.txt", 0o644), ("run.sh", 0o755)];
-    assert_eq!(found, expected.map(|(name, mode)| (PathBuf::from(name), mode)));
+    assert_eq!(
+        found,
+        expected.map(|(name, mode)| (PathBuf::from(name), mode))
+    );
 }
 
 #[test]
@@ -397,14 +443,21 @@ fn folder_link_is_stored_as_a_link() {
     for (format, password) in DETAIL_FORMATS
         .map(|format| (format, None))
         .into_iter()
-        .chain([(ArchiveFormat::Zip, Some("pw")), (ArchiveFormat::SevenZ, Some("pw"))])
+        .chain([
+            (ArchiveFormat::Zip, Some("pw")),
+            (ArchiveFormat::SevenZ, Some("pw")),
+        ])
     {
         let fx = Fixture::new();
         let src = fx.path("src");
         fs::create_dir_all(src.join("real")).unwrap();
         // Compressed data before the links.
         fs::write(src.join("real/f.txt"), "text ".repeat(10_000)).unwrap();
-        for (name, target) in [("d", "real"), ("gone", "nowhere"), ("outside", "../../secret")] {
+        for (name, target) in [
+            ("d", "real"),
+            ("gone", "nowhere"),
+            ("outside", "../../secret"),
+        ] {
             symlink(target, src.join(name)).unwrap();
         }
         fs::create_dir(fx.path("secret")).unwrap();
@@ -421,8 +474,14 @@ fn folder_link_is_stored_as_a_link() {
                 assert_eq!(names, ["d"], "{format:?}");
                 continue;
             }
-            let expected =
-                ["src", "src/d", "src/gone", "src/outside", "src/real", "src/real/f.txt"];
+            let expected = [
+                "src",
+                "src/d",
+                "src/gone",
+                "src/outside",
+                "src/real",
+                "src/real/f.txt",
+            ];
             assert_eq!(names, expected, "{format:?}");
 
             let summary = fx.extract_with(&archive, password, None).unwrap();
@@ -432,8 +491,8 @@ fn folder_link_is_stored_as_a_link() {
             // Apple's `unzip` refuses a link that leads outside, so ZIP is read directly.
             if format == ArchiveFormat::Zip {
                 let mut zip = zip::ZipArchive::new(File::open(&archive).unwrap()).unwrap();
-                let options = zip::read::ZipReadOptions::new()
-                    .password(password.map(str::as_bytes));
+                let options =
+                    zip::read::ZipReadOptions::new().password(password.map(str::as_bytes));
                 let mut entry = zip.by_name_with_options("src/outside", options).unwrap();
                 assert_eq!(entry.unix_mode().unwrap() & 0o170000, 0o120000);
                 let mut target = String::new();
@@ -477,10 +536,19 @@ fn ds_store_is_left_out() {
         let inputs = [src.clone(), picked.clone()];
         let archive = fx.pack_own(&name, format, &inputs, None).unwrap();
         let listing = list_archive(&archive, None).unwrap();
-        let mut names: Vec<_> =
-            listing.entries.iter().map(|e| e.path.trim_end_matches('/')).collect();
+        let mut names: Vec<_> = listing
+            .entries
+            .iter()
+            .map(|e| e.path.trim_end_matches('/'))
+            .collect();
         names.sort();
-        let expected = [".DS_Store", "src", "src/sub", "src/sub/.DS_Store.d", "src/sub/a"];
+        let expected = [
+            ".DS_Store",
+            "src",
+            "src/sub",
+            "src/sub/.DS_Store.d",
+            "src/sub/a",
+        ];
         assert_eq!(names, expected, "{format:?}");
     }
 }
@@ -532,7 +600,11 @@ const LARGE: u64 = 17 * 1024 * 1024;
 
 /// A file that is large enough to be changed while it is read.
 fn first_len(format: ArchiveFormat) -> u64 {
-    if format == ArchiveFormat::Zip { LARGE } else { 8 * 1024 * 1024 }
+    if format == ArchiveFormat::Zip {
+        LARGE
+    } else {
+        8 * 1024 * 1024
+    }
 }
 
 struct Created {
@@ -544,7 +616,11 @@ struct Created {
 impl Created {
     /// The job failed, and left the old archive and no other file behind.
     fn failure(&self) -> String {
-        let message = self.result.as_ref().expect_err("success was reported").to_string();
+        let message = self
+            .result
+            .as_ref()
+            .expect_err("success was reported")
+            .to_string();
         assert_eq!(fs::read(&self.output).unwrap(), b"old");
         assert_eq!(names_in(&self.fx.path("dest")).len(), 1);
         message
@@ -560,8 +636,14 @@ fn create_while(
 ) -> Created {
     let fx = Fixture::new();
     let a = fx.path("a.bin");
-    File::create(&a).unwrap().set_len(first_len(format)).unwrap();
-    set_date(&a, SystemTime::UNIX_EPOCH + Duration::from_secs(DATE as u64));
+    File::create(&a)
+        .unwrap()
+        .set_len(first_len(format))
+        .unwrap();
+    set_date(
+        &a,
+        SystemTime::UNIX_EPOCH + Duration::from_secs(DATE as u64),
+    );
     let b = fx.path("b.bin");
     let mut inputs = vec![a.clone()];
     if let Some(len) = b_len {
@@ -577,7 +659,10 @@ fn create_while(
         opts.threads = 1;
     }
     let result = create_archive(&opts, &tracker, &CancelToken::new());
-    assert!(at.load(Ordering::SeqCst) > 0, "{format:?}: nothing was done to the files");
+    assert!(
+        at.load(Ordering::SeqCst) > 0,
+        "{format:?}: nothing was done to the files"
+    );
     Created { fx, output, result }
 }
 
@@ -595,7 +680,12 @@ fn a_file_that_disappears_is_named() {
 fn a_file_that_shrinks_while_it_is_read_is_named() {
     for format in CREATE_FORMATS {
         let job = create_while(format, None, |a, _| {
-            File::options().write(true).open(a).unwrap().set_len(10).unwrap();
+            File::options()
+                .write(true)
+                .open(a)
+                .unwrap()
+                .set_len(10)
+                .unwrap();
         });
         let message = job.failure();
         assert!(message.contains("a.bin"), "{format:?}: {message}");
@@ -611,11 +701,17 @@ fn a_file_that_changes_while_it_is_read_is_reported() {
     };
     let touch = |a: &Path| set_date(a, SystemTime::now());
     for format in CREATE_FORMATS {
-        for (act, what) in [(grow as fn(&Path), "grown"), (touch as fn(&Path), "touched")] {
+        for (act, what) in [
+            (grow as fn(&Path), "grown"),
+            (touch as fn(&Path), "touched"),
+        ] {
             let job = create_while(format, None, move |a, _| act(a));
             let summary = job.result.as_ref().unwrap();
-            let reported: Vec<_> =
-                summary.skipped.iter().map(|s| (s.path.as_str(), s.reason.as_str())).collect();
+            let reported: Vec<_> = summary
+                .skipped
+                .iter()
+                .map(|s| (s.path.as_str(), s.reason.as_str()))
+                .collect();
             let expected = [("a.bin", "changed while it was being read")];
             assert_eq!(reported, expected, "{format:?} {what}");
             job.fx.extract(&job.output).unwrap();
@@ -629,13 +725,26 @@ fn a_file_that_changes_while_it_is_read_is_reported() {
 #[test]
 fn a_file_gets_the_date_that_it_has_when_it_is_read() {
     let new = SystemTime::UNIX_EPOCH + Duration::from_secs(DATE as u64 + 1000);
-    for format in [ArchiveFormat::Zip, ArchiveFormat::SevenZ, ArchiveFormat::Tar, ArchiveFormat::TarGz, ArchiveFormat::TarZst] {
+    for format in [
+        ArchiveFormat::Zip,
+        ArchiveFormat::SevenZ,
+        ArchiveFormat::Tar,
+        ArchiveFormat::TarGz,
+        ArchiveFormat::TarZst,
+    ] {
         let job = create_while(format, Some(LARGE), move |_, b| set_date(b, new));
         let summary = job.result.as_ref().unwrap();
         job.fx.extract(&job.output).unwrap();
-        let date = fs::metadata(job.fx.out().join("b.bin")).unwrap().modified().unwrap();
+        let date = fs::metadata(job.fx.out().join("b.bin"))
+            .unwrap()
+            .modified()
+            .unwrap();
         assert_eq!(date, new, "{format:?}");
-        assert!(summary.skipped.is_empty(), "{format:?}: {:?}", summary.skipped);
+        assert!(
+            summary.skipped.is_empty(),
+            "{format:?}: {:?}",
+            summary.skipped
+        );
     }
 
     // In a 7Z the dates of a whole block are needed before its first file is read.
@@ -648,16 +757,29 @@ fn a_file_gets_the_date_that_it_has_when_it_is_read() {
     let archive = fx.path("t.7z");
     let mut opts = create_opts(&archive, ArchiveFormat::SevenZ, &[a, b.clone()], None);
     let settings = sevenz_defaults(CompressionLevel::Normal, 2 * LARGE);
-    opts.advanced = Some(SevenZAdvanced { solid_block_size: 4 * LARGE, ..settings });
+    opts.advanced = Some(SevenZAdvanced {
+        solid_block_size: 4 * LARGE,
+        ..settings
+    });
     let (tracker, _) = act_mid_entry(move || set_date(&b, new));
     let summary = create_archive(&opts, &tracker, &CancelToken::new()).unwrap();
     assert_eq!(summary.skipped.len(), 1, "{:?}", summary.skipped);
     assert_eq!(summary.skipped[0].path, "b.bin");
-    assert!(summary.skipped[0].reason.contains("old date"), "{:?}", summary.skipped);
+    assert!(
+        summary.skipped[0].reason.contains("old date"),
+        "{:?}",
+        summary.skipped
+    );
 }
 
 fn make_pipe(path: &Path) {
-    assert!(Command::new("/usr/bin/mkfifo").arg(path).status().unwrap().success());
+    assert!(
+        Command::new("/usr/bin/mkfifo")
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
 }
 
 /// Fails instead of hanging for ever if a pipe is read.
@@ -665,22 +787,31 @@ fn create_in_time(opts: CreateOptions) -> Result<OperationSummary, RustyRarError
     let (send, receive) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let tracker = ProgressTracker::noop("create");
-        send.send(create_archive(&opts, &tracker, &CancelToken::new())).ok();
+        send.send(create_archive(&opts, &tracker, &CancelToken::new()))
+            .ok();
     });
-    receive.recv_timeout(Duration::from_secs(20)).expect("creation hangs")
+    receive
+        .recv_timeout(Duration::from_secs(20))
+        .expect("creation hangs")
 }
 
 fn reports(summary: &OperationSummary) -> Vec<(&str, &str)> {
-    let mut all: Vec<_> =
-        summary.skipped.iter().map(|s| (s.path.as_str(), s.reason.as_str())).collect();
+    let mut all: Vec<_> = summary
+        .skipped
+        .iter()
+        .map(|s| (s.path.as_str(), s.reason.as_str()))
+        .collect();
     all.sort();
     all
 }
 
 fn listed(archive: &Path) -> Vec<String> {
     let listing = list_archive(archive, None).unwrap();
-    let mut names: Vec<_> =
-        listing.entries.iter().map(|e| e.path.trim_end_matches('/').to_owned()).collect();
+    let mut names: Vec<_> = listing
+        .entries
+        .iter()
+        .map(|e| e.path.trim_end_matches('/').to_owned())
+        .collect();
     names.sort();
     names
 }
@@ -712,8 +843,13 @@ fn a_pipe_as_the_only_input_is_an_error() {
         make_pipe(&fx.path("pipe"));
         let output = fx.path("t");
         let opts = create_opts(&output, format, &[fx.path("pipe")], None);
-        let message = create_in_time(opts).expect_err(&format!("{format:?}")).to_string();
-        assert!(message.contains("pipe' is not a regular file"), "{format:?}: {message}");
+        let message = create_in_time(opts)
+            .expect_err(&format!("{format:?}"))
+            .to_string();
+        assert!(
+            message.contains("pipe' is not a regular file"),
+            "{format:?}: {message}"
+        );
         assert!(!output.exists(), "{format:?}");
     }
 }
@@ -727,10 +863,16 @@ fn an_archive_of_nothing_is_an_error() {
         let output = fx.write("t", b"old");
         let opts = create_opts(&output, format, &[fx.path("one"), fx.path("two")], None);
         let res = create_in_time(opts);
-        assert!(matches!(res, Err(RustyRarError::InvalidInput(_))), "{format:?}: {res:?}");
+        assert!(
+            matches!(res, Err(RustyRarError::InvalidInput(_))),
+            "{format:?}: {res:?}"
+        );
         if !matches!(format, ArchiveFormat::Gz | ArchiveFormat::Zst) {
             let message = res.unwrap_err().to_string();
-            assert!(message.contains("nothing to store: 'one'"), "{format:?}: {message}");
+            assert!(
+                message.contains("nothing to store: 'one'"),
+                "{format:?}: {message}"
+            );
         }
         assert_eq!(fs::read(&output).unwrap(), b"old", "{format:?}");
     }
@@ -747,9 +889,14 @@ fn a_file_swapped_for_a_pipe_is_named() {
             });
             send.send(job).ok();
         });
-        let job = receive.recv_timeout(Duration::from_secs(60)).expect("creation hangs");
+        let job = receive
+            .recv_timeout(Duration::from_secs(60))
+            .expect("creation hangs");
         let message = job.failure();
-        assert!(message.contains("b.bin' is not a regular file"), "{format:?}: {message}");
+        assert!(
+            message.contains("b.bin' is not a regular file"),
+            "{format:?}: {message}"
+        );
     }
 }
 
@@ -771,13 +918,22 @@ fn inputs_with_one_name_are_an_error() {
             let res = fx.pack_own("t", format, &inputs, None);
             let message = res.expect_err(&format!("{format:?}")).to_string();
             for input in inputs {
-                assert!(message.contains(input.to_str().unwrap()), "{format:?}: {message}");
+                assert!(
+                    message.contains(input.to_str().unwrap()),
+                    "{format:?}: {message}"
+                );
             }
             assert!(!fx.path("t").exists(), "{format:?}");
         }
         // The same file twice is one entry.
-        let inputs = [fx.path("p/n.txt"), fx.path("q/../p/n.txt"), fx.path("p/./n.txt")];
-        let archive = fx.pack_own(output.to_str().unwrap(), format, &inputs, None).unwrap();
+        let inputs = [
+            fx.path("p/n.txt"),
+            fx.path("q/../p/n.txt"),
+            fx.path("p/./n.txt"),
+        ];
+        let archive = fx
+            .pack_own(output.to_str().unwrap(), format, &inputs, None)
+            .unwrap();
         assert_eq!(listed(&archive), ["n.txt"], "{format:?}");
     }
 }
@@ -798,15 +954,25 @@ fn a_backslash_in_a_name_is_replaced_and_reported() {
         let tracker = ProgressTracker::noop("create");
         let opts = create_opts(&output, format, &inputs, None);
         let summary = create_archive(&opts, &tracker, &CancelToken::new()).unwrap();
-        let expected = [("c/a\\b", "stored as \"c/a_b\""), ("x\\y", "stored as \"x_y\"")];
+        let expected = [
+            ("c/a\\b", "stored as \"c/a_b\""),
+            ("x\\y", "stored as \"x_y\""),
+        ];
         assert_eq!(reports(&summary), expected, "{format:?}");
-        assert_eq!(listed(&output), ["c", "c/a", "c/a/b", "c/a_b", "x_y"], "{format:?}");
+        assert_eq!(
+            listed(&output),
+            ["c", "c/a", "c/a/b", "c/a_b", "x_y"],
+            "{format:?}"
+        );
 
         // The new name is taken.
         fx.write("c/a_b", b"four");
         let res = fx.pack_own("u", format, &[fx.path("c")], None);
         let message = res.expect_err(&format!("{format:?}")).to_string();
-        assert!(message.contains("c/a\\b") && message.contains("c/a_b"), "{message}");
+        assert!(
+            message.contains("c/a\\b") && message.contains("c/a_b"),
+            "{message}"
+        );
         assert!(!fx.path("u").exists(), "{format:?}");
     }
 }
@@ -835,7 +1001,10 @@ fn progress_reaches_all_files_also_with_links() {
 fn link_targets_are_stored_as_they_are() {
     let long = format!("{}end/", "a//./".repeat(40));
     let targets = ["a//b/./c/", "./x", long.as_str()];
-    for format in DETAIL_FORMATS.into_iter().filter(|format| system_reads(*format)) {
+    for format in DETAIL_FORMATS
+        .into_iter()
+        .filter(|format| system_reads(*format))
+    {
         let fx = Fixture::new();
         fs::create_dir(fx.path("src")).unwrap();
         // Also a name that needs the long form, together with a long target.
@@ -844,7 +1013,9 @@ fn link_targets_are_stored_as_they_are() {
             symlink(target, fx.path("src").join(name)).unwrap();
         }
         let output = format!("t.{}", format.extension());
-        let archive = fx.pack_own(&output, format, &[fx.path("src")], None).unwrap();
+        let archive = fx
+            .pack_own(&output, format, &[fx.path("src")], None)
+            .unwrap();
         let dest = fx.path("system");
         system_extract(&archive, format, &dest);
         for (name, target) in names.iter().zip(targets) {
@@ -883,9 +1054,17 @@ fn dates_that_do_not_fit_are_clamped() {
         let archive = fx.pack_own(&name, format, &inputs, None).unwrap();
         fx.extract(&archive).unwrap();
         let date = |name: &str| fs::metadata(fx.out().join(name)).unwrap().mtime();
-        let first = if format == ArchiveFormat::SevenZ { -10 * year as i64 } else { 0 };
+        let first = if format == ArchiveFormat::SevenZ {
+            -10 * year as i64
+        } else {
+            0
+        };
         assert_eq!(date("early"), first, "{format:?}");
-        let last = if format == ArchiveFormat::Zip { i64::from(u32::MAX) } else { 230 * year as i64 };
+        let last = if format == ArchiveFormat::Zip {
+            i64::from(u32::MAX)
+        } else {
+            230 * year as i64
+        };
         assert_eq!(date("late"), last, "{format:?}");
         assert_eq!(date("odd"), DATE + 1, "{format:?}");
         if format == ArchiveFormat::Zip {
@@ -948,17 +1127,22 @@ fn the_handler_is_asked_in_every_format() {
         fs::write(fx.out().join("a.txt"), "old").unwrap();
 
         // `overwrite` is on, but the handler decides.
-        let summary = fx.extract_with(&archive, None, Some(&|_| ConflictChoice::Skip)).unwrap();
+        let summary = fx
+            .extract_with(&archive, None, Some(&|_| ConflictChoice::Skip))
+            .unwrap();
         assert_eq!(skipped(&summary), ["a.txt"], "{format:?}");
         assert_eq!(summary.files_processed, 0, "{format:?}");
         assert_eq!(fx.read("a.txt"), "old", "{format:?}");
 
-        let summary = fx.extract_with(&archive, None, Some(&|_| ConflictChoice::KeepBoth)).unwrap();
+        let summary = fx
+            .extract_with(&archive, None, Some(&|_| ConflictChoice::KeepBoth))
+            .unwrap();
         assert!(summary.skipped.is_empty(), "{format:?}");
         assert_eq!(fx.read("a 2.txt"), "new", "{format:?}");
         assert_eq!(fx.read("a.txt"), "old", "{format:?}");
 
-        fx.extract_with(&archive, None, Some(&|_| ConflictChoice::Replace)).unwrap();
+        fx.extract_with(&archive, None, Some(&|_| ConflictChoice::Replace))
+            .unwrap();
         assert_eq!(fx.read("a.txt"), "new", "{format:?}");
         assert_eq!(fx.names(), ["a 2.txt", "a.txt"], "{format:?}");
     }
@@ -990,10 +1174,17 @@ fn a_damaged_entry_is_never_put_in_place() {
         fs::write(&archive, bytes).unwrap();
         let res = fx.extract_with(&archive, password, None);
         assert!(res.is_err(), "{format:?} {password:?}");
-        assert!(fx.names().is_empty(), "{format:?} {password:?}: {:?}", fx.names());
+        assert!(
+            fx.names().is_empty(),
+            "{format:?} {password:?}: {:?}",
+            fx.names()
+        );
         let tracker = ProgressTracker::noop("test");
         let res = test_archive(&archive, password, &tracker, &CancelToken::new());
-        assert!(res.is_err(), "{format:?} {password:?}: the test found nothing");
+        assert!(
+            res.is_err(),
+            "{format:?} {password:?}: the test found nothing"
+        );
     }
 }
 
@@ -1036,14 +1227,23 @@ fn assert_password_comes_first(archive: &Path, wrong: usize) {
     for password in std::iter::once(None).chain(passwords) {
         for handler in [None, Some(&ask as ConflictHandler<'_>)] {
             let context = format!("{} {password:?} {}", archive.display(), handler.is_some());
-            let error = fx.extract_with(archive, password.as_deref(), handler).unwrap_err();
+            let error = fx
+                .extract_with(archive, password.as_deref(), handler)
+                .unwrap_err();
             for name in ["a", "b"] {
-                assert_eq!(fx.read(name), "my newer notes", "{context}: {name}, {error:?}");
+                assert_eq!(
+                    fx.read(name),
+                    "my newer notes",
+                    "{context}: {name}, {error:?}"
+                );
             }
             assert_eq!(fx.names(), ["a", "b"], "{context}");
             assert_eq!(asked.load(Ordering::Relaxed), 0, "{context}: asked");
             match password {
-                None => assert!(matches!(error, RustyRarError::PasswordRequired), "{error:?}"),
+                None => assert!(
+                    matches!(error, RustyRarError::PasswordRequired),
+                    "{error:?}"
+                ),
                 _ => assert!(matches!(error, RustyRarError::InvalidPassword), "{error:?}"),
             }
         }
@@ -1059,7 +1259,9 @@ fn assert_password_comes_first(archive: &Path, wrong: usize) {
 fn a_password_error_comes_before_any_change() {
     let fx = Fixture::new();
     let inputs = [fx.write("a", b""), fx.write("b", b"some data")];
-    let zip = fx.pack_own("own.zip", ArchiveFormat::Zip, &inputs, Some("right")).unwrap();
+    let zip = fx
+        .pack_own("own.zip", ArchiveFormat::Zip, &inputs, Some("right"))
+        .unwrap();
     assert_password_comes_first(&zip, 3);
 
     // An entry that needs no password, before the one that does.
@@ -1080,8 +1282,14 @@ fn a_wrong_password_that_the_old_zip_encryption_accepts_changes_nothing() {
     let fx = Fixture::new();
     fx.write("a", b"open");
     fx.write("b", b"some data");
-    for args in [&["-q", "t.zip", "a"][..], &["-q", "-P", "right", "t.zip", "b"]] {
-        let tool = Command::new("/usr/bin/zip").args(args).current_dir(fx.tmp.path()).status();
+    for args in [
+        &["-q", "t.zip", "a"][..],
+        &["-q", "-P", "right", "t.zip", "b"],
+    ] {
+        let tool = Command::new("/usr/bin/zip")
+            .args(args)
+            .current_dir(fx.tmp.path())
+            .status();
         assert!(tool.unwrap().success());
     }
     assert_password_comes_first(&fx.path("t.zip"), 2000);
@@ -1093,7 +1301,10 @@ type Check = fn(&RustyRarError) -> bool;
 fn assert_test(archive: &Path, password: &str, expected: Check) {
     let tracker = ProgressTracker::noop("test");
     let tested = test_archive(archive, Some(password), &tracker, &CancelToken::new());
-    assert!(tested.as_ref().is_err_and(expected), "{password}: {tested:?}");
+    assert!(
+        tested.as_ref().is_err_and(expected),
+        "{password}: {tested:?}"
+    );
 }
 
 /// Everything that asks for `entry` alone has to tell the same, and so has what asks for all.
@@ -1111,7 +1322,14 @@ fn assert_alone(archive: &Path, entry: &str, password: &str, alone: Check) {
     assert!(shown.as_ref().is_err_and(alone), "{password}: {shown:?}");
     let out = TempDir::new().unwrap();
     let cancel = CancelToken::new();
-    let one = extract_entry_to(archive, entry, Some(password), out.path(), &tracker, &cancel);
+    let one = extract_entry_to(
+        archive,
+        entry,
+        Some(password),
+        out.path(),
+        &tracker,
+        &cancel,
+    );
     assert!(one.as_ref().is_err_and(alone), "{password}: {one:?}");
     assert_extract(archive, entry, password, true, alone);
 }
@@ -1124,13 +1342,20 @@ fn assert_extract(archive: &Path, entry: &str, password: &str, alone: bool, expe
         archive_path: archive.to_owned(),
         target: ExtractTarget::Custom(out.path().to_owned()),
         password: Some(password.to_owned()),
-        selected_entries: if alone { vec![entry.to_owned()] } else { Vec::new() },
+        selected_entries: if alone {
+            vec![entry.to_owned()]
+        } else {
+            Vec::new()
+        },
         overwrite: false,
         name_encoding: Default::default(),
     };
     let tracker = ProgressTracker::noop("extract");
     let extracted = extract_archive_with(&opts, 1, &tracker, &CancelToken::new(), None);
-    assert!(extracted.as_ref().is_err_and(expected), "{password}: {extracted:?}");
+    assert!(
+        extracted.as_ref().is_err_and(expected),
+        "{password}: {extracted:?}"
+    );
     assert!(!out.path().join(entry).exists(), "{password}");
 }
 
@@ -1141,13 +1366,21 @@ fn assert_error(archive: &Path, entry: &str, password: &str, expected: Check) {
 
 /// Damage that can also be another password.
 fn is_refused(error: &RustyRarError) -> bool {
-    is_damage(error) && error.to_string().contains("damaged, or has another password")
+    is_damage(error)
+        && error
+            .to_string()
+            .contains("damaged, or has another password")
 }
 
 /// A ZIP with the old encryption. The files hold `LOCKED`, and the password of `b` is "other".
 fn old_zip(fx: &Fixture, archive: &str, names: [&str; 2], password_of_a: &str) -> PathBuf {
     for name in names {
-        add_to_old_zip(fx, archive, name, if name == "a" { password_of_a } else { "other" });
+        add_to_old_zip(
+            fx,
+            archive,
+            name,
+            if name == "a" { password_of_a } else { "other" },
+        );
     }
     fx.path(archive)
 }
@@ -1156,7 +1389,10 @@ fn old_zip(fx: &Fixture, archive: &str, names: [&str; 2], password_of_a: &str) -
 fn add_to_old_zip(fx: &Fixture, archive: &str, name: &str, password: &str) {
     fx.write(name, LOCKED);
     let args = ["-q", "-P", password, archive, name];
-    let tool = Command::new("/usr/bin/zip").args(args).current_dir(fx.tmp.path()).status();
+    let tool = Command::new("/usr/bin/zip")
+        .args(args)
+        .current_dir(fx.tmp.path())
+        .status();
     assert!(tool.unwrap().success());
 }
 
@@ -1180,10 +1416,16 @@ fn two_passwords(fx: &Fixture) -> Vec<PathBuf> {
 
         let old = names.map(|name| match name {
             "a" => Rar4File::locked("a"),
-            _ => Rar4File { stored: &OTHER_RAR4, ..Rar4File::locked("b") },
+            _ => Rar4File {
+                stored: &OTHER_RAR4,
+                ..Rar4File::locked("b")
+            },
         });
         archives.push(fx.write(&format!("{order}-old.rar"), &rar4(0, &old, 0)));
-        let new = names.map(|name| RarEntry { other: name == "b", ..RarEntry::locked(name) });
+        let new = names.map(|name| RarEntry {
+            other: name == "b",
+            ..RarEntry::locked(name)
+        });
         archives.push(fx.write(&format!("{order}-new.rar"), &rar5(&new)));
 
         let path = fx.path(&format!("{order}.7z"));
@@ -1225,9 +1467,24 @@ fn an_entry_with_another_password_can_be_asked_for_alone() {
 #[test]
 fn an_entry_of_a_solid_rar_can_be_asked_for_alone() {
     let fx = Fixture::new();
-    let old = [Rar4File::locked("a"), Rar4File { stored: &OTHER_RAR4, ..Rar4File::locked("b") }];
-    let new = [RarEntry::locked("a"), RarEntry { other: true, ..RarEntry::locked("b") }];
-    for (name, bytes) in [("old.rar", rar4(8, &old, 0)), ("new.rar", rar5_with(4, &new))] {
+    let old = [
+        Rar4File::locked("a"),
+        Rar4File {
+            stored: &OTHER_RAR4,
+            ..Rar4File::locked("b")
+        },
+    ];
+    let new = [
+        RarEntry::locked("a"),
+        RarEntry {
+            other: true,
+            ..RarEntry::locked("b")
+        },
+    ];
+    for (name, bytes) in [
+        ("old.rar", rar4(8, &old, 0)),
+        ("new.rar", rar5_with(4, &new)),
+    ] {
         let archive = fx.write(name, &bytes);
         assert_errors(&archive, "b", "right", is_wrong_password, is_refused);
     }
@@ -1289,7 +1546,10 @@ fn many_with_two_passwords(fx: &Fixture, kind: &str, others: usize, right_first:
                 .iter()
                 .map(|(name, password)| match *password {
                     "right" => Rar4File::locked(name),
-                    _ => Rar4File { stored: &OTHER_RAR4, ..Rar4File::locked(name) },
+                    _ => Rar4File {
+                        stored: &OTHER_RAR4,
+                        ..Rar4File::locked(name)
+                    },
                 })
                 .collect();
             fx.write(&archive, &rar4(0, &files, 0));
@@ -1341,18 +1601,27 @@ fn many_zip_entries_with_another_password_are_no_wrong_password() {
                 for password in ["right", "other"] {
                     assert_test(&archive, password, is_refused);
                     let (result, names) = extract_some(&archive, password, &[]);
-                    assert!(result.as_ref().is_err_and(is_refused), "{context}: {result:?}");
+                    assert!(
+                        result.as_ref().is_err_and(is_refused),
+                        "{context}: {result:?}"
+                    );
                     assert!(names.is_empty(), "{context} {password}: {names:?}");
                 }
                 assert_test(&archive, "neither", is_wrong_password);
                 let (result, names) = extract_some(&archive, "neither", &[]);
-                assert!(result.as_ref().is_err_and(is_wrong_password), "{context}: {result:?}");
+                assert!(
+                    result.as_ref().is_err_and(is_wrong_password),
+                    "{context}: {result:?}"
+                );
                 assert!(names.is_empty(), "{context}: {names:?}");
 
                 // Only the entries that were asked for count.
                 let selected: Vec<String> = (0..others).map(|i| format!("o{i:02}")).collect();
                 let (result, names) = extract_some(&archive, "right", &selected);
-                assert!(result.as_ref().is_err_and(is_wrong_password), "{context}: {result:?}");
+                assert!(
+                    result.as_ref().is_err_and(is_wrong_password),
+                    "{context}: {result:?}"
+                );
                 assert!(names.is_empty(), "{context}: {names:?}");
                 let (result, names) = extract_some(&archive, "other", &selected);
                 assert!(result.is_ok(), "{context}: {result:?}");
@@ -1372,9 +1641,16 @@ fn a_few_entries_with_another_password_are_no_wrong_password() {
             let archive = many_with_two_passwords(&fx, kind, 7, right_first);
             assert_test(&archive, "right", is_refused);
             let (result, _) = extract_some(&archive, "right", &[]);
-            assert!(result.as_ref().is_err_and(is_refused), "{}: {result:?}", archive.display());
+            assert!(
+                result.as_ref().is_err_and(is_refused),
+                "{}: {result:?}",
+                archive.display()
+            );
             let (result, names) = extract_some(&archive, "neither", &[]);
-            assert!(result.as_ref().is_err_and(is_wrong_password), "{kind}: {result:?}");
+            assert!(
+                result.as_ref().is_err_and(is_wrong_password),
+                "{kind}: {result:?}"
+            );
             assert!(names.is_empty(), "{kind}: {names:?}");
         }
     }
@@ -1400,14 +1676,20 @@ fn a_rar_with_two_passwords_never_depends_on_chance() {
         let archive = many_with_two_passwords(&fx, kind, 30, true);
         for i in 0..150 {
             let (result, is_replaced) = run(&archive);
-            assert!(result.as_ref().is_err_and(is_refused), "{kind}, run {i}: {result:?}");
+            assert!(
+                result.as_ref().is_err_and(is_refused),
+                "{kind}, run {i}: {result:?}"
+            );
             assert!(is_replaced, "{kind}, run {i}");
         }
         // The first ones refuse it, and after a few of them it is taken for a wrong password.
         let archive = many_with_two_passwords(&fx, kind, 30, false);
         for i in 0..150 {
             let (result, is_replaced) = run(&archive);
-            assert!(result.as_ref().is_err_and(is_wrong_password), "{kind}, run {i}: {result:?}");
+            assert!(
+                result.as_ref().is_err_and(is_wrong_password),
+                "{kind}, run {i}: {result:?}"
+            );
             assert!(!is_replaced, "{kind}, run {i}");
         }
     }
@@ -1438,9 +1720,16 @@ fn damage_in_a_7z_with_encrypted_names_is_damage() {
             let context = path.display();
             assert_test(&path, "right", is_refused);
             let (result, _) = extract_some(&path, "right", &[]);
-            assert!(result.as_ref().is_err_and(is_refused), "{context}: {result:?}");
+            assert!(
+                result.as_ref().is_err_and(is_refused),
+                "{context}: {result:?}"
+            );
             // Alone, only the names can prove the password.
-            let alone: Check = if encrypt_names { is_refused } else { is_wrong_password };
+            let alone: Check = if encrypt_names {
+                is_refused
+            } else {
+                is_wrong_password
+            };
             assert_alone(&path, damaged, "right", alone);
             assert_error(&path, damaged, "wrong", is_wrong_password);
         }
@@ -1469,7 +1758,10 @@ fn damage_in_an_open_entry_of_a_zip_is_damage() {
             add_to_old_zip(&fx, "false.zip", "b", "right");
         }
         let mut bytes = fs::read(&path).unwrap();
-        let at = bytes.windows(12).position(|w| w == b"open content").unwrap();
+        let at = bytes
+            .windows(12)
+            .position(|w| w == b"open content")
+            .unwrap();
         bytes[at] ^= 1;
         let archive = fx.write("damaged.zip", &bytes);
         for password in ["right", "wrong"] {
@@ -1500,7 +1792,10 @@ fn aes_zip_check(password: &str, salt: &[u8]) -> [u8; 2] {
     let mut block = last;
     for _ in 1..1000 {
         last = hmac_sha1(password.as_bytes(), &[&last]);
-        block.iter_mut().zip(last).for_each(|(byte, last)| *byte ^= last);
+        block
+            .iter_mut()
+            .zip(last)
+            .for_each(|(byte, last)| *byte ^= last);
     }
     [block[4], block[5]]
 }
@@ -1535,7 +1830,11 @@ fn aes_zip(count: usize) -> Vec<u8> {
 fn accept_by_chance(bytes: &mut [u8], name: &str, password: &str) {
     let salt = zip_data_start(bytes, name);
     let check = aes_zip_check("right", &bytes[salt..salt + 16]);
-    assert_eq!(bytes[salt + 16..salt + 18], check, "the entry is not as expected");
+    assert_eq!(
+        bytes[salt + 16..salt + 18],
+        check,
+        "the entry is not as expected"
+    );
     let check = aes_zip_check(password, &bytes[salt..salt + 16]);
     bytes[salt + 16..salt + 18].copy_from_slice(&check);
 }
@@ -1558,17 +1857,26 @@ fn a_wrong_password_that_an_aes_entry_accepts_is_still_wrong() {
         for (kind, bytes) in [("lucky", &lucky), ("damaged", &damaged)] {
             let archive = fx.write(&format!("{kind}-{place}.zip"), bytes);
             let mut zip = zip::ZipArchive::new(File::open(&archive).unwrap()).unwrap();
-            assert!(zip.by_index_decrypt(place, b"wrong").is_ok(), "{kind} {place}");
+            assert!(
+                zip.by_index_decrypt(place, b"wrong").is_ok(),
+                "{kind} {place}"
+            );
             assert!(zip.by_index_decrypt((place + 1) % COUNT, b"wrong").is_err());
 
             assert_test(&archive, "wrong", is_wrong_password);
             let (result, names) = extract_some(&archive, "wrong", &[]);
-            assert!(result.as_ref().is_err_and(is_wrong_password), "{kind} {place}: {result:?}");
+            assert!(
+                result.as_ref().is_err_and(is_wrong_password),
+                "{kind} {place}: {result:?}"
+            );
             assert!(names.is_empty(), "{kind} {place}: {names:?}");
             // With one other entry that refuses it, too.
             let selected = [name.clone(), format!("f{:02}", (place + 1) % COUNT)];
             let (result, names) = extract_some(&archive, "wrong", &selected);
-            assert!(result.as_ref().is_err_and(is_wrong_password), "{kind} {place}: {result:?}");
+            assert!(
+                result.as_ref().is_err_and(is_wrong_password),
+                "{kind} {place}: {result:?}"
+            );
             assert!(names.is_empty(), "{kind} {place}: {names:?}");
             // Alone, nothing tells it from damage. `rustyrar.h` names this limit.
             assert_alone(&archive, &name, "wrong", is_damage);
@@ -1587,7 +1895,10 @@ fn a_wrong_password_that_an_aes_entry_accepts_is_still_wrong() {
 
     // The entry that was really damaged is read first, as it is the smallest. Nothing is written.
     let mut zip = zip::ZipWriter::new(File::create(fx.path("small.zip")).unwrap());
-    for (name, content) in [("large", &b"some ordinary content"[..]), ("small", b"little")] {
+    for (name, content) in [
+        ("large", &b"some ordinary content"[..]),
+        ("small", b"little"),
+    ] {
         let options = SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored)
             .with_aes_encryption(zip::AesMode::Aes256, "right");
@@ -1634,7 +1945,10 @@ fn no_wrong_password_for_an_ordinary_zip_looks_like_damage() {
                         }
                         assert_test(archive, &password, is_wrong_password);
                         let (result, names) = extract_some(archive, &password, &[]);
-                        assert!(result.as_ref().is_err_and(is_wrong_password), "{i}: {result:?}");
+                        assert!(
+                            result.as_ref().is_err_and(is_wrong_password),
+                            "{i}: {result:?}"
+                        );
                         assert!(names.is_empty(), "{i}: {names:?}");
                     }
                 }
@@ -1659,9 +1973,21 @@ fn the_password_phase_of_a_zip_starts_before_its_entries_are_opened() {
     // The cancel is noticed between two entries. If all were open by then, and the phase was only for
     // what comes after, the answer would be that they all refuse the password.
     let result = extract_archive_with(&opts, 1, &tracker, &cancel, None);
-    assert!(matches!(result, Err(RustyRarError::Cancelled)), "{result:?}");
-    let result = extract_archive_with(&opts, 1, &ProgressTracker::noop("x"), &CancelToken::new(), None);
-    assert!(matches!(result, Err(RustyRarError::InvalidPassword)), "{result:?}");
+    assert!(
+        matches!(result, Err(RustyRarError::Cancelled)),
+        "{result:?}"
+    );
+    let result = extract_archive_with(
+        &opts,
+        1,
+        &ProgressTracker::noop("x"),
+        &CancelToken::new(),
+        None,
+    );
+    assert!(
+        matches!(result, Err(RustyRarError::InvalidPassword)),
+        "{result:?}"
+    );
 }
 
 /// With AES the password was checked on its own, so a wrong checksum is damage.
@@ -1678,7 +2004,11 @@ fn damage_in_an_aes_entry_is_damage() {
     zip.finish().unwrap();
     let mut bytes = fs::read(&path).unwrap();
     let index = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
-    let code = bytes[..index].windows(4).rposition(|w| w == b"PK\x07\x08").unwrap_or(index) - 10;
+    let code = bytes[..index]
+        .windows(4)
+        .rposition(|w| w == b"PK\x07\x08")
+        .unwrap_or(index)
+        - 10;
     bytes[code - 1] ^= 1;
     let archive = fx.write("damaged.zip", &bytes);
     assert_error(&archive, "a", "right", is_damage);
@@ -1699,12 +2029,20 @@ fn a_wrong_password_for_an_older_rar_is_no_damage() {
     let fx = Fixture::new();
     let broken = |file| Rar4File { crc: 1, ..file };
     for flags in [0, SOLID] {
-        let files = [Rar4File::open("a", b"open"), Rar4File::locked("b"), Rar4File::locked("c")];
+        let files = [
+            Rar4File::open("a", b"open"),
+            Rar4File::locked("b"),
+            Rar4File::locked("c"),
+        ];
         let archive = fx.write("t.rar", &rar4(flags, &files, 0));
         assert_error(&archive, "b", "wrong", is_wrong_password);
         assert_error(&archive, "c", "wrong", is_wrong_password);
         let tracker = ProgressTracker::noop("test");
-        assert!(test_archive(&archive, Some("right"), &tracker, &CancelToken::new()).unwrap().ok);
+        assert!(
+            test_archive(&archive, Some("right"), &tracker, &CancelToken::new())
+                .unwrap()
+                .ok
+        );
 
         // An entry that needs no password says nothing about it.
         let files = [broken(Rar4File::open("a", b"open")), Rar4File::locked("b")];
@@ -1715,7 +2053,11 @@ fn a_wrong_password_for_an_older_rar_is_no_damage() {
         // `extract_entry_to`.
         assert_alone(&archive, "a", "wrong", is_damage);
         // The password is checked first. In a solid archive that reads `a` too.
-        let whole = if flags == SOLID { is_damage } else { is_wrong_password };
+        let whole = if flags == SOLID {
+            is_damage
+        } else {
+            is_wrong_password
+        };
         assert_extract(&archive, "a", "wrong", false, whole);
 
         // `b` shows that the password is right.
@@ -1741,7 +2083,10 @@ fn a_wrong_password_for_the_old_zip_encryption_is_no_damage() {
     fx.write("b", b"other data");
     // Stored, so that the content can be changed below.
     let args = ["-q", "-0", "-P", "right", "t.zip", "a", "b"];
-    let tool = Command::new("/usr/bin/zip").args(args).current_dir(fx.tmp.path()).status();
+    let tool = Command::new("/usr/bin/zip")
+        .args(args)
+        .current_dir(fx.tmp.path())
+        .status();
     assert!(tool.unwrap().success());
     let archive = fx.path("t.zip");
     for i in 0..2000 {
@@ -1750,7 +2095,10 @@ fn a_wrong_password_for_the_old_zip_encryption_is_no_damage() {
     // The last byte of the content of `b`, before its data descriptor and the index.
     let mut bytes = fs::read(&archive).unwrap();
     let at = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
-    let descriptor = bytes[..at].windows(4).rposition(|w| w == b"PK\x07\x08").unwrap();
+    let descriptor = bytes[..at]
+        .windows(4)
+        .rposition(|w| w == b"PK\x07\x08")
+        .unwrap();
     let mut content = bytes.clone();
     content[descriptor - 1] ^= 1;
     let archive = fx.write("damaged.zip", &content);
@@ -1758,7 +2106,10 @@ fn a_wrong_password_for_the_old_zip_encryption_is_no_damage() {
     // The byte that checks the password of an entry, just before its content. The other entry shows
     // that the password is right.
     let descriptor_a = bytes.windows(4).position(|w| w == b"PK\x07\x08").unwrap();
-    let checks = [("a", descriptor_a - b"some data".len()), ("b", descriptor - b"other data".len())];
+    let checks = [
+        ("a", descriptor_a - b"some data".len()),
+        ("b", descriptor - b"other data".len()),
+    ];
     for (name, content) in checks {
         let mut bytes = bytes.clone();
         bytes[content - 1] ^= 1;
@@ -1785,10 +2136,16 @@ fn a_preview_reads_only_so_much_to_check_the_password() {
     file.set_len(33 << 20).unwrap();
     let small = fx.write("small.txt", b"some data");
     for with_small in [false, true] {
-        let inputs = if with_small { vec![large.clone(), small.clone()] } else { vec![large.clone()] };
+        let inputs = if with_small {
+            vec![large.clone(), small.clone()]
+        } else {
+            vec![large.clone()]
+        };
         let zip = fx.path(&format!("{with_small}.zip"));
         let mut tool = Command::new("/usr/bin/zip");
-        tool.args(["-q", "-0", "-j", "-P", "right"]).arg(&zip).args(&inputs);
+        tool.args(["-q", "-0", "-j", "-P", "right"])
+            .arg(&zip)
+            .args(&inputs);
         assert!(tool.status().unwrap().success());
         let sevenz = fx.path(&format!("{with_small}.7z"));
         let mut opts = create_opts(&sevenz, ArchiveFormat::SevenZ, &inputs, Some("right"));
@@ -1818,7 +2175,10 @@ fn a_preview_of_a_large_stored_file_checks_the_password() {
     let text = "some text\n".repeat(60_000);
     let inputs = [fx.write("a.txt", text.as_bytes())];
     let args = ["-q", "-0", "-P", "right", "t.zip", "a.txt"];
-    let tool = Command::new("/usr/bin/zip").args(args).current_dir(fx.tmp.path()).status();
+    let tool = Command::new("/usr/bin/zip")
+        .args(args)
+        .current_dir(fx.tmp.path())
+        .status();
     assert!(tool.unwrap().success());
     let sevenz = fx.path("t.7z");
     let mut opts = create_opts(&sevenz, ArchiveFormat::SevenZ, &inputs, Some("right"));
@@ -1831,10 +2191,19 @@ fn a_preview_of_a_large_stored_file_checks_the_password() {
     for (archive, passwords) in [(fx.path("t.zip"), 1500), (sevenz, 5)] {
         for i in 0..passwords {
             let shown = preview_entry(&archive, "a.txt", Some(&format!("wrong {i}")));
-            assert!(shown.as_ref().is_err_and(is_wrong_password), "{i}: {archive:?}");
+            assert!(
+                shown.as_ref().is_err_and(is_wrong_password),
+                "{i}: {archive:?}"
+            );
         }
         let shown = preview_entry(&archive, "a.txt", Some("right")).unwrap();
-        assert!(matches!(shown, PreviewContent::Text { truncated: true, .. }));
+        assert!(matches!(
+            shown,
+            PreviewContent::Text {
+                truncated: true,
+                ..
+            }
+        ));
     }
 }
 
@@ -1860,7 +2229,12 @@ fn a_wrong_password_for_a_7z_with_readable_names_is_no_damage() {
 fn a_7z_password_error_comes_before_any_change() {
     let fx = Fixture::new();
     // Without 4 bytes to check, a checksum would match by chance for one wrong password in 256.
-    for (a, b) in [("", "some data"), ("", "tiny"), ("four", "five"), ("some data", "x")] {
+    for (a, b) in [
+        ("", "some data"),
+        ("", "tiny"),
+        ("four", "five"),
+        ("some data", "x"),
+    ] {
         let inputs = [fx.write("a", a.as_bytes()), fx.write("b", b.as_bytes())];
         for (level, encrypt_names) in [
             (CompressionLevel::Store, false),
@@ -1884,10 +2258,14 @@ fn a_7z_password_error_comes_before_any_change() {
     let mut writer = sevenz_rust2::ArchiveWriter::create(&mixed).unwrap();
     writer.set_encrypt_header(false);
     let entry = sevenz_rust2::ArchiveEntry::new_file;
-    writer.push_archive_entry(entry("a"), Some(&b"open"[..])).unwrap();
+    writer
+        .push_archive_entry(entry("a"), Some(&b"open"[..]))
+        .unwrap();
     let aes = sevenz_rust2::encoder_options::AesEncoderOptions::new("right".into());
     writer.set_content_methods(vec![aes.into(), sevenz_rust2::EncoderMethod::LZMA2.into()]);
-    writer.push_archive_entry(entry("b"), Some(&b"locked"[..])).unwrap();
+    writer
+        .push_archive_entry(entry("b"), Some(&b"locked"[..]))
+        .unwrap();
     writer.finish().unwrap();
     assert_password_comes_first(&mixed, 3);
 }
@@ -1902,13 +2280,18 @@ fn the_last_zip_entry_of_a_name_wins() {
     // The first of each pair is much larger, so in parallel it would finish last.
     let big = "first ".repeat(200_000);
     for i in 0..20 {
-        for (name, text) in [(format!("{i}.txt"), big.as_str()), (format!("./{i}.txt"), "last")] {
+        for (name, text) in [
+            (format!("{i}.txt"), big.as_str()),
+            (format!("./{i}.txt"), "last"),
+        ] {
             zip.start_file(name, SimpleFileOptions::default()).unwrap();
             zip.write_all(text.as_bytes()).unwrap();
         }
     }
-    zip.start_file("link", SimpleFileOptions::default()).unwrap();
-    zip.add_symlink("./link", "0.txt", SimpleFileOptions::default()).unwrap();
+    zip.start_file("link", SimpleFileOptions::default())
+        .unwrap();
+    zip.add_symlink("./link", "0.txt", SimpleFileOptions::default())
+        .unwrap();
     zip.finish().unwrap();
     fx.extract(&archive).unwrap();
     for i in 0..20 {
@@ -1925,11 +2308,17 @@ fn a_zip_date_without_the_extra_field_is_local_time() {
     let archive = fx.path("t.zip");
     let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
     let date = zip::DateTime::from_date_and_time(2020, 7, 1, 12, 30, 10).unwrap();
-    zip.start_file("a", SimpleFileOptions::default().last_modified_time(date)).unwrap();
+    zip.start_file("a", SimpleFileOptions::default().last_modified_time(date))
+        .unwrap();
     zip.finish().unwrap();
     fx.extract(&archive).unwrap();
-    let expected = chrono::Local.with_ymd_and_hms(2020, 7, 1, 12, 30, 10).unwrap();
-    assert_eq!(fs::metadata(fx.out().join("a")).unwrap().mtime(), expected.timestamp());
+    let expected = chrono::Local
+        .with_ymd_and_hms(2020, 7, 1, 12, 30, 10)
+        .unwrap();
+    assert_eq!(
+        fs::metadata(fx.out().join("a")).unwrap().mtime(),
+        expected.timestamp()
+    );
 }
 
 #[test]
@@ -1937,7 +2326,8 @@ fn a_zip_made_on_windows_gives_no_mode() {
     let fx = Fixture::new();
     let archive = fx.path("t.zip");
     let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
-    zip.start_file("a", SimpleFileOptions::default().system(zip::System::Dos)).unwrap();
+    zip.start_file("a", SimpleFileOptions::default().system(zip::System::Dos))
+        .unwrap();
     zip.finish().unwrap();
     fx.extract(&archive).unwrap();
     fs::write(fx.out().join("normal"), "").unwrap();
@@ -1951,7 +2341,8 @@ fn unsafe_zip_links_are_skipped_and_reported() {
     let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
     let options = SimpleFileOptions::default();
     zip.add_symlink("out", "../secret", options).unwrap();
-    zip.add_symlink("long", "x".repeat(100_000), options).unwrap();
+    zip.add_symlink("long", "x".repeat(100_000), options)
+        .unwrap();
     zip.start_file("a", options).unwrap();
     zip.finish().unwrap();
     let mut reported = Vec::new();
@@ -2029,7 +2420,10 @@ fn every_member_of_a_gz_is_read() {
     let zeros = vec![0u8; 20_000];
     for padding in [&[][..], &[0], &zeros] {
         let fx = Fixture::new();
-        let archive = fx.write("a.txt.gz", &[&gz(b"one "), &gz(b""), &gz(b"two"), padding].concat());
+        let archive = fx.write(
+            "a.txt.gz",
+            &[&gz(b"one "), &gz(b""), &gz(b"two"), padding].concat(),
+        );
         fx.extract(&archive).unwrap();
         assert_eq!(fx.read("a.txt"), "one two");
         let tracker = ProgressTracker::noop("test");
@@ -2084,7 +2478,11 @@ fn extra_data_after_a_gz_is_ignored_and_reported() {
                 "extra data after the end of the archive was ignored"
             );
             let tracker = ProgressTracker::noop("test");
-            assert!(test_archive(archive, None, &tracker, &CancelToken::new()).unwrap().ok);
+            assert!(
+                test_archive(archive, None, &tracker, &CancelToken::new())
+                    .unwrap()
+                    .ok
+            );
             assert_eq!(list_archive(archive, None).unwrap().entry_count, 1);
             let preview = format!("{:?}", preview_entry(archive, "a.txt", None).unwrap());
             assert!(preview.contains("content"), "{preview}");
@@ -2116,7 +2514,11 @@ fn special_tar_entries_are_reported_and_metadata_is_not() {
     let archive = fx.path("t.tar");
     let mut tar = tar::Builder::new(File::create(&archive).unwrap());
     for (kind, name, data) in [
-        (tar::EntryType::XGlobalHeader, "pax_global_header", &b"15 comment=abc\n"[..]),
+        (
+            tar::EntryType::XGlobalHeader,
+            "pax_global_header",
+            &b"15 comment=abc\n"[..],
+        ),
         (tar::EntryType::Char, "char", b""),
         (tar::EntryType::Block, "block", b""),
         (tar::EntryType::Fifo, "pipe", b""),
@@ -2182,11 +2584,17 @@ impl<'a> RarEntry<'a> {
     }
 
     fn locked(name: &'a str) -> Self {
-        Self { locked: true, ..Self::file(name, LOCKED) }
+        Self {
+            locked: true,
+            ..Self::file(name, LOCKED)
+        }
     }
 
     fn redirect(name: &'a str, kind: u64, target: &'a str) -> Self {
-        Self { redirect: Some((kind, target)), ..Self::file(name, b"") }
+        Self {
+            redirect: Some((kind, target)),
+            ..Self::file(name, b"")
+        }
     }
 }
 
@@ -2222,7 +2630,14 @@ fn rar5_volume(main: &[u8], entries: &[RarEntry<'_>], end_flags: u8) -> Vec<u8> 
         let mut extra = Vec::new();
         if let Some((kind, target)) = e.redirect {
             let len = vint(target.len() as u64);
-            let record = [vec![5], vint(kind), vec![0], len, target.as_bytes().to_vec()].concat();
+            let record = [
+                vec![5],
+                vint(kind),
+                vec![0],
+                len,
+                target.as_bytes().to_vec(),
+            ]
+            .concat();
             extra.extend([vint(record.len() as u64), record].concat());
         }
         if e.locked {
@@ -2285,26 +2700,47 @@ struct Rar4File<'a> {
 impl<'a> Rar4File<'a> {
     fn open(name: &'a str, data: &'a [u8]) -> Self {
         let crc = crc32fast::hash(data);
-        Self { name, flags: 0, stored: data, size: data.len(), crc, mode: 0o100755 }
+        Self {
+            name,
+            flags: 0,
+            stored: data,
+            size: data.len(),
+            crc,
+            mode: 0o100755,
+        }
     }
 
     /// Holds `LOCKED`.
     fn locked(name: &'a str) -> Self {
         // Encrypted, with a salt.
-        Self { flags: 0x0404, stored: &LOCKED_RAR4, ..Self::open(name, LOCKED) }
+        Self {
+            flags: 0x0404,
+            stored: &LOCKED_RAR4,
+            ..Self::open(name, LOCKED)
+        }
     }
 
     fn locked_empty(name: &'a str) -> Self {
-        Self { flags: 0x0404, ..Self::open(name, b"") }
+        Self {
+            flags: 0x0404,
+            ..Self::open(name, b"")
+        }
     }
 
     /// The library does not look at the content of a link in test mode.
     fn locked_link(name: &'a str) -> Self {
-        Self { mode: 0o120777, ..Self::locked(name) }
+        Self {
+            mode: 0o120777,
+            ..Self::locked(name)
+        }
     }
 
     fn locked_folder(name: &'a str) -> Self {
-        Self { flags: 0x04e4, mode: 0o040755, ..Self::open(name, b"") }
+        Self {
+            flags: 0x04e4,
+            mode: 0o040755,
+            ..Self::open(name, b"")
+        }
     }
 }
 
@@ -2316,13 +2752,16 @@ const LOCKED_RAR4: [u8; 16] = 0x585dd11ba74d5bb2edd158e03a22d0a1u128.to_be_bytes
 /// 2^5 rounds.
 const LOCKED_RAR5: [u8; 16] = 0x5d1eb5418c472f31e7755afee905d473u128.to_be_bytes();
 /// Tells whether the password is right, with a checksum.
-const RAR5_CHECK: [u8; 12] = [0x66, 0xd0, 0x41, 0x46, 2, 0x34, 0xc8, 0x8c, 0xb9, 0x54, 0x97, 0x5b];
+const RAR5_CHECK: [u8; 12] = [
+    0x66, 0xd0, 0x41, 0x46, 2, 0x34, 0xc8, 0x8c, 0xb9, 0x54, 0x97, 0x5b,
+];
 
 /// The same three with the password "other".
 const OTHER_RAR4: [u8; 16] = 0xcda1eb65c91fa9b8c6c98b5efd534b56u128.to_be_bytes();
 const OTHER_RAR5: [u8; 16] = 0x41aa14b4e1b987d7b6fe6120d7d8bb91u128.to_be_bytes();
-const OTHER_CHECK: [u8; 12] =
-    [0x2e, 0xc4, 0x0b, 0x4a, 0x2e, 0x72, 0x6b, 0xe2, 0x79, 0xe1, 0x79, 0xb4];
+const OTHER_CHECK: [u8; 12] = [
+    0x2e, 0xc4, 0x0b, 0x4a, 0x2e, 0x72, 0x6b, 0xe2, 0x79, 0xe1, 0x79, 0xb4,
+];
 
 /// The files `a` and `b` with `LOCKED`, in the older format with encrypted headers.
 const LOCKED_HEADERS: &[u8] = b"\
@@ -2342,10 +2781,19 @@ fn rar4(flags: u16, files: &[Rar4File<'_>], end_flags: u16) -> Vec<u8> {
         let crc = crc32fast::hash(&body) as u16;
         [crc.to_le_bytes().to_vec(), body].concat()
     };
-    let main = [&[0x73][..], &flags.to_le_bytes(), &[13, 0, 0, 0, 0, 0, 0, 0]].concat();
+    let main = [
+        &[0x73][..],
+        &flags.to_le_bytes(),
+        &[13, 0, 0, 0, 0, 0, 0, 0],
+    ]
+    .concat();
     let mut out = [b"Rar!\x1a\x07\x00".to_vec(), block(main)].concat();
     for file in files {
-        let salt: &[u8] = if file.flags & 0x0400 != 0 { &[1, 2, 3, 4, 5, 6, 7, 8] } else { &[] };
+        let salt: &[u8] = if file.flags & 0x0400 != 0 {
+            &[1, 2, 3, 4, 5, 6, 7, 8]
+        } else {
+            &[]
+        };
         let header = [
             &[0x74][..],
             &(0x8000 | file.flags).to_le_bytes(),
@@ -2365,13 +2813,18 @@ fn rar4(flags: u16, files: &[Rar4File<'_>], end_flags: u16) -> Vec<u8> {
         out.extend(block(header));
         out.extend(file.stored);
     }
-    out.extend(block([&[0x7b][..], &(0x4000 | end_flags).to_le_bytes(), &[7, 0]].concat()));
+    out.extend(block(
+        [&[0x7b][..], &(0x4000 | end_flags).to_le_bytes(), &[7, 0]].concat(),
+    ));
     out
 }
 
 /// One symbolic link: in the older format the target is the content of the entry.
 fn rar4_symlink(name: &str, target: &str) -> Vec<u8> {
-    let link = Rar4File { mode: 0o120777, ..Rar4File::open(name, target.as_bytes()) };
+    let link = Rar4File {
+        mode: 0o120777,
+        ..Rar4File::open(name, target.as_bytes())
+    };
     rar4(0, &[link], 0)
 }
 
@@ -2387,7 +2840,10 @@ fn a_rar_password_error_comes_before_any_change() {
     assert_password_comes_first(&fx.write("both.rar", &rar4(0, &both, 0)), 2);
     let new = rar5(&[
         RarEntry::file("a", b"open"),
-        RarEntry { locked: true, ..RarEntry::file("b", LOCKED) },
+        RarEntry {
+            locked: true,
+            ..RarEntry::file("b", LOCKED)
+        },
     ]);
     assert_password_comes_first(&fx.write("new.rar", &new), 2);
 
@@ -2398,9 +2854,16 @@ fn a_rar_password_error_comes_before_any_change() {
         crc: crc32fast::hash(b"op"),
         ..Rar4File::open("a", b"open")
     };
-    let end = Rar4File { flags: 1, stored: b"en", ..Rar4File::open("a", b"open") };
+    let end = Rar4File {
+        flags: 1,
+        stored: b"en",
+        ..Rar4File::open("a", b"open")
+    };
     let first = fx.write("v.part1.rar", &rar4(0x0111, &[start], 1));
-    fx.write("v.part2.rar", &rar4(0x0011, &[end, Rar4File::locked("b")], 0));
+    fx.write(
+        "v.part2.rar",
+        &rar4(0x0011, &[end, Rar4File::locked("b")], 0),
+    );
     assert_password_comes_first(&first, 2);
 
     // An archive that was cut into pieces.
@@ -2423,7 +2886,10 @@ fn a_rar_password_is_only_needed_for_wanted_entries() {
     opts.archive_path = fx.write("solid.rar", &rar4(8, &files(), 0));
     fs::write(fx.out().join("a"), "my newer notes").unwrap();
     let res = extract_archive_with(&opts, 1, &tracker, &CancelToken::new(), None);
-    assert!(matches!(res, Err(RustyRarError::PasswordRequired)), "{res:?}");
+    assert!(
+        matches!(res, Err(RustyRarError::PasswordRequired)),
+        "{res:?}"
+    );
     assert_eq!(fx.read("a"), "my newer notes");
 }
 
@@ -2442,11 +2908,18 @@ fn a_rar_entry_that_verifies_nothing_does_not_prove_the_password() {
             let mixed = [first, Rar4File::open("a", b"open"), Rar4File::locked("b")];
             archives.push((format!("{name}{solid}.rar"), rar4(solid, &mixed, 0)));
         }
-        let all = [Rar4File::locked_link("0"), Rar4File::locked_empty("a"), Rar4File::locked("b")];
+        let all = [
+            Rar4File::locked_link("0"),
+            Rar4File::locked_empty("a"),
+            Rar4File::locked("b"),
+        ];
         archives.push((format!("all{solid}.rar"), rar4(solid, &all, 0)));
     }
     for solid in [0, 4] {
-        let first = RarEntry { checks: false, ..RarEntry::locked("0") };
+        let first = RarEntry {
+            checks: false,
+            ..RarEntry::locked("0")
+        };
         let mixed = [first, RarEntry::file("a", b"open"), RarEntry::locked("b")];
         archives.push((format!("no-checksum{solid}.rar"), rar5_with(solid, &mixed)));
     }
@@ -2461,7 +2934,11 @@ fn a_rar_entry_that_only_claims_content_does_not_prove_the_password() {
     let fx = Fixture::new();
     // The library ignores the name in front of the last `/` if it has only dots, and then it does
     // not unpack the entry, or it unpacks it in a solid archive without a check.
-    let no_data = Rar4File { stored: b"", crc: 0, ..Rar4File::locked("0") };
+    let no_data = Rar4File {
+        stored: b"",
+        crc: 0,
+        ..Rar4File::locked("0")
+    };
     for (case, first) in [
         ("no data", no_data),
         ("dots", Rar4File::locked(".../")),
@@ -2476,7 +2953,11 @@ fn a_rar_entry_that_only_claims_content_does_not_prove_the_password() {
 
     // A name that is cut off before its last `/`.
     let long = ".../".repeat(300);
-    let files = [Rar4File::locked(&long), Rar4File::open("a", b"open"), Rar4File::locked("b")];
+    let files = [
+        Rar4File::locked(&long),
+        Rar4File::open("a", b"open"),
+        Rar4File::locked("b"),
+    ];
     let mut opts = fx.opts(&fx.write("long.rar", &rar4(8, &files, 0)), Some("wrong"));
     opts.selected_entries = vec!["a".to_owned(), "b".to_owned()];
     let tracker = ProgressTracker::noop("extract");
@@ -2484,7 +2965,10 @@ fn a_rar_entry_that_only_claims_content_does_not_prove_the_password() {
     fs::create_dir(fx.out()).unwrap();
     fs::write(fx.out().join("a"), "my newer notes").unwrap();
     let res = extract_archive_with(&opts, 1, &tracker, &CancelToken::new(), Some(&ask));
-    assert!(matches!(res, Err(RustyRarError::InvalidPassword)), "{res:?}");
+    assert!(
+        matches!(res, Err(RustyRarError::InvalidPassword)),
+        "{res:?}"
+    );
 }
 
 /// RAR 5 can tell for each entry whether the password is right, also without content.
@@ -2496,11 +2980,24 @@ fn a_rar_5_entry_without_content_can_check_the_password() {
             ("symlink", RarEntry::redirect("z", 1, "a")),
             ("hardlink", RarEntry::redirect("z", 4, "a")),
             ("copy", RarEntry::redirect("z", 5, "a")),
-            ("folder", RarEntry { attr: 0o040755, ..RarEntry::file("z", b"") }),
+            (
+                "folder",
+                RarEntry {
+                    attr: 0o040755,
+                    ..RarEntry::file("z", b"")
+                },
+            ),
             ("empty", RarEntry::file("z", b"")),
         ] {
-            let locked = RarEntry { locked: true, ..entry };
-            let files = [RarEntry::file("a", b"open"), RarEntry::file("b", b"open"), locked];
+            let locked = RarEntry {
+                locked: true,
+                ..entry
+            };
+            let files = [
+                RarEntry::file("a", b"open"),
+                RarEntry::file("b", b"open"),
+                locked,
+            ];
             let archive = fx.write(&format!("{name}{solid}.rar"), &rar5_with(solid, &files));
             assert_password_comes_first(&archive, 1);
         }
@@ -2518,12 +3015,18 @@ fn a_rar_with_only_empty_encrypted_entries_needs_a_password() {
         ] {
             let fx = Fixture::new();
             let is_link = locked.mode == 0o120777;
-            let archive = fx.write("t.rar", &rar4(solid, &[Rar4File::open("a", b"open"), locked], 0));
+            let archive = fx.write(
+                "t.rar",
+                &rar4(solid, &[Rar4File::open("a", b"open"), locked], 0),
+            );
             fs::create_dir(fx.out()).unwrap();
             fs::write(fx.out().join("a"), "my newer notes").unwrap();
             let ask = |_: &Path| ConflictChoice::Replace;
             let res = fx.extract_with(&archive, None, Some(&ask));
-            assert!(matches!(res, Err(RustyRarError::PasswordRequired)), "{res:?}");
+            assert!(
+                matches!(res, Err(RustyRarError::PasswordRequired)),
+                "{res:?}"
+            );
             assert_eq!(fx.read("a"), "my newer notes");
             assert_eq!(fx.names(), ["a"]);
             fx.extract_with(&archive, Some("any"), Some(&ask)).unwrap();
@@ -2536,17 +3039,32 @@ fn a_rar_with_only_empty_encrypted_entries_needs_a_password() {
 /// With a wrong password the content would be noise, and nothing would show it.
 #[test]
 fn a_rar_that_cannot_show_a_wrong_password_changes_nothing() {
-    let without = RarEntry { checks: false, ..RarEntry::locked("b") };
-    let with = RarEntry { silent: true, ..RarEntry::locked("b") };
+    let without = RarEntry {
+        checks: false,
+        ..RarEntry::locked("b")
+    };
+    let with = RarEntry {
+        silent: true,
+        ..RarEntry::locked("b")
+    };
     let open = RarEntry::file("a", b"open");
     // For an entry in several volumes the library needs a checksum in the first and last part. It
     // also takes the next entry for the rest if that does not say that it is one.
     let split = |solid: u8, first: RarEntry<'_>, last: RarEntry<'_>, flag: u8| {
         let first = RarEntry { split: 16, ..first };
-        let last = RarEntry { split: flag, ..last };
+        let last = RarEntry {
+            split: flag,
+            ..last
+        };
         vec![
-            ("t.part1.rar", rar5_volume(&[1, 0, 1 | solid], &[open, first], 1)),
-            ("t.part2.rar", rar5_volume(&[1, 0, 1 | 2 | solid, 1], &[last], 0)),
+            (
+                "t.part1.rar",
+                rar5_volume(&[1, 0, 1 | solid], &[open, first], 1),
+            ),
+            (
+                "t.part2.rar",
+                rar5_volume(&[1, 0, 1 | 2 | solid, 1], &[last], 0),
+            ),
         ]
     };
     let mut cases = Vec::new();
@@ -2570,7 +3088,10 @@ fn a_rar_that_cannot_show_a_wrong_password_changes_nothing() {
         for password in [None, Some("wrong"), Some("right")] {
             let error = fx.extract_with(&archive, password, Some(&ask)).unwrap_err();
             match password {
-                None => assert!(matches!(error, RustyRarError::PasswordRequired), "{error:?}"),
+                None => assert!(
+                    matches!(error, RustyRarError::PasswordRequired),
+                    "{error:?}"
+                ),
                 _ => {
                     let error = error.to_string();
                     assert!(error.contains("cannot be checked"), "case {case}: {error}");
@@ -2590,11 +3111,20 @@ fn a_wrong_password_for_encrypted_rar_headers_is_named() {
     // end of the archive. That happens for about one wrong password in 100.
     for password in [Some("wrong"), Some("probe 6")] {
         let res = list_archive(&archive, password);
-        assert!(matches!(res, Err(RustyRarError::InvalidPassword)), "{res:?}");
+        assert!(
+            matches!(res, Err(RustyRarError::InvalidPassword)),
+            "{res:?}"
+        );
         let res = preview_entry(&archive, "a", password);
-        assert!(matches!(res, Err(RustyRarError::InvalidPassword)), "{res:?}");
+        assert!(
+            matches!(res, Err(RustyRarError::InvalidPassword)),
+            "{res:?}"
+        );
         let res = fx.extract_with(&archive, password, None);
-        assert!(matches!(res, Err(RustyRarError::InvalidPassword)), "{res:?}");
+        assert!(
+            matches!(res, Err(RustyRarError::InvalidPassword)),
+            "{res:?}"
+        );
     }
 
     // The headers before the damage show that the password is right.
@@ -2611,7 +3141,10 @@ fn a_wrong_password_for_encrypted_rar_headers_is_named() {
         assert!(!error.to_string().contains("password"), "{error}");
     }
     let res = list_archive(&damaged, Some("wrong"));
-    assert!(matches!(res, Err(RustyRarError::InvalidPassword)), "{res:?}");
+    assert!(
+        matches!(res, Err(RustyRarError::InvalidPassword)),
+        "{res:?}"
+    );
 
     // Without encrypted headers it is damage, also with a password.
     let mut bytes = rar4(0, &[Rar4File::open("a", b"open"), Rar4File::locked("b")], 0);
@@ -2630,9 +3163,18 @@ fn rar_keeps_details() {
     let archive = fx.write(
         "t.rar",
         &rar5(&[
-            RarEntry { attr: 0o104755, ..RarEntry::file("run.sh", b"#!/bin/sh\n") },
-            RarEntry { attr: 0o120777, ..RarEntry::redirect("link", 1, "run.sh") },
-            RarEntry { attr: 0o040555, ..RarEntry::file("ro", b"") },
+            RarEntry {
+                attr: 0o104755,
+                ..RarEntry::file("run.sh", b"#!/bin/sh\n")
+            },
+            RarEntry {
+                attr: 0o120777,
+                ..RarEntry::redirect("link", 1, "run.sh")
+            },
+            RarEntry {
+                attr: 0o040555,
+                ..RarEntry::file("ro", b"")
+            },
             RarEntry::file("ro/f.txt", b"inside"),
         ]),
     );
@@ -2650,8 +3192,14 @@ fn rar_links_are_created_or_reported() {
             RarEntry::redirect("copy", 5, "d/f"),
             RarEntry::redirect("up", 1, "../secret"),
             RarEntry::redirect("root", 1, "/etc/passwd"),
-            RarEntry { host: WINDOWS, ..RarEntry::redirect("win", 2, "d\\f") },
-            RarEntry { host: WINDOWS, ..RarEntry::redirect("junction", 3, "/??/C:/x") },
+            RarEntry {
+                host: WINDOWS,
+                ..RarEntry::redirect("win", 2, "d\\f")
+            },
+            RarEntry {
+                host: WINDOWS,
+                ..RarEntry::redirect("junction", 3, "/??/C:/x")
+            },
         ]),
     );
     let summary = fx.extract(&archive).unwrap();
@@ -2668,7 +3216,10 @@ fn rar_links_are_created_or_reported() {
 fn a_damaged_rar_removes_the_finished_files() {
     let fx = Fixture::new();
     let data = noise(100_000);
-    let mut bytes = rar5(&[RarEntry::file("d/first", b"good"), RarEntry::file("last", &data)]);
+    let mut bytes = rar5(&[
+        RarEntry::file("d/first", b"good"),
+        RarEntry::file("last", &data),
+    ]);
     let middle = bytes.len() / 2;
     bytes[middle] ^= 1;
     let mut opts = fx.opts(&fx.write("t.rar", &bytes), None);
@@ -2690,7 +3241,10 @@ fn a_rar_that_needs_a_newer_program_or_more_memory_is_unsupported() {
     let fx = Fixture::new();
     // The version of the method, the method and the dictionary, here of 16 GB.
     for method in [5 | 1 << 7, 1 | 1 << 7 | 17 << 10] {
-        let entry = RarEntry { method, ..RarEntry::file("a", b"some data") };
+        let entry = RarEntry {
+            method,
+            ..RarEntry::file("a", b"some data")
+        };
         let archive = fx.write("t.rar", &rar5(&[entry]));
         assert_eq!(list_archive(&archive, None).unwrap().entries.len(), 1);
         let tracker = ProgressTracker::noop("test");
@@ -2699,7 +3253,10 @@ fn a_rar_that_needs_a_newer_program_or_more_memory_is_unsupported() {
             fx.extract(&archive).unwrap_err(),
             preview_entry(&archive, "a", None).unwrap_err(),
         ] {
-            assert!(matches!(error, RustyRarError::UnsupportedFormat(_)), "{method}: {error:?}");
+            assert!(
+                matches!(error, RustyRarError::UnsupportedFormat(_)),
+                "{method}: {error:?}"
+            );
         }
         assert!(!fx.out().exists());
     }
@@ -2718,10 +3275,19 @@ fn an_old_rar_symlink_is_reported() {
 #[test]
 fn a_rar_made_on_windows_gives_no_mode() {
     let fx = Fixture::new();
-    let entry = RarEntry { host: WINDOWS, attr: 0x20, ..RarEntry::file("a", b"x") };
+    let entry = RarEntry {
+        host: WINDOWS,
+        attr: 0x20,
+        ..RarEntry::file("a", b"x")
+    };
     // 9 is no known system, which the library reports as Unix.
-    let unknown = RarEntry { host: 9, name: "b", ..entry };
-    fx.extract(&fx.write("t.rar", &rar5(&[entry, unknown]))).unwrap();
+    let unknown = RarEntry {
+        host: 9,
+        name: "b",
+        ..entry
+    };
+    fx.extract(&fx.write("t.rar", &rar5(&[entry, unknown])))
+        .unwrap();
     fs::write(fx.out().join("normal"), "").unwrap();
     assert_eq!(fx.mode("a"), fx.mode("normal"));
     assert_eq!(fx.mode("b"), fx.mode("normal"));
@@ -2755,7 +3321,10 @@ fn rar_cancel_leaves_nothing() {
     let (tracker, at) = act_mid_entry(move || trigger.cancel());
     let res = extract_archive_with(&fx.opts(&archive, None), 1, &tracker, &cancel, None);
     let written = at.load(Ordering::SeqCst);
-    assert!(written > 0 && written < data.len() as u64, "cancelled at {written}");
+    assert!(
+        written > 0 && written < data.len() as u64,
+        "cancelled at {written}"
+    );
     assert!(matches!(res, Err(RustyRarError::Cancelled)), "{res:?}");
     assert!(fx.names().is_empty());
 }
@@ -2772,7 +3341,10 @@ fn a_panic_during_a_rar_entry_is_passed_on() {
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         extract_archive_with(&opts, 1, &tracker, &cancel, None)
     }));
-    assert_eq!(res.unwrap_err().downcast_ref::<&str>(), Some(&"expected by the test"));
+    assert_eq!(
+        res.unwrap_err().downcast_ref::<&str>(),
+        Some(&"expected by the test")
+    );
     assert!(!fx.out().exists());
 }
 
@@ -2805,7 +3377,10 @@ fn the_preview_of_a_rar_shows_the_last_entry_of_a_name() {
         RarEntry::file("a", b"second"),
         RarEntry::file("b", b"other"),
         RarEntry::file("./a", b"last"),
-        RarEntry { attr: 0o040755, ..RarEntry::file("a", b"") },
+        RarEntry {
+            attr: 0o040755,
+            ..RarEntry::file("a", b"")
+        },
         RarEntry::file("c", b"other"),
     ];
     for flags in [0, 4] {
@@ -2814,11 +3389,18 @@ fn the_preview_of_a_rar_shows_the_last_entry_of_a_name() {
         assert!(preview.contains("\"last\""), "{preview}");
     }
     // The entry goes on in the second volume, where it is not another one.
-    let main = |number: &[u8]| [&[1, 0, 1 | if number.is_empty() { 0 } else { 2 }], number].concat();
-    let part = |split, data| RarEntry { split, ..RarEntry::file("a", data) };
+    let main =
+        |number: &[u8]| [&[1, 0, 1 | if number.is_empty() { 0 } else { 2 }], number].concat();
+    let part = |split, data| RarEntry {
+        split,
+        ..RarEntry::file("a", data)
+    };
     let first = [RarEntry::file("a", b"first"), part(16, b"last")];
     let archive = fx.write("v.part1.rar", &rar5_volume(&main(&[]), &first, 1));
-    fx.write("v.part2.rar", &rar5_volume(&main(&[1]), &[part(8, b"last")], 0));
+    fx.write(
+        "v.part2.rar",
+        &rar5_volume(&main(&[1]), &[part(8, b"last")], 0),
+    );
     let preview = format!("{:?}", preview_entry(&archive, "a", None).unwrap());
     assert!(preview.contains("\"last\""), "{preview}");
 }
@@ -2851,18 +3433,34 @@ fn progress_of_a_rar_counts_what_is_selected() {
         let tracker = every_event(move |event| seen.lock().unwrap().push(event.clone()));
         let mut opts = fx.opts(&archive, None);
         opts.selected_entries = vec!["small".to_owned()];
-        let summary =
-            extract_archive_with(&opts, 1, &tracker, &CancelToken::new(), None).unwrap();
-        assert_eq!((summary.files_processed, summary.bytes_processed), (1, 1 << 20));
+        let summary = extract_archive_with(&opts, 1, &tracker, &CancelToken::new(), None).unwrap();
+        assert_eq!(
+            (summary.files_processed, summary.bytes_processed),
+            (1, 1 << 20)
+        );
         let events = events.lock().unwrap();
         let last = events.last().unwrap();
-        assert_eq!((last.files_done, last.files_total), (1, 1), "solid: {solid}");
-        assert_eq!((last.bytes_done, last.bytes_total), (1 << 20, 1 << 20), "solid: {solid}");
+        assert_eq!(
+            (last.files_done, last.files_total),
+            (1, 1),
+            "solid: {solid}"
+        );
+        assert_eq!(
+            (last.bytes_done, last.bytes_total),
+            (1 << 20, 1 << 20),
+            "solid: {solid}"
+        );
         assert_eq!(last.percent, 100.0);
         // The library has to unpack the large file too, and that shows.
-        let moved = events.iter().any(|e| e.bytes_done == 0 && e.percent > 0.0 && e.percent < 95.0);
+        let moved = events
+            .iter()
+            .any(|e| e.bytes_done == 0 && e.percent > 0.0 && e.percent < 95.0);
         assert_eq!(moved, solid);
-        assert!(events.windows(2).all(|pair| pair[0].percent <= pair[1].percent));
+        assert!(
+            events
+                .windows(2)
+                .all(|pair| pair[0].percent <= pair[1].percent)
+        );
     }
 }
 
@@ -2870,7 +3468,10 @@ fn progress_of_a_rar_counts_what_is_selected() {
 fn an_unwanted_entry_of_a_solid_rar_can_be_paused_and_cancelled() {
     let fx = Fixture::new();
     let large = vec![7u8; 32 << 20];
-    let entries = [RarEntry::file("large", &large), RarEntry::file("small", b"text")];
+    let entries = [
+        RarEntry::file("large", &large),
+        RarEntry::file("small", b"text"),
+    ];
     let archive = fx.write("t.rar", &rar5_with(4, &entries));
     let mut opts = fx.opts(&archive, None);
     opts.selected_entries = vec!["small".to_owned()];
@@ -2893,8 +3494,15 @@ fn an_unwanted_entry_of_a_solid_rar_can_be_paused_and_cancelled() {
         assert!(percent > 1.0 && percent < 90.0, "{percent}");
         cancel.cancel();
         let result = job.join().unwrap();
-        assert!(matches!(result, Err(RustyRarError::Cancelled)), "{result:?}");
-        assert_eq!(tracker.snapshot().percent, percent, "it went on after the cancel");
+        assert!(
+            matches!(result, Err(RustyRarError::Cancelled)),
+            "{result:?}"
+        );
+        assert_eq!(
+            tracker.snapshot().percent,
+            percent,
+            "it went on after the cancel"
+        );
     });
     assert!(!fx.out().exists());
 }
@@ -2905,8 +3513,14 @@ fn checking_the_password_is_a_phase_of_its_own() {
     let fx = Fixture::new();
     let plain = fx.write("plain.rar", &rar5(&[RarEntry::file("a", b"text")]));
     let mut archives = vec![(plain, None)];
-    archives.push((fx.write("t.rar", &rar5(&[RarEntry::locked("a")])), Some("right")));
-    let names = SevenZAdvanced { encrypt_names: false, ..sevenz_defaults(CompressionLevel::Fast, 9) };
+    archives.push((
+        fx.write("t.rar", &rar5(&[RarEntry::locked("a")])),
+        Some("right"),
+    ));
+    let names = SevenZAdvanced {
+        encrypt_names: false,
+        ..sevenz_defaults(CompressionLevel::Fast, 9)
+    };
     for (name, format, password) in [
         ("t.zip", ArchiveFormat::Zip, Some("right")),
         ("t.7z", ArchiveFormat::SevenZ, Some("right")),
@@ -2923,18 +3537,35 @@ fn checking_the_password_is_a_phase_of_its_own() {
     for (archive, password) in archives {
         let events = Arc::new(Mutex::new(Vec::new()));
         let seen = events.clone();
-        let tracker = ProgressTracker::new("extract", 0, 0, move |event| seen.lock().unwrap().push(event));
-        extract_archive_with(&fx.opts(&archive, password), 1, &tracker, &CancelToken::new(), None).unwrap();
+        let tracker = ProgressTracker::new("extract", 0, 0, move |event| {
+            seen.lock().unwrap().push(event)
+        });
+        extract_archive_with(
+            &fx.opts(&archive, password),
+            1,
+            &tracker,
+            &CancelToken::new(),
+            None,
+        )
+        .unwrap();
         let events = events.lock().unwrap();
         let phases: Vec<_> = events.iter().map(|event| event.phase).collect();
         let is_first = phases.first() == Some(&Some(ProgressPhase::CheckingPassword));
-        assert_eq!(is_first, password.is_some(), "{}: {phases:?}", archive.display());
+        assert_eq!(
+            is_first,
+            password.is_some(),
+            "{}: {phases:?}",
+            archive.display()
+        );
         assert!(phases.iter().skip(1).all(Option::is_none), "{phases:?}");
         // Other events look as they did before.
         let json = serde_json::to_value(events.last().unwrap()).unwrap();
         assert!(json.get("phase").is_none(), "{json}");
         if is_first {
-            assert_eq!(serde_json::to_value(&events[0]).unwrap()["phase"], "checking_password");
+            assert_eq!(
+                serde_json::to_value(&events[0]).unwrap()["phase"],
+                "checking_password"
+            );
         }
     }
 }

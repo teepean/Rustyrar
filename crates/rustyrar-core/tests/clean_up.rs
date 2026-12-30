@@ -13,7 +13,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-const FORMATS: [ArchiveFormat; 3] = [ArchiveFormat::Zip, ArchiveFormat::SevenZ, ArchiveFormat::Tar];
+const FORMATS: [ArchiveFormat; 3] = [
+    ArchiveFormat::Zip,
+    ArchiveFormat::SevenZ,
+    ArchiveFormat::Tar,
+];
 /// Files in the folder `in/sub` of the test archives. The last entry is `z.bin`.
 const FILES: usize = 200;
 
@@ -114,7 +118,10 @@ impl Fixture {
         let archive = self.archive(format);
         let mut bytes = fs::read(&archive).unwrap();
         let middle = &noise(100_000)[50_000..50_016];
-        let at = bytes.windows(middle.len()).position(|w| w == middle).unwrap();
+        let at = bytes
+            .windows(middle.len())
+            .position(|w| w == middle)
+            .unwrap();
         if format == ArchiveFormat::Tar {
             bytes.truncate(at);
         } else {
@@ -168,9 +175,16 @@ fn a_cancel_removes_the_finished_files() {
             ConflictChoice::Replace
         };
         let res = fx.extract(&archive, &dest, false, Some(&ask));
-        assert!(matches!(res, Err(RustyRarError::Cancelled)), "{format:?}: {res:?}");
+        assert!(
+            matches!(res, Err(RustyRarError::Cancelled)),
+            "{format:?}: {res:?}"
+        );
         fx.assert_some_were_finished(format);
-        assert!(tree(&dest) == before, "{format:?}: {:?}", tree(&dest).keys());
+        assert!(
+            tree(&dest) == before,
+            "{format:?}: {:?}",
+            tree(&dest).keys()
+        );
     }
 }
 
@@ -182,13 +196,23 @@ fn a_damaged_last_entry_removes_the_finished_files() {
         let dest = fx.used_dest();
         let before = tree(&dest);
         let res = fx.extract(&archive, &dest, true, None);
-        assert!(!matches!(res, Ok(_) | Err(RustyRarError::Cancelled)), "{format:?}: {res:?}");
+        assert!(
+            !matches!(res, Ok(_) | Err(RustyRarError::Cancelled)),
+            "{format:?}: {res:?}"
+        );
         fx.assert_some_were_finished(format);
-        assert!(tree(&dest) == before, "{format:?}: {:?}", tree(&dest).keys());
+        assert!(
+            tree(&dest) == before,
+            "{format:?}: {:?}",
+            tree(&dest).keys()
+        );
 
         // Folders made for the destination go too, but not the one that was there.
         fs::create_dir(fx.path("there")).unwrap();
-        assert!(fx.extract(&archive, &fx.path("there/new/dest"), true, None).is_err());
+        assert!(
+            fx.extract(&archive, &fx.path("there/new/dest"), true, None)
+                .is_err()
+        );
         assert_eq!(tree(&fx.path("there")).len(), 1, "{format:?}");
     }
 }
@@ -201,9 +225,16 @@ fn a_conflict_partway_removes_the_finished_files() {
         let dest = fx.used_dest();
         let before = tree(&dest);
         let res = fx.extract(&archive, &dest, false, None);
-        assert!(matches!(res, Err(RustyRarError::AlreadyExists(_))), "{format:?}: {res:?}");
+        assert!(
+            matches!(res, Err(RustyRarError::AlreadyExists(_))),
+            "{format:?}: {res:?}"
+        );
         fx.assert_some_were_finished(format);
-        assert!(tree(&dest) == before, "{format:?}: {:?}", tree(&dest).keys());
+        assert!(
+            tree(&dest) == before,
+            "{format:?}: {:?}",
+            tree(&dest).keys()
+        );
     }
 }
 
@@ -214,7 +245,9 @@ fn a_panic_in_a_worker_removes_the_finished_files() {
     let dest = fx.used_dest();
     let before = tree(&dest);
     let ask = |_: &Path| -> ConflictChoice { panic!("expected by the test") };
-    let res = catch_unwind(AssertUnwindSafe(|| fx.extract(&archive, &dest, false, Some(&ask))));
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        fx.extract(&archive, &dest, false, Some(&ask))
+    }));
     assert!(res.is_err());
     fx.assert_some_were_finished(ArchiveFormat::Zip);
     assert!(tree(&dest) == before, "{:?}", tree(&dest).keys());
@@ -226,10 +259,20 @@ fn skipped_entries_are_no_failure() {
         let fx = Fixture::new();
         let archive = fx.archive(format);
         let dest = fx.used_dest();
-        let summary = fx.extract(&archive, &dest, false, Some(&|_| ConflictChoice::Skip)).unwrap();
+        let summary = fx
+            .extract(&archive, &dest, false, Some(&|_| ConflictChoice::Skip))
+            .unwrap();
         assert_eq!(summary.skipped.len(), 1, "{format:?}");
-        assert_eq!(fs::read_dir(dest.join("in/sub")).unwrap().count(), FILES, "{format:?}");
-        assert_eq!(fs::read_to_string(dest.join("z.bin")).unwrap(), "old", "{format:?}");
+        assert_eq!(
+            fs::read_dir(dest.join("in/sub")).unwrap().count(),
+            FILES,
+            "{format:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("z.bin")).unwrap(),
+            "old",
+            "{format:?}"
+        );
     }
 }
 
@@ -284,7 +327,10 @@ fn files_of_the_user_survive() {
     fs::write(dest.join("e/added"), "user").unwrap();
     drop(ex);
     assert_eq!(fs::read_to_string(dest.join("d/swapped")).unwrap(), "user");
-    assert_eq!(fs::read_to_string(dest.join("d/edited")).unwrap(), "changed by the user");
+    assert_eq!(
+        fs::read_to_string(dest.join("d/edited")).unwrap(),
+        "changed by the user"
+    );
     assert_eq!(fs::read_to_string(dest.join("e/added")).unwrap(), "user");
     assert!(!dest.join("e/ours").exists());
 }
@@ -297,7 +343,10 @@ fn an_error_in_finish_removes_everything() {
     ex.dir("d/empty", EntryMeta::default()).unwrap();
     put(&ex, "d/f", "x");
     fx.cancel.cancel();
-    assert!(matches!(ex.finish(ArchiveFormat::Tar, 1), Err(RustyRarError::Cancelled)));
+    assert!(matches!(
+        ex.finish(ArchiveFormat::Tar, 1),
+        Err(RustyRarError::Cancelled)
+    ));
     assert!(!dest.exists());
 }
 
@@ -325,7 +374,10 @@ mod unix {
             tree
         };
         let res = ex.finish(ArchiveFormat::Tar, 1);
-        assert!(matches!(res, Err(RustyRarError::AlreadyExists(_))), "{res:?}");
+        assert!(
+            matches!(res, Err(RustyRarError::AlreadyExists(_))),
+            "{res:?}"
+        );
         // The file and the hard link. Symbolic links count once all of them are checked.
         assert_eq!(fx.tracker.snapshot().files_done, 2);
         assert!(tree(&dest) == before, "{:?}", tree(&dest).keys());
@@ -375,8 +427,15 @@ mod unix {
                 Ok(res) => assert!(matches!(res, Err(RustyRarError::Cancelled)), "{res:?}"),
                 Err(_) => assert!(panics),
             }
-            assert!(tree(&dest) == before, "panics {panics}: {:?}", tree(&dest).keys());
-            assert_eq!(fs::read_link(dest.join("old-link")).unwrap(), Path::new("in"));
+            assert!(
+                tree(&dest) == before,
+                "panics {panics}: {:?}",
+                tree(&dest).keys()
+            );
+            assert_eq!(
+                fs::read_link(dest.join("old-link")).unwrap(),
+                Path::new("in")
+            );
         }
     }
 
@@ -387,13 +446,23 @@ mod unix {
         let dest = fx.path("dest");
         let ex = fx.open(&dest, Some(&|_| ConflictChoice::Replace));
         let date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
-        ex.dir("d", EntryMeta { mode: None, modified: Some(date) }).unwrap();
+        ex.dir(
+            "d",
+            EntryMeta {
+                mode: None,
+                modified: Some(date),
+            },
+        )
+        .unwrap();
         put(&ex, "d/f", "new");
         put(&ex, "d/x", "new");
         ex.symlink("d\\x", "f").unwrap();
         ex.finish(ArchiveFormat::Tar, 1).unwrap();
         assert_eq!(fs::read_dir(dest.join("d")).unwrap().count(), 2);
-        assert_eq!(fs::metadata(dest.join("d")).unwrap().modified().unwrap(), date);
+        assert_eq!(
+            fs::metadata(dest.join("d")).unwrap().modified().unwrap(),
+            date
+        );
     }
 
     /// The user puts a file where a link had replaced theirs: nothing of theirs is lost.
@@ -417,7 +486,10 @@ mod unix {
         assert!(ex.finish(ArchiveFormat::Tar, 1).is_err());
         assert_eq!(fs::read_to_string(dest.join("soft")).unwrap(), "user");
         let texts: Vec<_> = tree(&dest).into_values().flatten().collect();
-        assert!(texts.contains(&b"before the link".to_vec()), "the old file is gone");
+        assert!(
+            texts.contains(&b"before the link".to_vec()),
+            "the old file is gone"
+        );
     }
 
     /// The user moves a new folder away and leaves a link to it.
@@ -446,7 +518,10 @@ mod unix {
         put(&ex, "e/f", "x");
         fs::set_permissions(dest.join("d"), fs::Permissions::from_mode(0o555)).unwrap();
         fx.cancel.cancel();
-        assert!(matches!(ex.finish(ArchiveFormat::Tar, 1), Err(RustyRarError::Cancelled)));
+        assert!(matches!(
+            ex.finish(ArchiveFormat::Tar, 1),
+            Err(RustyRarError::Cancelled)
+        ));
         fs::set_permissions(dest.join("d"), fs::Permissions::from_mode(0o755)).unwrap();
         assert!(dest.join("d/f").exists());
         assert!(!dest.join("e").exists(), "the rest is still removed");

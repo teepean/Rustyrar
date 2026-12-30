@@ -32,9 +32,8 @@ use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::sevenz_plan::physical_memory;
 use crate::formats::{
     Cancellable, Ending, Listed, Names, archive_note, cab_table, format_unix_timestamp, from_io,
-    name_without_ending,
     iso_table::{self, RockRidge},
-    make_entry, matches_selection, reading_error, xz_index,
+    make_entry, matches_selection, name_without_ending, reading_error, xz_index,
 };
 use crate::model::{
     ArchiveFormat, ArchiveListing, LinkKind, PreviewContent, SkippedEntry, TestSummary,
@@ -134,8 +133,7 @@ pub(crate) const MAX_HEADER_BYTES: u64 = 256 * 1024 * 1024;
 /// libarchive keeps all entries of an ISO in memory.
 pub(crate) const MAX_ISO_ENTRIES: u64 = 2_000_000;
 
-const GUESSED_NAME: &str =
-    "the encoding of its name is unknown, so some characters may be wrong";
+const GUESSED_NAME: &str = "the encoding of its name is unknown, so some characters may be wrong";
 const UNREADABLE_NAME: &str = "its name cannot be read, so it got another one";
 const UNREADABLE_OWNER: &str = "its owner or access list cannot be read";
 const UDF_IGNORED: &str = "only the ISO 9660 part of this disc image was read; its UDF part may \
@@ -238,7 +236,9 @@ impl Input for FileInput<'_> {
         let count = self.file.read(buf)?;
         self.position += count as u64;
         if let Some(dictionaries) = &mut self.dictionaries {
-            dictionaries.check(&buf[..count]).map_err(io::Error::other)?;
+            dictionaries
+                .check(&buf[..count])
+                .map_err(io::Error::other)?;
         }
         if let Some(tracker) = self.progress {
             tracker.set_archive_position(self.position, self.size);
@@ -300,14 +300,23 @@ impl XzDictionaries {
     }
 
     fn with_limit(limit: u64) -> Self {
-        Self { limit, skip: 0, part: XzPart::Stream, bytes: Vec::new(), check_len: 0, len: 0 }
+        Self {
+            limit,
+            skip: 0,
+            part: XzPart::Stream,
+            bytes: Vec::new(),
+            check_len: 0,
+            len: 0,
+        }
     }
 
     /// Look at the next bytes of the file.
     fn check(&mut self, mut data: &[u8]) -> Result<(), RustyRarError> {
         while !data.is_empty() && !matches!(self.part, XzPart::Damaged) {
             if self.skip > 0 {
-                let count = usize::try_from(self.skip).unwrap_or(usize::MAX).min(data.len());
+                let count = usize::try_from(self.skip)
+                    .unwrap_or(usize::MAX)
+                    .min(data.len());
                 self.skip -= count as u64;
                 data = &data[count..];
                 continue;
@@ -532,7 +541,10 @@ enum Mode {
     /// Remove one layer of compression.
     Decompress,
     /// Read the entries. `latin1` is for LHA, see `scan`. The option is what an ISO is read without.
-    Entries { latin1: bool, iso_option: Option<&'static CStr> },
+    Entries {
+        latin1: bool,
+        iso_option: Option<&'static CStr>,
+    },
 }
 
 /// Owns an archive of the library and its source. Both are freed when it is dropped.
@@ -587,7 +599,12 @@ impl<'a> Archive<'a> {
             error: None,
             panic: None,
         }));
-        let mut archive = Self { raw, source, format, block: Block::default() };
+        let mut archive = Self {
+            raw,
+            source,
+            format,
+            block: Block::default(),
+        };
         // Safe: `raw` is a new archive, and the strings and `source` outlive it.
         archive.expect_ok(|raw| unsafe {
             let latin1 = matches!(mode, Mode::Entries { latin1: true, .. });
@@ -612,14 +629,18 @@ impl<'a> Archive<'a> {
                         ptr::null(),
                     ),
                     // See `iso_table`.
-                    (Mode::Entries { iso_option: Some(option), .. }, _) => {
-                        sys::archive_read_set_format_option(
-                            raw,
-                            c"iso9660".as_ptr(),
-                            option.as_ptr(),
-                            ptr::null(),
-                        )
-                    }
+                    (
+                        Mode::Entries {
+                            iso_option: Some(option),
+                            ..
+                        },
+                        _,
+                    ) => sys::archive_read_set_format_option(
+                        raw,
+                        c"iso9660".as_ptr(),
+                        option.as_ptr(),
+                        ptr::null(),
+                    ),
                     _ if latin1 => sys::archive_read_set_format_option(
                         raw,
                         c"lha".as_ptr(),
@@ -637,7 +658,11 @@ impl<'a> Archive<'a> {
                 &|| sys::archive_read_set_callback_data(raw, source.cast()),
                 &|| sys::archive_read_open1(raw),
             ];
-            steps.iter().map(|step| step()).find(|code| *code != sys::OK).unwrap_or(sys::OK)
+            steps
+                .iter()
+                .map(|step| step())
+                .find(|code| *code != sys::OK)
+                .unwrap_or(sys::OK)
         })?;
         Ok(archive)
     }
@@ -678,7 +703,9 @@ impl<'a> Archive<'a> {
             String::from_utf8_lossy(&m).into_owned()
         });
         // The library cannot fill in these placeholders, which some of its own texts have.
-        ["%llu", "%lld", "%llx"].iter().fold(message, |text, raw| text.replace(raw, "?"))
+        ["%llu", "%lld", "%llx"]
+            .iter()
+            .fold(message, |text, raw| text.replace(raw, "?"))
     }
 
     /// The library gives a code only for a lack of memory. It has the same ones for damage and for
@@ -691,13 +718,21 @@ impl<'a> Archive<'a> {
             return RustyRarError::UnsupportedFormat(text);
         }
         // One attribute, or all of a file.
-        let too_large = ["Rejecting pax extended attribute", "Special header too large"];
+        let too_large = [
+            "Rejecting pax extended attribute",
+            "Special header too large",
+        ];
         if too_large.iter().any(|start| message.starts_with(start)) {
-            let what = "the archive contains a file with attributes that are too large for this format";
+            let what =
+                "the archive contains a file with attributes that are too large for this format";
             return RustyRarError::UnsupportedFormat(format!("{label}: {what}"));
         }
         // The last one is for a filter or option of XZ. Its header has a checksum, which was right.
-        let starts = ["Unsupported ", "Unrecognized GNU sparse", "Lzma library error: Invalid options"];
+        let starts = [
+            "Unsupported ",
+            "Unrecognized GNU sparse",
+            "Lzma library error: Invalid options",
+        ];
         if starts.iter().any(|start| message.starts_with(start)) {
             return RustyRarError::UnsupportedFormat(format!("{label}: {message}"));
         }
@@ -725,7 +760,9 @@ impl<'a> Archive<'a> {
         loop {
             let block = &mut self.block;
             if block.gap > 0 && !buf.is_empty() {
-                let count = usize::try_from(block.gap).unwrap_or(usize::MAX).min(buf.len());
+                let count = usize::try_from(block.gap)
+                    .unwrap_or(usize::MAX)
+                    .min(buf.len());
                 buf[..count].fill(0);
                 block.gap -= count as u64;
                 block.position += count as u64;
@@ -754,7 +791,9 @@ impl<'a> Archive<'a> {
             })?;
             match code {
                 sys::OK => {
-                    let start = u64::try_from(offset).ok().filter(|start| *start >= position);
+                    let start = u64::try_from(offset)
+                        .ok()
+                        .filter(|start| *start >= position);
                     let end = start.and_then(|start| start.checked_add(len as u64));
                     let (Some(start), Some(end)) = (start, end) else {
                         return Err(damaged(self.format, "the parts of a file overlap"));
@@ -784,7 +823,9 @@ impl<'a> Archive<'a> {
     /// How many bytes of the input were used.
     fn input_used(&self) -> u64 {
         // Safe: the archive is valid, and this only reads a number.
-        unsafe { sys::archive_filter_bytes(self.raw, -1) }.try_into().unwrap_or(0)
+        unsafe { sys::archive_filter_bytes(self.raw, -1) }
+            .try_into()
+            .unwrap_or(0)
     }
 }
 
@@ -804,7 +845,9 @@ struct EntryData<'r, 'a> {
 
 impl Read for EntryData<'_, '_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.archive.read_data(buf, self.size).map_err(io::Error::other)
+        self.archive
+            .read_data(buf, self.size)
+            .map_err(io::Error::other)
     }
 }
 
@@ -829,7 +872,13 @@ impl<'a> Job<'a> {
         let progress = self.progress.filter(|_| by_position);
         let is_xz = matches!(self.format, ArchiveFormat::Xz | ArchiveFormat::TarXz);
         let dictionaries = is_xz.then(XzDictionaries::new);
-        Ok(FileInput { file, position: 0, size, progress, dictionaries })
+        Ok(FileInput {
+            file,
+            position: 0,
+            size,
+            progress,
+            dictionaries,
+        })
     }
 
     /// The archive was read completely.
@@ -875,14 +924,22 @@ impl<'a> Stream<'a> {
         if !matches!(archive.next()?, Some((_, sys::OK))) {
             return Err(archive.error());
         }
-        Ok(Self { archive, job, position: 0, data_end: 0 })
+        Ok(Self {
+            archive,
+            job,
+            position: 0,
+            data_end: 0,
+        })
     }
 }
 
 impl Read for Stream<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // The size is not known, so it is never compared.
-        let count = self.archive.read_data(buf, None).map_err(io::Error::other)?;
+        let count = self
+            .archive
+            .read_data(buf, None)
+            .map_err(io::Error::other)?;
         if let Some(last) = buf[..count].iter().rposition(|byte| *byte != 0) {
             self.data_end = self.position + last as u64 + 1;
         }
@@ -904,7 +961,9 @@ impl Input for Stream<'_> {
 
 /// Every block of a BZ2 stream, and the end of the stream, starts with one of these numbers.
 fn has_bz2_block(bytes: &[u8]) -> bool {
-    bytes.windows(6).any(|w| w == b"\x31\x41\x59\x26\x53\x59" || w == b"\x17\x72\x45\x38\x50\x90")
+    bytes
+        .windows(6)
+        .any(|w| w == b"\x31\x41\x59\x26\x53\x59" || w == b"\x17\x72\x45\x38\x50\x90")
 }
 
 /// Whether anything but zeros follows the end of an archive, which is at `end`.
@@ -915,9 +974,9 @@ fn has_extra_data(job: &Job<'_>, end: u64) -> Result<bool, RustyRarError> {
     const OVERLAP: usize = 5;
     let hides_data = |bytes: &[u8]| match job.format {
         ArchiveFormat::Bz2 | ArchiveFormat::TarBz2 => has_bz2_block(bytes),
-        ArchiveFormat::Lha => {
-            bytes.windows(5).any(|w| matches!(w, [b'-', b'l', b'h' | b'z', _, b'-']))
-        }
+        ArchiveFormat::Lha => bytes
+            .windows(5)
+            .any(|w| matches!(w, [b'-', b'l', b'h' | b'z', _, b'-'])),
         _ => false,
     };
     let mut file = File::open(job.path)?;
@@ -930,7 +989,9 @@ fn has_extra_data(job: &Job<'_>, end: u64) -> Result<bool, RustyRarError> {
     loop {
         job.cancel.check()?;
         let mut part = Vec::new();
-        (&mut file).take((BUFFER_SIZE - OVERLAP) as u64).read_to_end(&mut part)?;
+        (&mut file)
+            .take((BUFFER_SIZE - OVERLAP) as u64)
+            .read_to_end(&mut part)?;
         if part.is_empty() {
             return Ok(found);
         }
@@ -1048,7 +1109,8 @@ impl<'a> Reader<'a> {
             self.job.cancel.check()?;
             if self.in_entry {
                 self.in_entry = false;
-                self.archive.expect_ok(|raw| unsafe { sys::archive_read_data_skip(raw) })?;
+                self.archive
+                    .expect_ok(|raw| unsafe { sys::archive_read_data_skip(raw) })?;
             }
             self.count += 1;
             let has_limit = !is_tar(self.job.format);
@@ -1159,14 +1221,25 @@ impl<'a> Reader<'a> {
                 .then(|| sys::archive_entry_size(entry))
                 .and_then(|size| u64::try_from(size).ok());
             let modified = (sys::archive_entry_mtime_is_set(entry) != 0)
-                .then(|| (sys::archive_entry_mtime(entry), sys::archive_entry_mtime_nsec(entry)))
+                .then(|| {
+                    (
+                        sys::archive_entry_mtime(entry),
+                        sys::archive_entry_mtime_nsec(entry),
+                    )
+                })
                 // The other formats have no date before 1980, and 0 if there is none.
                 .filter(|(secs, _)| is_tar(format) || *secs > 0)
                 .and_then(|(secs, nanos)| system_time(secs, nanos));
             let tells_modes = format != ArchiveFormat::Iso
                 || sys::archive_format(self.archive.raw) == sys::FORMAT_ISO9660_ROCKRIDGE;
             let perm = u32::from(sys::archive_entry_perm(entry));
-            (sys::archive_entry_filetype(entry), perm, size, modified, tells_modes)
+            (
+                sys::archive_entry_filetype(entry),
+                perm,
+                size,
+                modified,
+                tells_modes,
+            )
         };
         let kind = match (link, file_type) {
             (Some(link), _) => link,
@@ -1215,7 +1288,10 @@ impl<'a> Reader<'a> {
     }
 
     fn data(&mut self, item: &Item) -> EntryData<'_, 'a> {
-        EntryData { archive: &mut self.archive, size: item.size }
+        EntryData {
+            archive: &mut self.archive,
+            size: item.size,
+        }
     }
 
     /// The content of the current entry, which is a file. `None` if only what is stored of it can be
@@ -1224,7 +1300,10 @@ impl<'a> Reader<'a> {
         let mut start = Vec::new();
         if self.without_rock_ridge {
             let count = PACKED_START.len() as u64;
-            self.data(item).take(count).read_to_end(&mut start).map_err(from_io)?;
+            self.data(item)
+                .take(count)
+                .read_to_end(&mut start)
+                .map_err(from_io)?;
             if start == PACKED_START {
                 return Ok(None);
             }
@@ -1242,7 +1321,10 @@ impl<'a> Reader<'a> {
             }
         };
         self.job.finished();
-        Ok(Ending { extra_data, no_end_mark: self.no_end_mark })
+        Ok(Ending {
+            extra_data,
+            no_end_mark: self.no_end_mark,
+        })
     }
 }
 
@@ -1286,7 +1368,10 @@ fn prepare_lha() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let cancel = CancelToken::new();
-        let mode = Mode::Entries { latin1: false, iso_option: None };
+        let mode = Mode::Entries {
+            latin1: false,
+            iso_option: None,
+        };
         // Zeros are an empty archive.
         if let Ok(mut archive) = Archive::open(Box::new(Zeros), ArchiveFormat::Lha, mode, &cancel) {
             let _ = archive.next();
@@ -1319,7 +1404,13 @@ fn decode(bytes: Vec<u8>, latin1: bool) -> (String, bool) {
     };
     match String::from_utf8(bytes) {
         Ok(name) => (name, false),
-        Err(e) => (e.as_bytes().iter().map(|byte| windows_1252(*byte)).collect(), true),
+        Err(e) => (
+            e.as_bytes()
+                .iter()
+                .map(|byte| windows_1252(*byte))
+                .collect(),
+            true,
+        ),
     }
 }
 
@@ -1374,7 +1465,10 @@ struct Scan {
 /// it fails, it is told that such names are in Latin-1, which accepts all bytes. `decode` turns
 /// them back.
 fn scan(job: Job<'_>) -> Result<Scan, RustyRarError> {
-    let job = Job { keeps_names: true, ..job };
+    let job = Job {
+        keeps_names: true,
+        ..job
+    };
     let scan_with = |latin1| -> Result<Scan, RustyRarError> {
         let mut reader = Reader::open(job, latin1)?;
         let mut items = Vec::new();
@@ -1410,7 +1504,9 @@ fn check_method(format: ArchiveFormat, item: &Item) -> Result<(), RustyRarError>
         return Ok(());
     }
     let label = format.label();
-    Err(RustyRarError::UnsupportedFormat(format!("{label} with the compression method {method}")))
+    Err(RustyRarError::UnsupportedFormat(format!(
+        "{label} with the compression method {method}"
+    )))
 }
 
 /// These formats are not split into volumes by any common program.
@@ -1418,7 +1514,9 @@ fn single_volume(path: &Path, format: ArchiveFormat) -> Result<VolumeSet, RustyR
     let vol_set = resolve_volume_set(path)?;
     if vol_set.kind != VolumeKind::Single {
         let label = format.label();
-        return Err(RustyRarError::UnsupportedFormat(format!("{label} split into volumes")));
+        return Err(RustyRarError::UnsupportedFormat(format!(
+            "{label} split into volumes"
+        )));
     }
     Ok(vol_set)
 }
@@ -1435,8 +1533,15 @@ struct Ignored {
 impl Ignored {
     /// The notes, for an extraction and a test.
     fn notes(self, archive: &Path) -> Vec<SkippedEntry> {
-        let notes = [(self.udf, UDF_IGNORED), (self.rock_ridge, ROCK_RIDGE_IGNORED)];
-        notes.iter().filter(|(is_so, _)| *is_so).map(|(_, text)| archive_note(archive, text)).collect()
+        let notes = [
+            (self.udf, UDF_IGNORED),
+            (self.rock_ridge, ROCK_RIDGE_IGNORED),
+        ];
+        notes
+            .iter()
+            .filter(|(is_so, _)| *is_so)
+            .map(|(_, text)| archive_note(archive, text))
+            .collect()
     }
 }
 
@@ -1474,7 +1579,10 @@ fn check_file(job: Job<'_>, with_data: bool) -> Result<Ignored, RustyRarError> {
         ));
     }
     let checked = iso_table::check(&file, job.cancel)?;
-    Ok(Ignored { udf: has_udf, rock_ridge: checked.rock_ridge == RockRidge::Unusual })
+    Ok(Ignored {
+        udf: has_udf,
+        rock_ridge: checked.rock_ridge == RockRidge::Unusual,
+    })
 }
 
 /// The name of the only file in a BZ2 or XZ archive.
@@ -1487,7 +1595,13 @@ fn inner_name(path: &Path, format: ArchiveFormat) -> String {
 
 /// Whether a BZ2 or XZ file contains a TAR.
 pub(crate) fn holds_tar(path: &Path, format: ArchiveFormat, cancel: &CancelToken) -> bool {
-    let Ok(stream) = Stream::open(Job { path, format, cancel, progress: None, keeps_names: false }) else {
+    let Ok(stream) = Stream::open(Job {
+        path,
+        format,
+        cancel,
+        progress: None,
+        keeps_names: false,
+    }) else {
         return false;
     };
     let mut start = Vec::new();
@@ -1518,13 +1632,27 @@ pub fn list(
         if let Some(name) = listed.path(&inner_name(path, format)) {
             let method = Some(format.label().to_owned());
             let shown = size.unwrap_or(archive_size);
-            let entry =
-                make_entry(&name, false, shown, Some(archive_size), None, false, method, None)?;
+            let entry = make_entry(
+                &name,
+                false,
+                shown,
+                Some(archive_size),
+                None,
+                false,
+                method,
+                None,
+            )?;
             listed.push(entry, size.is_none(), None);
         }
         return listed.finish(&vol_set, format);
     }
-    let job = Job { path, format, cancel, progress: None, keeps_names: true };
+    let job = Job {
+        path,
+        format,
+        cancel,
+        progress: None,
+        keeps_names: true,
+    };
     let ignored = check_file(job, false)?;
     if is_tar(format) {
         let mut reader = Reader::open(job, false)?;
@@ -1589,7 +1717,13 @@ pub fn extract(
     ex: &Extractor<'_>,
 ) -> Result<(), RustyRarError> {
     single_volume(path, format)?;
-    let job = Job { path, format, cancel: ex.cancel, progress: Some(ex.tracker), keeps_names: false };
+    let job = Job {
+        path,
+        format,
+        cancel: ex.cancel,
+        progress: Some(ex.tracker),
+        keeps_names: false,
+    };
     ex.add_notes(check_file(job, true)?.notes(path));
     let ending = if is_stream(format) {
         ex.tracker.set_totals(1, 0);
@@ -1605,7 +1739,10 @@ pub fn extract(
         let extra_data = stream.finish(u64::MAX)?;
         out.commit()?;
         job.finished();
-        Ending { extra_data, no_end_mark: false }
+        Ending {
+            extra_data,
+            no_end_mark: false,
+        }
     } else {
         extract_entries(job, selected, ex)?
     };
@@ -1655,14 +1792,15 @@ fn extract_entries(
         }
         if let Some(note) = item.note {
             let path = normalize_archive_entry_path(raw)?;
-            ex.add_notes(vec![SkippedEntry { path, reason: note.to_owned() }]);
+            ex.add_notes(vec![SkippedEntry {
+                path,
+                reason: note.to_owned(),
+            }]);
         }
         match &item.kind {
             Kind::Dir => ex.dir(raw, item.meta)?,
             Kind::Symlink(target) => ex.symlink(raw, target)?,
-            Kind::Hardlink(target)
-                if job.format == ArchiveFormat::Iso && !is_selected(target)? =>
-            {
+            Kind::Hardlink(target) if job.format == ArchiveFormat::Iso && !is_selected(target)? => {
                 alone.entry(target.clone()).or_default().push(item);
             }
             Kind::Hardlink(target) => ex.hardlink(raw, target)?,
@@ -1684,7 +1822,9 @@ fn extract_entries(
         let mut reader = Reader::open(job, latin1)?;
         while let Some(file) = reader.next()? {
             let Kind::File = file.kind else { continue };
-            let Some(links) = alone.remove(&file.name) else { continue };
+            let Some(links) = alone.remove(&file.name) else {
+                continue;
+            };
             let Some(mut content) = reader.content(&file)? else {
                 for item in links {
                     ex.skip(&item.name, PACKED_UNREADABLE)?;
@@ -1715,7 +1855,13 @@ pub fn test(
 ) -> Result<TestSummary, RustyRarError> {
     cancel.check()?;
     let vol_set = single_volume(path, format)?;
-    let job = Job { path, format, cancel, progress: Some(tracker), keeps_names: false };
+    let job = Job {
+        path,
+        format,
+        cancel,
+        progress: Some(tracker),
+        keeps_names: false,
+    };
     let mut skipped = check_file(job, true)?.notes(path);
     let mut sink = TrackedWriter::new(io::sink(), tracker, cancel);
     let (mut files, mut bytes) = (0, 0u64);
@@ -1723,7 +1869,10 @@ pub fn test(
         tracker.set_totals(1, 0);
         let mut stream = Stream::open(job)?;
         bytes = io::copy(&mut stream, &mut sink).map_err(from_io)?;
-        let ending = Ending { extra_data: stream.finish(u64::MAX)?, no_end_mark: false };
+        let ending = Ending {
+            extra_data: stream.finish(u64::MAX)?,
+            no_end_mark: false,
+        };
         skipped.extend(ending.notes(path));
         job.finished();
         files = 1;
@@ -1736,7 +1885,11 @@ pub fn test(
             for item in &scan.items {
                 check_method(format, item)?;
             }
-            let files = scan.items.iter().filter(|i| !matches!(i.kind, Kind::Dir)).count();
+            let files = scan
+                .items
+                .iter()
+                .filter(|i| !matches!(i.kind, Kind::Dir))
+                .count();
             let sizes = scan.items.iter().filter(|i| matches!(i.kind, Kind::File));
             let bytes = sizes.fold(0u64, |sum, i| sum.saturating_add(i.size.unwrap_or(0)));
             tracker.set_totals(files as u64, bytes);
@@ -1747,7 +1900,9 @@ pub fn test(
             normalize_archive_entry_path(&item.name)?;
             tracker.set_current_file(&item.name);
             if let Kind::File = item.kind {
-                let mut content = reader.content(&item)?.ok_or_else(|| packed_unreadable(&item))?;
+                let mut content = reader
+                    .content(&item)?
+                    .ok_or_else(|| packed_unreadable(&item))?;
                 let copied = io::copy(&mut content, &mut sink).map_err(from_io)?;
                 bytes = bytes.saturating_add(copied);
             }
@@ -1778,11 +1933,20 @@ pub fn preview(
     single_volume(path, format)?;
     let limit = (max_preview_bytes_for_entry(entry_path) + 1) as u64;
     let cancel = CancelToken::new();
-    let job = Job { path, format, cancel: &cancel, progress: None, keeps_names: false };
+    let job = Job {
+        path,
+        format,
+        cancel: &cancel,
+        progress: None,
+        keeps_names: false,
+    };
     check_file(job, false)?;
     let mut buf = Vec::new();
     if is_stream(format) {
-        Stream::open(job)?.take(limit).read_to_end(&mut buf).map_err(from_io)?;
+        Stream::open(job)?
+            .take(limit)
+            .read_to_end(&mut buf)
+            .map_err(from_io)?;
         return Ok(build_preview(entry_path, &buf, buf.len() as u64));
     }
 
@@ -1803,7 +1967,9 @@ pub fn preview(
         check_method(format, &item)?;
         buf.clear();
         if let Kind::File = item.kind {
-            let content = reader.content(&item)?.ok_or_else(|| packed_unreadable(&item))?;
+            let content = reader
+                .content(&item)?
+                .ok_or_else(|| packed_unreadable(&item))?;
             content.take(limit).read_to_end(&mut buf).map_err(from_io)?;
         }
         found = Some(item.size.unwrap_or(0));
@@ -1818,7 +1984,9 @@ pub fn preview(
         let mut reader = Reader::open(job, latin1)?;
         while let Some(item) = reader.next()? {
             if is_named(&item, &target) && matches!(item.kind, Kind::File) {
-                let content = reader.content(&item)?.ok_or_else(|| packed_unreadable(&item))?;
+                let content = reader
+                    .content(&item)?
+                    .ok_or_else(|| packed_unreadable(&item))?;
                 content.take(limit).read_to_end(&mut buf).map_err(from_io)?;
                 break;
             }
@@ -1868,7 +2036,9 @@ mod tests {
         header.set_size(5);
         header.set_mode(0o640);
         header.set_mtime(1_000_000_000);
-        builder.append_data(&mut header, "file", &b"hello"[..]).unwrap();
+        builder
+            .append_data(&mut header, "file", &b"hello"[..])
+            .unwrap();
         header.set_size(0);
         header.set_entry_type(tar::EntryType::Symlink);
         builder.append_link(&mut header, "soft", "file").unwrap();
@@ -1878,7 +2048,10 @@ mod tests {
     }
 
     fn open(input: Bytes, cancel: &CancelToken) -> Result<Archive<'_>, RustyRarError> {
-        let mode = Mode::Entries { latin1: false, iso_option: None };
+        let mode = Mode::Entries {
+            latin1: false,
+            iso_option: None,
+        };
         Archive::open(Box::new(input), ArchiveFormat::TarXz, mode, cancel)
     }
 
@@ -1886,10 +2059,22 @@ mod tests {
     #[test]
     fn the_declarations_fit_the_library() {
         let version = unsafe { text(sys::archive_version_string()) }.unwrap();
-        assert!(version.starts_with(b"libarchive 3."), "{}", String::from_utf8_lossy(&version));
+        assert!(
+            version.starts_with(b"libarchive 3."),
+            "{}",
+            String::from_utf8_lossy(&version)
+        );
 
         let cancel = CancelToken::new();
-        let mut archive = open(Bytes { data: tar(), position: 0, trap: None }, &cancel).unwrap();
+        let mut archive = open(
+            Bytes {
+                data: tar(),
+                position: 0,
+                trap: None,
+            },
+            &cancel,
+        )
+        .unwrap();
         let (entry, code) = archive.next().unwrap().unwrap();
         assert_eq!(code, sys::OK);
         unsafe {
@@ -1904,19 +2089,30 @@ mod tests {
             assert_eq!(sys::archive_entry_mtime(entry), 1_000_000_000);
             assert_eq!(sys::archive_entry_mtime_nsec(entry), 0);
             assert_eq!(sys::archive_format(archive.raw) & 0xff0000, sys::FORMAT_TAR);
-            assert_eq!(text(sys::archive_format_name(archive.raw)).unwrap(), b"GNU tar format");
+            assert_eq!(
+                text(sys::archive_format_name(archive.raw)).unwrap(),
+                b"GNU tar format"
+            );
         }
         let mut buf = [0; 9];
         assert_eq!(archive.read_data(&mut buf, Some(5)).unwrap(), 5);
         assert_eq!(&buf[..5], b"hello");
         assert_eq!(archive.read_data(&mut buf, Some(5)).unwrap(), 0);
-        archive.expect_ok(|raw| unsafe { sys::archive_read_data_skip(raw) }).unwrap();
+        archive
+            .expect_ok(|raw| unsafe { sys::archive_read_data_skip(raw) })
+            .unwrap();
         assert!(archive.input_used() >= 517);
 
         let (entry, _) = archive.next().unwrap().unwrap();
-        assert_eq!(unsafe { text(sys::archive_entry_symlink(entry)) }.unwrap(), b"file");
+        assert_eq!(
+            unsafe { text(sys::archive_entry_symlink(entry)) }.unwrap(),
+            b"file"
+        );
         let (entry, _) = archive.next().unwrap().unwrap();
-        assert_eq!(unsafe { text(sys::archive_entry_hardlink(entry)) }.unwrap(), b"file");
+        assert_eq!(
+            unsafe { text(sys::archive_entry_hardlink(entry)) }.unwrap(),
+            b"file"
+        );
         assert!(archive.next().unwrap().is_none());
 
         // The rest: an option that does not exist, and the callbacks for skipping and seeking.
@@ -1927,10 +2123,22 @@ mod tests {
         unsafe {
             let raw = sys::archive_read_new();
             assert_eq!(sys::archive_read_support_format_iso9660(raw), sys::OK);
-            assert_eq!(sys::archive_read_append_filter(raw, sys::FILTER_BZIP2), sys::OK);
-            assert_eq!(sys::archive_read_append_filter(raw, sys::FILTER_XZ), sys::OK);
-            assert_eq!(sys::archive_read_set_skip_callback(raw, skip_callback), sys::OK);
-            assert_eq!(sys::archive_read_set_seek_callback(raw, seek_callback), sys::OK);
+            assert_eq!(
+                sys::archive_read_append_filter(raw, sys::FILTER_BZIP2),
+                sys::OK
+            );
+            assert_eq!(
+                sys::archive_read_append_filter(raw, sys::FILTER_XZ),
+                sys::OK
+            );
+            assert_eq!(
+                sys::archive_read_set_skip_callback(raw, skip_callback),
+                sys::OK
+            );
+            assert_eq!(
+                sys::archive_read_set_seek_callback(raw, seek_callback),
+                sys::OK
+            );
             assert_eq!(sys::archive_read_free(raw), sys::OK);
         }
     }
@@ -1939,7 +2147,14 @@ mod tests {
     fn errors_and_panics_of_the_input_come_out() {
         let cancel = CancelToken::new();
         let read_all = |trap| -> Result<(), RustyRarError> {
-            let mut archive = open(Bytes { data: tar(), position: 0, trap: Some(trap) }, &cancel)?;
+            let mut archive = open(
+                Bytes {
+                    data: tar(),
+                    position: 0,
+                    trap: Some(trap),
+                },
+                &cancel,
+            )?;
             while archive.next()?.is_some() {}
             Ok(())
         };
@@ -1963,7 +2178,10 @@ mod tests {
         assert_eq!(decode("ä".into(), false), ("ä".to_owned(), false));
         assert_eq!(decode("Ã¤".into(), true), ("ä".to_owned(), false));
         assert_eq!(decode("表".into(), true), ("表".to_owned(), false));
-        assert_eq!(decode("A\u{303}\u{a4}".into(), true), ("ä".to_owned(), false));
+        assert_eq!(
+            decode("A\u{303}\u{a4}".into(), true),
+            ("ä".to_owned(), false)
+        );
     }
 
     /// The size is in the second stream, so everything before it must be understood.
@@ -1974,12 +2192,19 @@ mod tests {
         for step in [1, 7, data.len()] {
             let check = |limit| {
                 let mut dictionaries = XzDictionaries::with_limit(limit);
-                data.chunks(step).try_for_each(|part| dictionaries.check(part))?;
-                assert!(matches!(dictionaries.part, XzPart::Stream), "the end was not understood");
+                data.chunks(step)
+                    .try_for_each(|part| dictionaries.check(part))?;
+                assert!(
+                    matches!(dictionaries.part, XzPart::Stream),
+                    "the end was not understood"
+                );
                 Ok::<_, RustyRarError>(())
             };
             check(8 << 20).unwrap();
-            assert!(matches!(check((8 << 20) - 1), Err(RustyRarError::UnsupportedFormat(_))));
+            assert!(matches!(
+                check((8 << 20) - 1),
+                Err(RustyRarError::UnsupportedFormat(_))
+            ));
         }
     }
 

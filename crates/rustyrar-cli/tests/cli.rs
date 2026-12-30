@@ -8,7 +8,11 @@ use std::process::{Command, Output};
 use tempfile::TempDir;
 
 fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_rustyrar")).args(args).current_dir(dir).output().unwrap()
+    Command::new(env!("CARGO_BIN_EXE_rustyrar"))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap()
 }
 
 /// The error output of a command that has to succeed.
@@ -25,11 +29,17 @@ fn skipped_entries_are_printed() {
     fs::create_dir(dir.join("src")).unwrap();
     fs::write(dir.join("src/a"), "a").unwrap();
     symlink("../../secret", dir.join("src/outside")).unwrap();
-    let made = Command::new("mkfifo").arg(dir.join("src/pipe")).status().unwrap();
+    let made = Command::new("mkfifo")
+        .arg(dir.join("src/pipe"))
+        .status()
+        .unwrap();
     assert!(made.success());
 
     let printed = stderr(dir, &["create", "t.7z", "src"]);
-    assert!(printed.contains("\nnote: src/pipe: not a regular file\n"), "{printed}");
+    assert!(
+        printed.contains("\nnote: src/pipe: not a regular file\n"),
+        "{printed}"
+    );
     let printed = stderr(dir, &["extract", "t.7z", "-o", "out"]);
     assert!(printed.contains("\nnote: src/outside: "), "{printed}");
 }
@@ -41,21 +51,36 @@ fn settings_for_7z_are_used() {
     fs::write(dir.join("name.txt"), "text ".repeat(1000)).unwrap();
     let settings = ["--dictionary", "1M", "--word", "64", "--solid-block", "0"];
     let create = ["create", "t.7z", "name.txt", "--level", "ultra", "-p", "pw"];
-    stderr(dir, &[&create[..], &settings, &["--no-encrypt-names"]].concat());
+    stderr(
+        dir,
+        &[&create[..], &settings, &["--no-encrypt-names"]].concat(),
+    );
     let listed = String::from_utf8(run(dir, &["list", "t.7z"]).stdout).unwrap();
     assert!(listed.contains("name.txt"), "{listed}");
     stderr(dir, &create);
     assert!(!run(dir, &["list", "t.7z"]).status.success());
 
     for (args, name) in [
-        (["create", "u.7z", "name.txt", "--dictionary", "1"], "dictionary size"),
-        (["create", "u.7z", "name.txt", "--dictionary", "8G"], "dictionary size"),
+        (
+            ["create", "u.7z", "name.txt", "--dictionary", "1"],
+            "dictionary size",
+        ),
+        (
+            ["create", "u.7z", "name.txt", "--dictionary", "8G"],
+            "dictionary size",
+        ),
         (["create", "u.7z", "name.txt", "--word", "500"], "word size"),
-        (["create", "u.zip", "name.txt", "--word", "64"], "only for 7z"),
+        (
+            ["create", "u.zip", "name.txt", "--word", "64"],
+            "only for 7z",
+        ),
     ] {
         let out = run(dir, &args);
         let printed = String::from_utf8(out.stderr).unwrap();
-        assert!(!out.status.success() && printed.contains(name), "{args:?}: {printed}");
+        assert!(
+            !out.status.success() && printed.contains(name),
+            "{args:?}: {printed}"
+        );
     }
 }
 
@@ -66,10 +91,16 @@ fn settings_that_store_ignores_are_reported() {
     fs::write(dir.join("a"), "a").unwrap();
     let create = ["create", "t.7z", "a", "--level", "store"];
     let printed = stderr(dir, &[&create[..], &["--word", "64"]].concat());
-    assert!(printed.contains("note: --word has no effect with --level store\n"), "{printed}");
+    assert!(
+        printed.contains("note: --word has no effect with --level store\n"),
+        "{printed}"
+    );
     let both = ["--dictionary", "1M", "--word", "64"];
     let printed = stderr(dir, &[&create[..], &both].concat());
-    assert!(printed.contains("note: --dictionary and --word have no effect with"), "{printed}");
+    assert!(
+        printed.contains("note: --dictionary and --word have no effect with"),
+        "{printed}"
+    );
     let printed = stderr(dir, &[&create[..], &["--solid-block", "1M"]].concat());
     assert!(!printed.contains("note: "), "{printed}");
 }
@@ -83,8 +114,13 @@ fn the_help_names_every_format_to_extract() {
         ".zip", ".rar", ".7z", ".tar", ".tar.gz", ".tar.zst", ".gz", ".zst", ".bz2", ".xz",
         ".tar.bz2", ".tar.xz", ".iso", ".cab", ".lha", ".lzh",
     ] {
-        let is_named = [",", ")"].iter().any(|end| help.contains(&format!(" {format}{end}")));
-        assert!(is_named || help.contains(&format!("({format},")), "{format}: {help}");
+        let is_named = [",", ")"]
+            .iter()
+            .any(|end| help.contains(&format!(" {format}{end}")));
+        assert!(
+            is_named || help.contains(&format!("({format},")),
+            "{format}: {help}"
+        );
     }
 }
 
@@ -114,8 +150,14 @@ fn a_list_tells_how_many_entries_are_left_out() {
     let dir = tmp.path();
     for (names, note) in [
         (&["ok"][..], ""),
-        (&["ok", "../a"], "note: 1 entry with an unsafe path is not listed\n"),
-        (&["ok", "../a", "/b"], "note: 2 entries with unsafe paths are not listed\n"),
+        (
+            &["ok", "../a"],
+            "note: 1 entry with an unsafe path is not listed\n",
+        ),
+        (
+            &["ok", "../a", "/b"],
+            "note: 2 entries with unsafe paths are not listed\n",
+        ),
     ] {
         fs::write(dir.join("t.tar"), tar_of(names)).unwrap();
         for args in [&["list", "t.tar"][..], &["list", "t.tar", "--json"]] {
@@ -123,7 +165,10 @@ fn a_list_tells_how_many_entries_are_left_out() {
             assert!(out.status.success(), "{out:?}");
             assert_eq!(String::from_utf8(out.stderr).unwrap(), note);
             let printed = String::from_utf8(out.stdout).unwrap();
-            assert!(printed.contains("ok") && !printed.contains("note: "), "{printed}");
+            assert!(
+                printed.contains("ok") && !printed.contains("note: "),
+                "{printed}"
+            );
         }
     }
 }
@@ -145,7 +190,12 @@ fn modes_from_an_archive_are_limited_by_the_umask() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
     fs::create_dir_all(dir.join("src/open")).unwrap();
-    for (name, mode) in [("src/all", 0o777), ("src/rw", 0o666), ("src/ro", 0o444), ("src/open", 0o777)] {
+    for (name, mode) in [
+        ("src/all", 0o777),
+        ("src/rw", 0o666),
+        ("src/ro", 0o444),
+        ("src/open", 0o777),
+    ] {
         if !dir.join(name).exists() {
             fs::write(dir.join(name), name).unwrap();
         }
@@ -163,7 +213,11 @@ fn modes_from_an_archive_are_limited_by_the_umask() {
             with_umask(dir, umask, &format!("extract {archive} -o {out}"));
             for (name, mode) in ["all", "rw", "ro", "open"].iter().zip(expected) {
                 let meta = fs::metadata(dir.join(&out).join("src").join(name)).unwrap();
-                assert_eq!(meta.permissions().mode() & 0o7777, mode, "{format} {umask} {name}");
+                assert_eq!(
+                    meta.permissions().mode() & 0o7777,
+                    mode,
+                    "{format} {umask} {name}"
+                );
             }
         }
     }
@@ -176,7 +230,10 @@ fn names_that_a_mac_does_not_tell_apart_are_extracted_by_default() {
     let dir = tmp.path();
     fs::write(dir.join("t.tar"), tar_of(&["A.txt", "a.txt"])).unwrap();
     let printed = stderr(dir, &["extract", "t.tar"]);
-    assert!(printed.contains("\nnote: a.txt: extracted as 'a 2.txt'"), "{printed}");
+    assert!(
+        printed.contains("\nnote: a.txt: extracted as 'a 2.txt'"),
+        "{printed}"
+    );
     assert!(dir.join("t/A.txt").is_file() && dir.join("t/a 2.txt").is_file());
 }
 
@@ -184,7 +241,10 @@ fn names_that_a_mac_does_not_tell_apart_are_extracted_by_default() {
 fn slow_creation(dir: &Path) -> std::process::Child {
     use std::process::Stdio;
     // Without content on the disk.
-    fs::File::create(dir.join("zeros")).unwrap().set_len(400 << 20).unwrap();
+    fs::File::create(dir.join("zeros"))
+        .unwrap()
+        .set_len(400 << 20)
+        .unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_rustyrar"))
         .args(["create", "t.tar.gz", "zeros", "--level", "maximum"])
         .current_dir(dir)
@@ -201,11 +261,18 @@ fn slow_creation(dir: &Path) -> std::process::Child {
 }
 
 fn names_in(dir: &Path) -> Vec<String> {
-    fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect()
 }
 
 fn signal(child: &std::process::Child, name: &str) {
-    let sent = Command::new("kill").arg(name).arg(child.id().to_string()).status().unwrap();
+    let sent = Command::new("kill")
+        .arg(name)
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
     assert!(sent.success());
 }
 
@@ -227,7 +294,9 @@ fn a_second_signal_ends_at_once() {
     let tmp = TempDir::new().unwrap();
     let mut child = slow_creation(tmp.path());
     // Both arrive before the program can do anything about the first one.
-    ["-STOP", "-INT", "-TERM", "-CONT"].iter().for_each(|name| signal(&child, name));
+    ["-STOP", "-INT", "-TERM", "-CONT"]
+        .iter()
+        .for_each(|name| signal(&child, name));
     let status = child.wait().unwrap();
     assert!(status.signal().is_some(), "{status}");
 }
@@ -259,5 +328,8 @@ fn a_test_prints_its_notes() {
     assert!(!printed(&tar).contains("note: "));
     tar.truncate(tar.len() - 1024);
     let text = printed(&tar);
-    assert!(text.contains("\nnote: t.tar: the archive has no end mark"), "{text}");
+    assert!(
+        text.contains("\nnote: t.tar: the archive has no end mark"),
+        "{text}"
+    );
 }

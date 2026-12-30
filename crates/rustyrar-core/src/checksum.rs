@@ -91,7 +91,10 @@ fn find_files(
         }
         // With a slash at the end, the system would follow the link.
         let without_slash = path.components().as_path();
-        if fs::symlink_metadata(without_slash).map_err(failed)?.is_symlink() {
+        if fs::symlink_metadata(without_slash)
+            .map_err(failed)?
+            .is_symlink()
+        {
             return Err(RustyRarError::InvalidInput(format!(
                 "'{}' is a link to a folder, and only links to files are followed",
                 path.display()
@@ -103,7 +106,10 @@ fn find_files(
             cancel.check()?;
             let unreadable = |e: walkdir::Error| {
                 let path = e.path().unwrap_or(path).to_path_buf();
-                input_error(&path, e.into_io_error().unwrap_or(io::ErrorKind::Other.into()))
+                input_error(
+                    &path,
+                    e.into_io_error().unwrap_or(io::ErrorKind::Other.into()),
+                )
             };
             let entry = entry.map_err(unreadable)?;
             if entry.file_type().is_file() {
@@ -144,7 +150,11 @@ fn checksum_file(
         let error = io::Error::other("its size changed while it was being read");
         return Err(input_error(&path, error).into());
     }
-    let values = kinds.iter().copied().zip(hashers.into_iter().map(Hasher::finish)).collect();
+    let values = kinds
+        .iter()
+        .copied()
+        .zip(hashers.into_iter().map(Hasher::finish))
+        .collect();
     Ok(FileChecksums { path, size, values })
 }
 

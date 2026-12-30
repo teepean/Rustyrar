@@ -26,7 +26,11 @@ impl Fixture {
         self.path(name)
     }
 
-    fn extract(&self, archive: &Path, selected: &[&str]) -> Result<OperationSummary, RustyRarError> {
+    fn extract(
+        &self,
+        archive: &Path,
+        selected: &[&str],
+    ) -> Result<OperationSummary, RustyRarError> {
         let opts = ExtractOptions {
             archive_path: archive.to_path_buf(),
             target: ExtractTarget::Custom(self.path("dest")),
@@ -35,7 +39,12 @@ impl Fixture {
             overwrite: true,
             name_encoding: Default::default(),
         };
-        extract_archive(&opts, 0, &ProgressTracker::noop("extract"), &CancelToken::new())
+        extract_archive(
+            &opts,
+            0,
+            &ProgressTracker::noop("extract"),
+            &CancelToken::new(),
+        )
     }
 
     fn test(&self, archive: &Path) -> Result<u64, RustyRarError> {
@@ -85,7 +94,9 @@ fn pax(records: &[(&str, &str)]) -> Vec<u8> {
     let mut data = String::new();
     for (key, value) in records {
         let rest = key.len() + value.len() + 3;
-        let len = (rest + 1..).find(|len| len.to_string().len() + rest == *len).unwrap();
+        let len = (rest + 1..)
+            .find(|len| len.to_string().len() + rest == *len)
+            .unwrap();
         data += &format!("{len} {key}={value}\n");
     }
     block("PaxHeader/x", tar::EntryType::XHeader, data.as_bytes())
@@ -159,22 +170,43 @@ fn reads_all_pax_forms_of_sparse_files() {
     ];
     for (form, entry) in [
         ("0.0", form_0_0.concat()),
-        ("0.1", sparse_0_1("3000", "3,5,1000,5,3000,0", b"helloworld")),
-        ("1.0", sparse_1_0("3000", "3\n3\n5\n1000\n5\n3000\n0\n", b"helloworld")),
+        (
+            "0.1",
+            sparse_0_1("3000", "3,5,1000,5,3000,0", b"helloworld"),
+        ),
+        (
+            "1.0",
+            sparse_1_0("3000", "3\n3\n5\n1000\n5\n3000\n0\n", b"helloworld"),
+        ),
         ("only a hole", sparse_1_0("3000", "0\n", b"")),
     ] {
-        let expected = if form == "only a hole" { vec![0; 3000] } else { expected.clone() };
+        let expected = if form == "only a hole" {
+            vec![0; 3000]
+        } else {
+            expected.clone()
+        };
         for suffix in SUFFIXES {
             let fx = Fixture::new();
             let tar = tar_of(&[file("before", b"1"), entry.clone(), file("after", b"2")]);
             let archive = packed(&fx, suffix, &tar);
             let listing = list_archive(&archive, None).unwrap();
-            let listed: Vec<_> = listing.entries.iter().map(|e| (&e.path[..], e.size)).collect();
-            assert_eq!(listed, [("before", 1), ("s", 3000), ("after", 1)], "{form} {suffix}");
+            let listed: Vec<_> = listing
+                .entries
+                .iter()
+                .map(|e| (&e.path[..], e.size))
+                .collect();
+            assert_eq!(
+                listed,
+                [("before", 1), ("s", 3000), ("after", 1)],
+                "{form} {suffix}"
+            );
             assert_eq!(fx.test(&archive).unwrap(), 3002, "{form} {suffix}");
             let summary = fx.extract(&archive, &[]).unwrap();
             assert_eq!(summary.skipped, []);
-            assert!(fs::read(fx.path("dest/s")).unwrap() == expected, "{form} {suffix}");
+            assert!(
+                fs::read(fx.path("dest/s")).unwrap() == expected,
+                "{form} {suffix}"
+            );
             assert_eq!(fs::read(fx.path("dest/after")).unwrap(), b"2");
             match preview_entry(&archive, "s", None).unwrap() {
                 PreviewContent::Binary { size, .. } => assert_eq!(size, 3000),
@@ -187,7 +219,12 @@ fn reads_all_pax_forms_of_sparse_files() {
             let fx = Fixture::new();
             let archive = fx.write("t.tar", &tar_of(&[entry.clone()]));
             let mut tar = std::process::Command::new("/usr/bin/tar");
-            let status = tar.arg("-xf").arg(&archive).arg("-C").arg(fx.path("")).status();
+            let status = tar
+                .arg("-xf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(fx.path(""))
+                .status();
             assert!(status.unwrap().success(), "{form}");
             assert!(fs::read(fx.path("s")).unwrap() == expected, "{form}");
         }
@@ -209,7 +246,8 @@ fn reads_a_long_sparse_map() {
     }
     let fx = Fixture::new();
     let entry = sparse_1_0("100000", &map, &[b'x'; 500]);
-    fx.extract(&fx.write("t.tar", &tar_of(&[entry])), &[]).unwrap();
+    fx.extract(&fx.write("t.tar", &tar_of(&[entry])), &[])
+        .unwrap();
     assert!(fs::read(fx.path("dest/s")).unwrap() == expected);
 }
 
@@ -239,7 +277,10 @@ fn damaged_sparse_maps_are_refused() {
         }
         let tar = tar_of(&[sparse_0_1(size, &numbers.join(","), b"0123456789")]);
         for error in [of_1_0, fx.assert_refused(&tar, &format!("{case}, 0.1"))] {
-            assert!(matches!(error, RustyRarError::Damaged(_)), "{case}: {error:?}");
+            assert!(
+                matches!(error, RustyRarError::Damaged(_)),
+                "{case}: {error:?}"
+            );
         }
     }
     // The archive ends inside the map or the data.
@@ -254,7 +295,11 @@ fn damaged_sparse_maps_are_refused() {
 fn unknown_sparse_forms_are_refused() {
     let fx = Fixture::new();
     for records in [
-        &[("GNU.sparse.major", "2"), ("GNU.sparse.minor", "0"), ("GNU.sparse.name", "s")][..],
+        &[
+            ("GNU.sparse.major", "2"),
+            ("GNU.sparse.minor", "0"),
+            ("GNU.sparse.name", "s"),
+        ][..],
         &[("GNU.sparse.major", "1"), ("GNU.sparse.realsize", "5")],
         &[("GNU.sparse.name", "s")],
         &[("GNU.sparse.something", "s")],
@@ -263,7 +308,10 @@ fn unknown_sparse_forms_are_refused() {
     ] {
         let tar = tar_of(&[file("a", b"1"), pax(records), file("s", b"hello")]);
         let error = fx.assert_refused(&tar, &format!("{records:?}"));
-        assert!(matches!(error, RustyRarError::UnsupportedFormat(_)), "{error:?}");
+        assert!(
+            matches!(error, RustyRarError::UnsupportedFormat(_)),
+            "{error:?}"
+        );
         let error = error.to_string();
         assert!(error.contains("sparse") && error.contains("'s'"), "{error}");
         // The rest of the archive can be read.
@@ -279,7 +327,13 @@ fn unknown_sparse_forms_are_refused() {
 fn an_attribute_with_empty_lines_does_not_hide_the_holes() {
     let mut expected = vec![0; 100];
     expected[7..12].copy_from_slice(b"hello");
-    for attribute in ["1\n\n2", "\n", "\n\n\n", &"\n".repeat(3000), "1\n\n2\n\n\n3\n"] {
+    for attribute in [
+        "1\n\n2",
+        "\n",
+        "\n\n\n",
+        &"\n".repeat(3000),
+        "1\n\n2\n\n\n3\n",
+    ] {
         let new = [
             ("SCHILY.xattr.a", attribute),
             ("GNU.sparse.major", "1"),
@@ -306,7 +360,11 @@ fn an_attribute_with_empty_lines_does_not_hide_the_holes() {
             assert_eq!(list_archive(&archive, None).unwrap().entries[0].size, 100);
             assert_eq!(fx.test(&archive).unwrap(), 100);
             fx.extract(&archive, &[]).unwrap();
-            assert!(fs::read(fx.path("dest/s")).unwrap() == expected, "{} bytes", attribute.len());
+            assert!(
+                fs::read(fx.path("dest/s")).unwrap() == expected,
+                "{} bytes",
+                attribute.len()
+            );
         }
     }
 }
@@ -316,7 +374,10 @@ fn an_unsafe_name_of_a_sparse_file_is_refused() {
     let fx = Fixture::new();
     let mut tar = tar_of(&[sparse_1_0("100", "1\n0\n10\n", b"0123456789")]);
     // The same length, so that the record stays valid.
-    let at = tar.windows(17).position(|w| w == b"GNU.sparse.name=s").unwrap();
+    let at = tar
+        .windows(17)
+        .position(|w| w == b"GNU.sparse.name=s")
+        .unwrap();
     tar[at + 16] = b'/';
     assert!(fx.extract(&fx.write("t.tar", &tar), &[]).is_err());
 }
@@ -331,7 +392,10 @@ fn old_sparse(parts: &[(u64, u64)], size: u64, data: &[u8]) -> Vec<u8> {
     header.set_mode(0o644);
     header.set_mtime(1);
     let field = |number: u64| format!("{number:011o}\0").into_bytes();
-    let fields: Vec<u8> = parts.iter().flat_map(|(start, len)| [field(*start), field(*len)].concat()).collect();
+    let fields: Vec<u8> = parts
+        .iter()
+        .flat_map(|(start, len)| [field(*start), field(*len)].concat())
+        .collect();
     let (first, rest) = fields.split_at(fields.len().min(96));
     let bytes = header.as_mut_bytes();
     bytes[386..386 + first.len()].copy_from_slice(first);
@@ -363,15 +427,28 @@ fn reads_old_sparse_files_with_many_parts() {
         expected[1024 * i + 512..1024 * (i + 1)].fill(i as u8 + 1);
     }
     let fx = Fixture::new();
-    let tar = tar_of(&[file("a", b"1"), old_sparse(&parts, 60 * 1024 + 100, &data), file("z", b"26")]);
+    let tar = tar_of(&[
+        file("a", b"1"),
+        old_sparse(&parts, 60 * 1024 + 100, &data),
+        file("z", b"26"),
+    ]);
     for suffix in SUFFIXES {
         let archive = packed(&fx, suffix, &tar);
-        let sizes: Vec<_> = list_archive(&archive, None).unwrap().entries.iter().map(|e| e.size).collect();
+        let sizes: Vec<_> = list_archive(&archive, None)
+            .unwrap()
+            .entries
+            .iter()
+            .map(|e| e.size)
+            .collect();
         assert_eq!(sizes, [1, 60 * 1024 + 100, 2], "{suffix}");
         fx.extract(&archive, &[]).unwrap();
         assert!(fs::read(fx.path("dest/s")).unwrap() == expected, "{suffix}");
         assert_eq!(fs::read(fx.path("dest/z")).unwrap(), b"26", "{suffix}");
-        assert_eq!(fx.test(&archive).unwrap(), expected.len() as u64 + 3, "{suffix}");
+        assert_eq!(
+            fx.test(&archive).unwrap(),
+            expected.len() as u64 + 3,
+            "{suffix}"
+        );
         fs::remove_dir_all(fx.path("dest")).unwrap();
     }
 }
@@ -382,13 +459,21 @@ fn an_old_sparse_file_with_very_many_parts_is_read_quickly() {
     const PARTS: u64 = 300_000;
     let parts: Vec<_> = (1..=PARTS).map(|i| (512 * i, 0)).collect();
     let fx = Fixture::new();
-    let archive = packed(&fx, "tar.gz", &tar_of(&[old_sparse(&parts, 512 * PARTS, &[]), file("z", b"26")]));
+    let archive = packed(
+        &fx,
+        "tar.gz",
+        &tar_of(&[old_sparse(&parts, 512 * PARTS, &[]), file("z", b"26")]),
+    );
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let tracker = ProgressTracker::noop("test");
-        sender.send(test_archive(&archive, None, &tracker, &CancelToken::new()).map(|s| s.bytes_verified))
+        sender.send(
+            test_archive(&archive, None, &tracker, &CancelToken::new()).map(|s| s.bytes_verified),
+        )
     });
-    let tested = receiver.recv_timeout(std::time::Duration::from_secs(8)).expect("it takes too long");
+    let tested = receiver
+        .recv_timeout(std::time::Duration::from_secs(8))
+        .expect("it takes too long");
     assert_eq!(tested.unwrap(), 512 * PARTS + 2);
 }
 
@@ -408,8 +493,14 @@ fn all_long_lists_of_old_sparse_files_have_a_limit() {
     let archive = build(40);
     assert_eq!(list_archive(&archive, None).unwrap().entries.len(), 40);
     let archive = build(42);
-    for error in [list_archive(&archive, None).map(|_| ()).unwrap_err(), fx.test(&archive).unwrap_err()] {
-        assert!(matches!(error, RustyRarError::UnsupportedFormat(_)), "{error:?}");
+    for error in [
+        list_archive(&archive, None).map(|_| ()).unwrap_err(),
+        fx.test(&archive).unwrap_err(),
+    ] {
+        assert!(
+            matches!(error, RustyRarError::UnsupportedFormat(_)),
+            "{error:?}"
+        );
         assert!(error.to_string().contains("more than 128 MB"), "{error}");
     }
 }
@@ -428,11 +519,21 @@ fn damaged_old_sparse_maps_are_refused() {
     ] {
         let tar = tar_of(&[file("a", b"1"), old_sparse(parts, size, b"0123456789")]);
         let error = fx.assert_refused(&tar, case);
-        assert!(matches!(error, RustyRarError::Damaged(_)), "{case}: {error:?}");
-        assert!(error.to_string().contains("sparse file 's'"), "{case}: {error}");
+        assert!(
+            matches!(error, RustyRarError::Damaged(_)),
+            "{case}: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("sparse file 's'"),
+            "{case}: {error}"
+        );
     }
     // Both forms for one file.
-    let records = [("GNU.sparse.size", "10"), ("GNU.sparse.numblocks", "1"), ("GNU.sparse.map", "0,10")];
+    let records = [
+        ("GNU.sparse.size", "10"),
+        ("GNU.sparse.numblocks", "1"),
+        ("GNU.sparse.map", "0,10"),
+    ];
     let tar = tar_of(&[pax(&records), old_sparse(&[(0, 10)], 10, b"0123456789")]);
     let error = fx.assert_refused(&tar, "both forms");
     assert!(matches!(error, RustyRarError::Damaged(_)), "{error:?}");
@@ -472,22 +573,41 @@ fn data_after_the_end_is_reported() {
             let archive = packed(&fx, suffix, &[&first[..], rest].concat());
             let summary = fx.extract(&archive, &[]).unwrap();
             assert_eq!(summary.files_processed, 1);
-            assert_eq!(summary.skipped.len(), reports, "{suffix}: {:?}", summary.skipped);
-            assert!(summary.skipped.iter().all(|s| s.path == format!("t.{suffix}")));
+            assert_eq!(
+                summary.skipped.len(),
+                reports,
+                "{suffix}: {:?}",
+                summary.skipped
+            );
+            assert!(
+                summary
+                    .skipped
+                    .iter()
+                    .all(|s| s.path == format!("t.{suffix}"))
+            );
             assert_eq!(fx.test_notes(&archive), summary.skipped);
         }
     }
     // Once, even if there is such data in the TAR and after the GZIP.
     let fx = Fixture::new();
     let archive = packed(&fx, "tar.gz", &[&first[..], &second].concat());
-    fs::OpenOptions::new().append(true).open(&archive).unwrap().write_all(b"junk").unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&archive)
+        .unwrap()
+        .write_all(b"junk")
+        .unwrap();
     assert_eq!(fx.extract(&archive, &[]).unwrap().skipped.len(), 1);
 }
 
 /// Such a TAR ends exactly between two entries. It can be cut off there, but some programs write no end.
 #[test]
 fn a_missing_end_mark_is_reported() {
-    let entries = [file("a.txt", b"a"), file("b.txt", b"b"), block("d/", tar::EntryType::Directory, b"")];
+    let entries = [
+        file("a.txt", b"a"),
+        file("b.txt", b"b"),
+        block("d/", tar::EntryType::Directory, b""),
+    ];
     for suffix in SUFFIXES {
         for count in 0..=entries.len() {
             if count == 0 && suffix == "tar" {
@@ -498,7 +618,10 @@ fn a_missing_end_mark_is_reported() {
                 let fx = Fixture::new();
                 let archive = packed(&fx, suffix, &[&whole[..], &vec![0; zeros]].concat());
                 let summary = fx.extract(&archive, &[]).unwrap();
-                let case = format!("{suffix}, {count} entries, {zeros} zeros: {:?}", summary.skipped);
+                let case = format!(
+                    "{suffix}, {count} entries, {zeros} zeros: {:?}",
+                    summary.skipped
+                );
                 assert_eq!(summary.files_processed, count.min(2) as u64, "{case}");
                 assert_eq!(summary.skipped.len(), reports, "{case}");
                 for note in &summary.skipped {
@@ -517,8 +640,14 @@ fn a_missing_end_mark_is_reported() {
 /// The first entry's name is at the start, where other formats have their mark.
 #[test]
 fn names_do_not_change_the_format() {
-    let names =
-        ["BZhang/notes.txt", "BZh9.txt", "MSCF_2026.txt", "MSCF", "a -lh5-.txt", "a -lz5-.txt"];
+    let names = [
+        "BZhang/notes.txt",
+        "BZh9.txt",
+        "MSCF_2026.txt",
+        "MSCF",
+        "a -lh5-.txt",
+        "a -lz5-.txt",
+    ];
     for name in names {
         let ustar = tar_of(&[file(name, b"x")]);
         let mut old = tar::Header::new_old();
@@ -532,7 +661,11 @@ fn names_do_not_change_the_format() {
             // Whatever the file is called.
             for file in ["t.tar", "t"] {
                 let archive = fx.write(file, &tar);
-                assert_eq!(detect_format(&archive).unwrap(), ArchiveFormat::Tar, "{name} {file}");
+                assert_eq!(
+                    detect_format(&archive).unwrap(),
+                    ArchiveFormat::Tar,
+                    "{name} {file}"
+                );
                 assert_eq!(list_archive(&archive, None).unwrap().entries[0].path, name);
             }
         }
@@ -541,7 +674,11 @@ fn names_do_not_change_the_format() {
     // Not enough of a mark, so the extension decides.
     for start in ["BZh", "BZh9", "BZh0\x31AY&SY", "MSCF", "MSCFabcd"] {
         let archive = fx.write("t.tar", start.as_bytes());
-        assert_eq!(detect_format(&archive).unwrap(), ArchiveFormat::Tar, "{start}");
+        assert_eq!(
+            detect_format(&archive).unwrap(),
+            ArchiveFormat::Tar,
+            "{start}"
+        );
     }
 }
 
@@ -567,11 +704,17 @@ fn sparse_files_of_macos_come_out_whole() {
     make("sub/empty", 64 * MB, &[]);
     make("plain", 5600, &[0]);
     let run = |args: &[&str]| {
-        let done = Command::new("/usr/bin/tar").current_dir(fx.path("")).args(args).output();
+        let done = Command::new("/usr/bin/tar")
+            .current_dir(fx.path(""))
+            .args(args)
+            .output();
         assert!(done.unwrap().status.success(), "{args:?}");
     };
     run(&["--format", "pax", "-cf", "t.tar", "-C", "src", "."]);
-    assert!(fs::metadata(fx.path("t.tar")).unwrap().len() < MB, "not sparse");
+    assert!(
+        fs::metadata(fx.path("t.tar")).unwrap().len() < MB,
+        "not sparse"
+    );
     run(&["-czf", "t.tar.gz", "-C", "src", "."]);
     zstd::stream::copy_encode(
         fs::File::open(fx.path("t.tar")).unwrap(),
@@ -587,7 +730,11 @@ fn sparse_files_of_macos_come_out_whole() {
         assert_eq!(listing.total_uncompressed, 256 * MB + 2 * 5600, "{suffix}");
         assert_eq!(fx.test(&archive).unwrap(), 256 * MB + 2 * 5600, "{suffix}");
         let summary = fx.extract(&archive, &[]).unwrap();
-        assert_eq!((summary.files_processed, summary.skipped.len()), (4, 0), "{suffix}");
+        assert_eq!(
+            (summary.files_processed, summary.skipped.len()),
+            (4, 0),
+            "{suffix}"
+        );
         let same = Command::new("/usr/bin/diff")
             .arg("-r")
             .args([fx.path("system"), fx.path("dest")])

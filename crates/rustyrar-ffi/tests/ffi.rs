@@ -2,7 +2,8 @@
 #![cfg(unix)]
 
 use rustyrar_ffi::{
-    rr_call, rr_call_checked, rr_job, rr_job_cancel, rr_job_free, rr_job_new, rr_job_set_paused, rr_string_free,
+    rr_call, rr_call_checked, rr_job, rr_job_cancel, rr_job_free, rr_job_new, rr_job_set_paused,
+    rr_string_free,
 };
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -79,14 +80,24 @@ unsafe extern "C" fn may_replace(ctx: *mut c_void, path: *const c_char) -> bool 
 fn call_text(op: &str, request: &str, job: Option<&Job>, watcher: Option<&Watcher<'_>>) -> Value {
     let (op, request) = (CString::new(op).unwrap(), CString::new(request).unwrap());
     let job = job.map_or(ptr::null_mut(), |job| job.0);
-    let ctx = watcher.map_or(ptr::null_mut(), |w| ptr::from_ref(w).cast_mut().cast::<c_void>());
+    let ctx = watcher.map_or(ptr::null_mut(), |w| {
+        ptr::from_ref(w).cast_mut().cast::<c_void>()
+    });
     let asks = watcher.is_some_and(|w| w.on_question.is_some());
     let (op, request) = (op.as_ptr(), request.as_ptr());
     let on_progress = watcher.map(|_| progress as _);
     let on_conflict = asks.then_some(conflict as _);
     unsafe {
         take(if watcher.is_some_and(|w| w.on_replace.is_some()) {
-            rr_call_checked(op, request, job, on_progress, on_conflict, Some(may_replace), ctx)
+            rr_call_checked(
+                op,
+                request,
+                job,
+                on_progress,
+                on_conflict,
+                Some(may_replace),
+                ctx,
+            )
         } else {
             rr_call(op, request, job, on_progress, on_conflict, ctx)
         })
@@ -137,20 +148,35 @@ impl Fixture {
     }
 
     /// An archive of the inputs. Its names can be read without the password.
-    fn pack(&self, name: &str, format: &str, inputs: &[PathBuf], password: Option<&str>) -> PathBuf {
+    fn pack(
+        &self,
+        name: &str,
+        format: &str,
+        inputs: &[PathBuf],
+        password: Option<&str>,
+    ) -> PathBuf {
         let mut request = create(inputs, &self.path(name), format);
         request["password"] = json!(password);
-        let mut advanced = ok(call("sevenz_defaults", json!({"level": "store", "totalBytes": 0})));
+        let mut advanced = ok(call(
+            "sevenz_defaults",
+            json!({"level": "store", "totalBytes": 0}),
+        ));
         advanced["encryptNames"] = json!(false);
         request["advanced"] = advanced;
-        ok(call("create", request))["outputPath"].as_str().unwrap().into()
+        ok(call("create", request))["outputPath"]
+            .as_str()
+            .unwrap()
+            .into()
     }
 
     /// The names in the folder `out`, also of temporary files.
     fn out(&self) -> Vec<String> {
-        let Ok(entries) = fs::read_dir(self.path("out")) else { return Vec::new() };
-        let mut names: Vec<_> =
-            entries.map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        let Ok(entries) = fs::read_dir(self.path("out")) else {
+            return Vec::new();
+        };
+        let mut names: Vec<_> = entries
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
         names.sort();
         names
     }
@@ -176,7 +202,10 @@ const LARGE: usize = 64 << 20;
 /// A file with a hole takes no space.
 fn large(fx: &Fixture) -> PathBuf {
     let path = fx.path("large");
-    fs::File::create(&path).unwrap().set_len(LARGE as u64).unwrap();
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(LARGE as u64)
+        .unwrap();
     path
 }
 
@@ -189,14 +218,27 @@ fn number(value: &Value, field: &str) -> f64 {
 #[test]
 fn list_round_trip() {
     let fx = Fixture::new();
-    let inputs = [fx.write("ä 1.txt", b"some data"), fx.write("d/b", b"b").with_file_name("")];
+    let inputs = [
+        fx.write("ä 1.txt", b"some data"),
+        fx.write("d/b", b"b").with_file_name(""),
+    ];
     let archive = fx.pack("t.zip", "zip", &inputs, None);
     // Fields that are not known are ignored.
-    let listing = ok(call("list", json!({"path": archive, "password": null, "new": [1]})));
+    let listing = ok(call(
+        "list",
+        json!({"path": archive, "password": null, "new": [1]}),
+    ));
     assert_eq!(listing["archivePath"], json!(archive));
-    assert_eq!((&listing["format"], &listing["entryCount"]), (&json!("zip"), &json!(2)));
-    let names: Vec<_> =
-        listing["entries"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap()).collect();
+    assert_eq!(
+        (&listing["format"], &listing["entryCount"]),
+        (&json!("zip"), &json!(2))
+    );
+    let names: Vec<_> = listing["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
     assert_eq!(names, ["ä 1.txt", "d", "d/b"]);
     assert_eq!(listing["entries"][0]["size"], 9);
     assert!(listing.get("zipBombRatio").is_none());
@@ -215,38 +257,66 @@ fn every_operation_replies() {
     };
     let last = |event: Option<Value>| {
         let event = event.expect("there is always a last event");
-        assert_eq!((number(&event, "percent"), &event["filesDone"]), (100.0, &json!(1)), "{event}");
+        assert_eq!(
+            (number(&event, "percent"), &event["filesDone"]),
+            (100.0, &json!(1)),
+            "{event}"
+        );
         event["operation"].as_str().unwrap().to_owned()
     };
 
     let archive = fx.path("t.7z");
     let (summary, event) = work("create", create(&[input.clone()], &archive, "seven_z"));
-    assert_eq!((&summary["outputPath"], &summary["filesProcessed"]), (&json!(archive), &json!(1)));
+    assert_eq!(
+        (&summary["outputPath"], &summary["filesProcessed"]),
+        (&json!(archive), &json!(1))
+    );
     assert_eq!(last(event), "create");
 
     let (summary, event) = work("test", json!({"path": archive}));
-    assert_eq!((&summary["ok"], &summary["bytesVerified"]), (&json!(true), &json!(3)));
+    assert_eq!(
+        (&summary["ok"], &summary["bytesVerified"]),
+        (&json!(true), &json!(3))
+    );
     assert_eq!(summary["skipped"], json!([]));
     // This one has no totals.
     assert_eq!(event.unwrap()["filesDone"], 1);
 
     let (summary, event) = work("extract", fx.extract(&archive));
-    assert_eq!((&summary["outputPath"], &summary["skipped"]), (&json!(fx.path("out")), &json!([])));
+    assert_eq!(
+        (&summary["outputPath"], &summary["skipped"]),
+        (&json!(fx.path("out")), &json!([]))
+    );
     assert_eq!(last(event), "extract");
     assert_eq!(fs::read(fx.path("out/a.txt")).unwrap(), b"abc");
 
     let request = json!({"path": archive, "entry": "a.txt", "dir": fx.path("out")});
     let (entry, event) = work("extract_entry", request);
-    assert_eq!(entry, json!({"path": fx.path("out/a 2.txt"), "skipped": []}));
+    assert_eq!(
+        entry,
+        json!({"path": fx.path("out/a 2.txt"), "skipped": []})
+    );
     assert_eq!(last(event), "extract_entry");
 
-    let (sums, event) = work("checksum", json!({"paths": [input], "kinds": ["crc32", "md5"]}));
-    let values = json!([["crc32", "352441C2"], ["md5", "900150983cd24fb0d6963f7d28e17f72"]]);
+    let (sums, event) = work(
+        "checksum",
+        json!({"paths": [input], "kinds": ["crc32", "md5"]}),
+    );
+    let values = json!([
+        ["crc32", "352441C2"],
+        ["md5", "900150983cd24fb0d6963f7d28e17f72"]
+    ]);
     assert_eq!(sums, json!([{"path": input, "size": 3, "values": values}]));
     assert_eq!(last(event), "checksum");
 
-    let (defaults, event) = work("sevenz_defaults", json!({"level": "ultra", "totalBytes": 1 << 20}));
-    assert_eq!((&defaults["wordSize"], &defaults["dictionarySize"]), (&json!(273), &json!(1 << 20)));
+    let (defaults, event) = work(
+        "sevenz_defaults",
+        json!({"level": "ultra", "totalBytes": 1 << 20}),
+    );
+    assert_eq!(
+        (&defaults["wordSize"], &defaults["dictionarySize"]),
+        (&json!(273), &json!(1 << 20))
+    );
     assert_eq!(event, None);
 
     let request = json!({"path": "/x/a.tar.gz", "target": {"mode": "to_folder"}});
@@ -263,16 +333,19 @@ fn wrong_password_code() {
     let input = fx.write("a", b"some data");
     for format in ["zip", "seven_z"] {
         let archive = fx.pack(format, format, &[input.clone()], Some("right"));
-        for (password, code) in
-            [(json!(null), "password_required"), (json!(""), "password_required"), (json!("wrong"), "invalid_password")]
-        {
+        for (password, code) in [
+            (json!(null), "password_required"),
+            (json!(""), "password_required"),
+            (json!("wrong"), "invalid_password"),
+        ] {
             let mut request = fx.extract(&archive);
             request["password"] = password.clone();
             assert_code(&call("extract", request), code);
             assert!(fx.out().is_empty());
             let request = json!({"path": archive, "password": password});
             assert_code(&call("test", request), code);
-            let request = json!({"path": archive, "password": password, "entry": "a", "dir": fx.path("out")});
+            let request =
+                json!({"path": archive, "password": password, "entry": "a", "dir": fx.path("out")});
             assert_code(&call("extract_entry", request), code);
         }
         ok(call("test", json!({"path": archive, "password": "right"})));
@@ -304,8 +377,14 @@ fn every_problem_has_its_code() {
     let sums = |path: &Path| call("checksum", json!({"paths": [path], "kinds": []}));
     assert_code(&sums(&fx.path("none")), "io");
     assert_code(&call("list", json!({"path": input})), "unsupported");
-    assert_code(&call("create", create(&[input.clone()], &fx.path("t.rar"), "rar")), "unsupported");
-    assert_code(&call("create", create(&[], &fx.path("t.zip"), "zip")), "invalid_request");
+    assert_code(
+        &call("create", create(&[input.clone()], &fx.path("t.rar"), "rar")),
+        "unsupported",
+    );
+    assert_code(
+        &call("create", create(&[], &fx.path("t.zip"), "zip")),
+        "invalid_request",
+    );
     let request = json!({"path": zip, "entry": "none", "dir": fx.path("out")});
     assert_code(&call("extract_entry", request), "invalid_request");
 
@@ -336,7 +415,11 @@ fn damaged_archives_have_their_own_code() {
     ] {
         let bytes = fs::read(fx.pack(name, format, &[input.clone()], None)).unwrap();
         // TAR has a checksum only for its header.
-        let at = if format == "tar" { 100 } else { bytes.len() / 2 };
+        let at = if format == "tar" {
+            100
+        } else {
+            bytes.len() / 2
+        };
         assert_damaged(&fx, name, &bytes, Some(at));
     }
     let bytes = rar(0, &noise());
@@ -353,7 +436,10 @@ fn damaged_archives_that_macos_reads_have_the_same_code() {
     let fx = Fixture::new();
     fx.write("src/a", &noise());
     let run = |tool: &str, args: &[&str]| {
-        let status = Command::new(tool).args(args).current_dir(fx.path("")).status();
+        let status = Command::new(tool)
+            .args(args)
+            .current_dir(fx.path(""))
+            .status();
         assert!(status.unwrap().success(), "{tool} {args:?}");
     };
     for (name, args) in [
@@ -364,15 +450,34 @@ fn damaged_archives_that_macos_reads_have_the_same_code() {
     ] {
         run("/usr/bin/tar", &[args, &[name, "-C", "src", "a"]].concat());
     }
-    run("/usr/bin/hdiutil", &["makehybrid", "-quiet", "-iso", "-joliet", "-o", "t.iso", "src"]);
+    run(
+        "/usr/bin/hdiutil",
+        &[
+            "makehybrid",
+            "-quiet",
+            "-iso",
+            "-joliet",
+            "-o",
+            "t.iso",
+            "src",
+        ],
+    );
     for name in ["cab_2.cab", "lha_header2.lzh"] {
         let samples = "../rustyrar-core/tests/fixtures/libarchive";
-        let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join(samples).join(name);
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(samples)
+            .join(name);
         fs::copy(sample, fx.path(name)).unwrap();
     }
-    for name in
-        ["a.bz2", "a.xz", "t.tar.bz2", "t.tar.xz", "t.iso", "cab_2.cab", "lha_header2.lzh"]
-    {
+    for name in [
+        "a.bz2",
+        "a.xz",
+        "t.tar.bz2",
+        "t.tar.xz",
+        "t.iso",
+        "cab_2.cab",
+        "lha_header2.lzh",
+    ] {
         ok(call("test", json!({"path": fx.path(name)})));
         let mut bytes = fs::read(fx.path(name)).unwrap();
         // An ISO ends with padding.
@@ -393,8 +498,16 @@ fn assert_damaged(fx: &Fixture, name: &str, bytes: &[u8], at: Option<usize>) {
     });
     let cut = fx.write(&format!("cut/{name}"), &bytes[..bytes.len() / 2]);
     for archive in changed.into_iter().chain([cut]) {
-        for reply in [call("test", json!({"path": archive})), call("extract", fx.extract(&archive))] {
-            assert_eq!(reply["error"]["code"], "damaged", "{}: {reply}", archive.display());
+        for reply in [
+            call("test", json!({"path": archive})),
+            call("extract", fx.extract(&archive)),
+        ] {
+            assert_eq!(
+                reply["error"]["code"],
+                "damaged",
+                "{}: {reply}",
+                archive.display()
+            );
         }
         assert!(fx.out().is_empty());
     }
@@ -425,17 +538,26 @@ fn archives_that_ask_for_too_much_are_unsupported() {
         xz.extend([0; 40]);
         archives.push(("a.xz", xz));
         let mut lha = b"\x17\0-lh1-\x09\0\0\0\x09\0\0\0\0\0\0\0\x20\0\x01a\0\0".to_vec();
-        lha[1] = lha[2..].iter().fold(0, |sum: u8, byte| sum.wrapping_add(*byte));
+        lha[1] = lha[2..]
+            .iter()
+            .fold(0, |sum: u8, byte| sum.wrapping_add(*byte));
         lha.extend(b"some data\0");
         archives.push(("t.lzh", lha));
     }
     for (name, bytes) in archives {
         let path = fx.write(name, &bytes);
-        let entry = if name.starts_with("t.tar") { "none" } else { "a" };
+        let entry = if name.starts_with("t.tar") {
+            "none"
+        } else {
+            "a"
+        };
         for reply in [
             call("test", json!({"path": path})),
             call("extract", fx.extract(&path)),
-            call("extract_entry", json!({"path": path, "entry": entry, "dir": fx.path("out")})),
+            call(
+                "extract_entry",
+                json!({"path": path, "entry": entry, "dir": fx.path("out")}),
+            ),
         ] {
             assert_eq!(reply["error"]["code"], "unsupported", "{name}: {reply}");
         }
@@ -454,15 +576,28 @@ fn a_rar_cut_off_in_a_header_is_damaged() {
     let fx = Fixture::new();
     let data = b"some data";
     let size = (data.len() as u32).to_le_bytes();
-    let details = [&[3][..], &crc32(data).to_le_bytes(), &[0, 0, 0x21, 0x50, 29, 0x30, 1, 0]];
-    let file = [&size, &size, &details.concat()[..], &[0xa4, 0x81, 0, 0, b'a']].concat();
+    let details = [
+        &[3][..],
+        &crc32(data).to_le_bytes(),
+        &[0, 0, 0x21, 0x50, 29, 0x30, 1, 0],
+    ];
+    let file = [
+        &size,
+        &size,
+        &details.concat()[..],
+        &[0xa4, 0x81, 0, 0, b'a'],
+    ]
+    .concat();
     let header = block(0x74, 0x8000, &file);
     let start = [b"Rar!\x1a\x07\0".to_vec(), block(0x73, 0, &[0; 6])].concat();
     let whole = [&start[..], &header, data, &block(0x7b, 0x4000, b"")].concat();
     ok(call("test", json!({"path": fx.write("t.rar", &whole)})));
     for len in 1..header.len() {
         let path = fx.write("cut.rar", &whole[..start.len() + len]);
-        for reply in [call("test", json!({"path": path})), call("extract", fx.extract(&path))] {
+        for reply in [
+            call("test", json!({"path": path})),
+            call("extract", fx.extract(&path)),
+        ] {
             assert_eq!(reply["error"]["code"], "damaged", "{len}: {reply}");
         }
     }
@@ -484,7 +619,10 @@ fn a_rar_without_its_last_record_ends_too_early() {
     let note = json!([{"path": "t.rar", "reason": TEXT}]);
     assert_eq!(ok(call("extract", fx.extract(&archive)))["skipped"], note);
     let entry = |name: &str| {
-        call("extract_entry", json!({"path": archive, "entry": name, "dir": fx.path("out")}))
+        call(
+            "extract_entry",
+            json!({"path": archive, "entry": name, "dir": fx.path("out")}),
+        )
     };
     assert_eq!(ok(entry("a"))["skipped"], note);
     is_damaged(entry("b"));
@@ -515,9 +653,12 @@ fn create_overwrites_unless_it_is_told_not_to() {
 fn a_missing_volume_is_named() {
     let fx = Fixture::new();
     let input = fx.write("a", &noise());
-    for (name, format) in
-        [("t.zip", "zip"), ("t.7z", "seven_z"), ("t.tar.gz", "tar_gz"), ("t.tar.zst", "tar_zst")]
-    {
+    for (name, format) in [
+        ("t.zip", "zip"),
+        ("t.7z", "seven_z"),
+        ("t.tar.gz", "tar_gz"),
+        ("t.tar.zst", "tar_zst"),
+    ] {
         let mut request = create(&[input.clone()], &fx.path(name), format);
         request["volumeSize"] = json!(4096);
         let summary = ok(call("create", request));
@@ -527,7 +668,10 @@ fn a_missing_volume_is_named() {
         let replies = |lost: u64, code: &str| {
             fs::rename(volume(lost), fx.path("lost")).unwrap();
             let first = volume(1);
-            for reply in [call("test", json!({"path": first})), call("extract", fx.extract(&first))] {
+            for reply in [
+                call("test", json!({"path": first})),
+                call("extract", fx.extract(&first)),
+            ] {
                 assert_code(&reply, code);
                 let text = reply["error"]["message"].as_str().unwrap();
                 assert!(text.contains(&format!("{name}.{lost:03}")), "{text}");
@@ -546,7 +690,12 @@ fn a_password_can_have_a_zero_byte_unless_the_format_forbids_it() {
     let fx = Fixture::new();
     let password = "hunter2\0x";
     for format in ["zip", "seven_z"] {
-        let archive = fx.pack(format, format, &[fx.write("a", b"some data")], Some(password));
+        let archive = fx.pack(
+            format,
+            format,
+            &[fx.write("a", b"some data")],
+            Some(password),
+        );
         ok(call("test", json!({"path": archive, "password": password})));
         let wrong = json!({"path": archive, "password": "hunter2"});
         assert_code(&call("test", wrong), "invalid_password");
@@ -563,7 +712,10 @@ fn a_password_can_have_a_zero_byte_unless_the_format_forbids_it() {
     ] {
         assert_code(&reply, "invalid_request");
         let text = reply["error"]["message"].as_str().unwrap();
-        assert!(text.contains("password") && !text.contains("hunter2"), "{text}");
+        assert!(
+            text.contains("password") && !text.contains("hunter2"),
+            "{text}"
+        );
     }
     assert!(fx.out().is_empty());
 }
@@ -585,7 +737,14 @@ fn noise() -> Vec<u8> {
 fn rar(method: usize, data: &[u8]) -> Vec<u8> {
     let size = vint(data.len());
     let file = [
-        &[2, 2][..], &size, &[4], &size, &[0], &crc32(data).to_le_bytes(), &vint(method), &[1, 1, b'a'],
+        &[2, 2][..],
+        &size,
+        &[4],
+        &size,
+        &[0],
+        &crc32(data).to_le_bytes(),
+        &vint(method),
+        &[1, 1, b'a'],
     ];
     let start = [&b"Rar!\x1a\x07\x01\0"[..], &rar_block(&[1, 0, 0])].concat();
     assert_eq!(start.len(), RAR_START);
@@ -616,16 +775,30 @@ fn vint(mut n: usize) -> Vec<u8> {
 
 fn crc32(data: &[u8]) -> u32 {
     !data.iter().fold(!0, |crc, byte| {
-        (0..8).fold(crc ^ u32::from(*byte), |crc, _| crc >> 1 ^ (crc & 1) * 0xedb8_8320)
+        (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+            crc >> 1 ^ (crc & 1) * 0xedb8_8320
+        })
     })
 }
 
 #[test]
 fn bad_json_is_invalid_request() {
-    for request in ["", "{", "[]", "null", "7", "{\"path\": }", "{\"path\": 7}", "{} {}"] {
+    for request in [
+        "",
+        "{",
+        "[]",
+        "null",
+        "7",
+        "{\"path\": }",
+        "{\"path\": 7}",
+        "{} {}",
+    ] {
         assert_code(&call_text("list", request, None, None), "invalid_request");
     }
-    assert_code(&call_text("no such op", "{}", None, None), "invalid_request");
+    assert_code(
+        &call_text("no such op", "{}", None, None),
+        "invalid_request",
+    );
 
     let message = |op: &str, request: Value| {
         let reply = call(op, request);
@@ -637,7 +810,8 @@ fn bad_json_is_invalid_request() {
     assert!(message("checksum", json!({"paths": []})).contains("'kinds'"));
     let custom = json!({"path": "/a.zip", "target": {"mode": "custom"}});
     assert!(message("destination", custom).contains("'path'"));
-    let mut request = json!({"archivePath": "/a", "target": {"mode": "here"}, "selectedEntries": []});
+    let mut request =
+        json!({"archivePath": "/a", "target": {"mode": "here"}, "selectedEntries": []});
     assert!(message("extract", request.clone()).contains("'overwrite'"));
 
     // A password never comes back, wherever it was put.
@@ -656,12 +830,33 @@ fn null_arguments_do_not_crash() {
     let (op, request) = (c"list".as_ptr(), c"{}".as_ptr());
     let null = ptr::null();
     for (op, request) in [(null, null), (op, null), (null, request)] {
-        let reply = unsafe { take(rr_call(op, request, ptr::null_mut(), None, None, ptr::null_mut())) };
+        let reply = unsafe {
+            take(rr_call(
+                op,
+                request,
+                ptr::null_mut(),
+                None,
+                None,
+                ptr::null_mut(),
+            ))
+        };
         assert_code(&reply, "invalid_request");
     }
     // Not UTF-8.
-    for (op, request) in [(op, c"{\"path\": \"\xff\"}".as_ptr()), (c"\xff".as_ptr(), request)] {
-        let reply = unsafe { take(rr_call(op, request, ptr::null_mut(), None, None, ptr::null_mut())) };
+    for (op, request) in [
+        (op, c"{\"path\": \"\xff\"}".as_ptr()),
+        (c"\xff".as_ptr(), request),
+    ] {
+        let reply = unsafe {
+            take(rr_call(
+                op,
+                request,
+                ptr::null_mut(),
+                None,
+                None,
+                ptr::null_mut(),
+            ))
+        };
         assert_code(&reply, "invalid_request");
     }
     unsafe {
@@ -681,7 +876,10 @@ fn mid_way<'a>(act: impl Fn() + Sync + 'a) -> Watcher<'a> {
             act();
         }
     };
-    Watcher { on_event: Some(Box::new(on_event)), ..Watcher::default() }
+    Watcher {
+        on_event: Some(Box::new(on_event)),
+        ..Watcher::default()
+    }
 }
 
 #[test]
@@ -693,7 +891,8 @@ fn cancel_from_another_thread() {
     let watcher = mid_way(|| started.lock().unwrap().send(()).unwrap_or(()));
     let request = json!({"paths": [large(&fx)], "kinds": ["sha1", "sha256", "sha512", "md5"]});
     let reply = thread::scope(|scope| {
-        let work = scope.spawn(|| call_text("checksum", &request.to_string(), Some(&job), Some(&watcher)));
+        let work =
+            scope.spawn(|| call_text("checksum", &request.to_string(), Some(&job), Some(&watcher)));
         wait.recv_timeout(Duration::from_secs(60)).unwrap();
         job.cancel();
         work.join().unwrap()
@@ -705,8 +904,14 @@ fn cancel_from_another_thread() {
 
     // It stays cancelled, and a pause does not change that.
     job.set_paused(true);
-    for (op, request) in [("checksum", request), ("list", json!({"path": "/none.zip"}))] {
-        assert_code(&call_text(op, &request.to_string(), Some(&job), None), "cancelled");
+    for (op, request) in [
+        ("checksum", request),
+        ("list", json!({"path": "/none.zip"})),
+    ] {
+        assert_code(
+            &call_text(op, &request.to_string(), Some(&job), None),
+            "cancelled",
+        );
     }
 }
 
@@ -723,7 +928,11 @@ fn a_list_can_be_paused_and_cancelled() {
             let work = scope.spawn(|| call_text("list", &request, Some(&job), None));
             thread::sleep(Duration::from_millis(200));
             assert!(!work.is_finished());
-            if cancels { job.cancel() } else { job.set_paused(false) }
+            if cancels {
+                job.cancel()
+            } else {
+                job.set_paused(false)
+            }
             work.join().unwrap()
         });
         if cancels {
@@ -747,7 +956,12 @@ fn a_cancelled_extraction_leaves_nothing() {
         *was_there.lock().unwrap() |= !fx.out().is_empty();
         job.cancel();
     });
-    let reply = call_text("extract", &fx.extract(&archive).to_string(), Some(&job), Some(&watcher));
+    let reply = call_text(
+        "extract",
+        &fx.extract(&archive).to_string(),
+        Some(&job),
+        Some(&watcher),
+    );
     assert_code(&reply, "cancelled");
     assert!(*was_there.lock().unwrap());
     assert!(!fx.path("out").exists());
@@ -767,12 +981,18 @@ fn pause_from_another_thread() {
         assert!(!work.is_finished());
         {
             let events = watcher.events.lock().unwrap();
-            assert!(events.len() >= 2 && events.iter().all(|e| e["paused"] == true), "{events:?}");
+            assert!(
+                events.len() >= 2 && events.iter().all(|e| e["paused"] == true),
+                "{events:?}"
+            );
         }
         job.set_paused(false);
         ok(work.join().unwrap());
     });
-    assert_eq!(watcher.events.lock().unwrap().last().unwrap()["paused"], false);
+    assert_eq!(
+        watcher.events.lock().unwrap().last().unwrap()["paused"],
+        false
+    );
 }
 
 #[test]
@@ -787,10 +1007,18 @@ fn a_busy_job_is_refused() {
         thread::sleep(Duration::from_millis(200));
         let reply = call_text("destination", "{}", Some(&job), None);
         assert_code(&reply, "invalid_request");
-        assert!(reply["error"]["message"].as_str().unwrap().contains("job"), "{reply}");
+        assert!(
+            reply["error"]["message"].as_str().unwrap().contains("job"),
+            "{reply}"
+        );
         // Another one is free.
         let request = json!({"level": "fast", "totalBytes": 1}).to_string();
-        ok(call_text("sevenz_defaults", &request, Some(&Job::new()), None));
+        ok(call_text(
+            "sevenz_defaults",
+            &request,
+            Some(&Job::new()),
+            None,
+        ));
         job.set_paused(false);
         ok(work.join().unwrap());
     });
@@ -801,15 +1029,37 @@ fn a_busy_job_is_refused() {
 
 #[test]
 fn conflict_callback_is_used() {
-    let answers = [(0, vec!["new"], 0), (1, vec!["old", "new"], 0), (2, vec!["old"], 1), (7, vec!["old"], 1), (-1, vec!["old"], 1)];
+    let answers = [
+        (0, vec!["new"], 0),
+        (1, vec!["old", "new"], 0),
+        (2, vec!["old"], 1),
+        (7, vec!["old"], 1),
+        (-1, vec!["old"], 1),
+    ];
     for (answer, expected, skipped) in answers {
         let fx = Fixture::new();
         let archive = fx.pack("t.zip", "zip", &[fx.write("ä.txt", b"new")], None);
         fx.write("out/ä.txt", b"old");
-        let watcher = Watcher { on_question: Some(Box::new(move |_| answer)), ..Watcher::default() };
-        let reply = call_text("extract", &fx.extract(&archive).to_string(), None, Some(&watcher));
-        assert_eq!(ok(reply)["skipped"].as_array().unwrap().len(), skipped, "{answer}");
-        assert_eq!(*watcher.questions.lock().unwrap(), [fx.path("out/ä.txt")], "{answer}");
+        let watcher = Watcher {
+            on_question: Some(Box::new(move |_| answer)),
+            ..Watcher::default()
+        };
+        let reply = call_text(
+            "extract",
+            &fx.extract(&archive).to_string(),
+            None,
+            Some(&watcher),
+        );
+        assert_eq!(
+            ok(reply)["skipped"].as_array().unwrap().len(),
+            skipped,
+            "{answer}"
+        );
+        assert_eq!(
+            *watcher.questions.lock().unwrap(),
+            [fx.path("out/ä.txt")],
+            "{answer}"
+        );
         let mut texts = vec![fs::read_to_string(fx.path("out/ä.txt")).unwrap()];
         texts.extend(fs::read_to_string(fx.path("out/ä 2.txt")));
         assert_eq!(texts, expected, "{answer}");
@@ -860,7 +1110,11 @@ fn the_replace_callback_has_the_last_word() {
         }
         let checked = Mutex::new(Vec::new());
         let on_replace = |path: &Path| {
-            assert_eq!(fs::read(path).unwrap(), b"old", "asked before it is replaced");
+            assert_eq!(
+                fs::read(path).unwrap(),
+                b"old",
+                "asked before it is replaced"
+            );
             checked.lock().unwrap().push(path.to_path_buf());
             allowed
         };
@@ -871,16 +1125,27 @@ fn the_replace_callback_has_the_last_word() {
         };
         let mut request = fx.extract(&archive);
         request["overwrite"] = json!(!asks);
-        let reply = ok(call_text("extract", &request.to_string(), None, Some(&watcher)));
+        let reply = ok(call_text(
+            "extract",
+            &request.to_string(),
+            None,
+            Some(&watcher),
+        ));
         assert_eq!(reply["filesProcessed"], 4);
         assert_eq!(reply["skipped"], json!([]));
-        assert_eq!(*checked.lock().unwrap(), ["a", "hard", "soft"].map(|n| fx.path("out").join(n)));
+        assert_eq!(
+            *checked.lock().unwrap(),
+            ["a", "hard", "soft"].map(|n| fx.path("out").join(n))
+        );
         let read = |name: &str| fs::read_to_string(fx.path("out").join(name)).unwrap();
         if allowed {
             assert_eq!(fx.out(), ["a", "hard", "last", "soft"]);
             assert_eq!((read("a"), read("hard")), ("new".into(), "new".into()));
         } else {
-            assert_eq!(fx.out(), ["a", "a 2", "hard", "hard 2", "last", "soft", "soft 2"]);
+            assert_eq!(
+                fx.out(),
+                ["a", "a 2", "hard", "hard 2", "last", "soft", "soft 2"]
+            );
             for name in ["a", "hard", "soft"] {
                 assert_eq!(read(name), "old");
             }
@@ -907,7 +1172,10 @@ fn a_cancel_during_the_replace_callback_takes_effect_after_it() {
             ..Watcher::default()
         };
         let request = fx.extract(&archive).to_string();
-        assert_code(&call_text("extract", &request, Some(&job), Some(&watcher)), "cancelled");
+        assert_code(
+            &call_text("extract", &request, Some(&job), Some(&watcher)),
+            "cancelled",
+        );
         assert_eq!(fx.out(), ["soft"]);
         assert_eq!(fs::read(fx.path("out/soft")).unwrap(), b"old");
     }
@@ -922,7 +1190,8 @@ fn a_file_that_cannot_go_back_is_in_the_reply() {
         fx.write("out/hard", b"old hard");
         fx.write("out/soft", b"old");
         let job = Job::new();
-        let close = |mode| fs::set_permissions(fx.path("out"), fs::Permissions::from_mode(mode)).unwrap();
+        let close =
+            |mode| fs::set_permissions(fx.path("out"), fs::Permissions::from_mode(mode)).unwrap();
         // Hard links come first, so this one is replaced already.
         let on_replace = |path: &Path| {
             if path.ends_with("soft") {
@@ -942,13 +1211,18 @@ fn a_file_that_cannot_go_back_is_in_the_reply() {
         let reply = call_text("extract", &request, Some(&job), Some(&watcher));
         close(0o755);
         assert_code(&reply, code);
-        let left = reply["error"]["leftFiles"].as_array().unwrap_or_else(|| panic!("{reply}"));
+        let left = reply["error"]["leftFiles"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{reply}"));
         assert_eq!(left.len(), 1, "{reply}");
         assert_eq!(left[0]["path"], json!(fx.path("out/hard")));
         assert!(!left[0]["reason"].as_str().unwrap().is_empty());
         let now = left[0]["now"].as_str().unwrap();
         assert_eq!(fs::read(now).unwrap(), b"old hard");
-        assert!(reply["error"]["message"].as_str().unwrap().contains(now), "{reply}");
+        assert!(
+            reply["error"]["message"].as_str().unwrap().contains(now),
+            "{reply}"
+        );
     }
     // Other errors do not have the field.
     let reply = call("extract", Fixture::new().extract(Path::new("/no/such.zip")));
@@ -973,11 +1247,22 @@ fn a_cancel_during_a_question_takes_effect_after_it() {
             thread::sleep(Duration::from_millis(100));
             answer
         };
-        let watcher = Watcher { on_question: Some(Box::new(ask)), ..Watcher::default() };
-        let reply =
-            call_text("extract", &fx.extract(&archive).to_string(), Some(&job), Some(&watcher));
+        let watcher = Watcher {
+            on_question: Some(Box::new(ask)),
+            ..Watcher::default()
+        };
+        let reply = call_text(
+            "extract",
+            &fx.extract(&archive).to_string(),
+            Some(&job),
+            Some(&watcher),
+        );
         assert_code(&reply, "cancelled");
-        assert_eq!(watcher.questions.lock().unwrap().len(), 1, "nobody is asked again");
+        assert_eq!(
+            watcher.questions.lock().unwrap().len(),
+            1,
+            "nobody is asked again"
+        );
         assert_eq!(fx.out(), names);
         for name in &names {
             assert_eq!(fs::read(fx.path("out").join(name)).unwrap(), b"old");
@@ -992,17 +1277,31 @@ fn events_are_limited_and_end_with_the_call() {
     let watcher = Watcher::default();
     let request = json!({"paths": [input], "kinds": ["sha1", "sha256", "sha512", "md5"]});
     let started = Instant::now();
-    ok(call_text("checksum", &request.to_string(), None, Some(&watcher)));
+    ok(call_text(
+        "checksum",
+        &request.to_string(),
+        None,
+        Some(&watcher),
+    ));
     let elapsed = started.elapsed();
     let count = watcher.events.lock().unwrap().len();
     // At most 20 a second, and the last one.
-    assert!(count >= 2 && count as u128 <= elapsed.as_millis() / 50 + 1, "{count} in {elapsed:?}");
-    assert_eq!(number(watcher.events.lock().unwrap().last().unwrap(), "percent"), 100.0);
+    assert!(
+        count >= 2 && count as u128 <= elapsed.as_millis() / 50 + 1,
+        "{count} in {elapsed:?}"
+    );
+    assert_eq!(
+        number(watcher.events.lock().unwrap().last().unwrap(), "percent"),
+        100.0
+    );
 
     // A slow callback is waited for, and none comes later. Also after an error.
     for (input, is_ok) in [(fx.write("a", b"abc"), true), (fx.path("none"), false)] {
         let slow = |_: &Value| thread::sleep(Duration::from_millis(150));
-        let watcher = Watcher { on_event: Some(Box::new(slow)), ..Watcher::default() };
+        let watcher = Watcher {
+            on_event: Some(Box::new(slow)),
+            ..Watcher::default()
+        };
         let request = json!({"paths": [input], "kinds": ["crc32"]}).to_string();
         let reply = call_text("checksum", &request, None, Some(&watcher));
         assert_eq!(reply.get("ok").is_some(), is_ok);
@@ -1020,9 +1319,16 @@ fn the_password_check_shows_in_the_progress() {
     let watcher = Watcher::default();
     let mut request = fx.extract(&archive);
     request["password"] = json!("hunter2");
-    ok(call_text("extract", &request.to_string(), None, Some(&watcher)));
+    ok(call_text(
+        "extract",
+        &request.to_string(),
+        None,
+        Some(&watcher),
+    ));
     let events = watcher.events.lock().unwrap();
-    let checking = events.iter().take_while(|e| e["phase"] == "checking_password");
+    let checking = events
+        .iter()
+        .take_while(|e| e["phase"] == "checking_password");
     assert!(checking.clone().count() > 0, "{events:?}");
     assert!(checking.clone().all(|e| number(e, "percent") == 0.0));
     let rest = &events[checking.count()..];
@@ -1057,7 +1363,12 @@ fn panic_becomes_internal() {
     assert!(count > 0);
     thread::sleep(Duration::from_millis(200));
     assert_eq!(watcher.events.lock().unwrap().len(), count);
-    ok(call_text("test", &json!({"path": archive}).to_string(), Some(&job), None));
+    ok(call_text(
+        "test",
+        &json!({"path": archive}).to_string(),
+        Some(&job),
+        None,
+    ));
 }
 
 /// The text of a panic can have a password in it.
@@ -1101,7 +1412,12 @@ fn a_small_stack_is_enough() {
         ok(call("create", request));
         ok(call("extract", fx.extract(&fx.path("t.7z"))));
     };
-    thread::Builder::new().stack_size(128 * 1024).spawn(work).unwrap().join().unwrap();
+    thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(work)
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 // ---- C ----
@@ -1119,17 +1435,29 @@ fn build_c_program(fx: &Fixture) -> PathBuf {
         let all = fs::read_dir(beside.ancestors().nth(2).unwrap()).unwrap();
         folders.extend(all.map(|e| e.unwrap().path().join("out")));
     }
-    let files = folders.iter().filter_map(|folder| fs::read_dir(folder).ok()).flatten();
+    let files = folders
+        .iter()
+        .filter_map(|folder| fs::read_dir(folder).ok())
+        .flatten();
     let libraries = files.map(|e| e.unwrap()).filter(|e| {
         let name = e.file_name().into_string().unwrap_or_default();
         name.starts_with("librustyrar_ffi") && name.ends_with(".a")
     });
-    let library = libraries.max_by_key(|e| e.metadata().unwrap().modified().unwrap()).unwrap();
+    let library = libraries
+        .max_by_key(|e| e.metadata().unwrap().modified().unwrap())
+        .unwrap();
     let program = fx.path("list");
     let mut cc = std::process::Command::new("cc");
-    cc.args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I"]).arg(root.join("include"));
+    cc.args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I"])
+        .arg(root.join("include"));
     cc.arg(root.join("tests/c/list.c")).arg(library.path());
-    cc.args(["-larchive", "-lc++", "-liconv", "-framework", "CoreFoundation"]);
+    cc.args([
+        "-larchive",
+        "-lc++",
+        "-liconv",
+        "-framework",
+        "CoreFoundation",
+    ]);
     run(cc.arg("-o").arg(&program));
     program
 }
@@ -1138,7 +1466,11 @@ fn build_c_program(fx: &Fixture) -> PathBuf {
 #[track_caller]
 fn run(command: &mut std::process::Command) {
     let done = command.output().unwrap();
-    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    assert!(
+        done.status.success(),
+        "{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
 }
 
 /// The header works in C, and the library can be linked.
@@ -1147,10 +1479,16 @@ fn run(command: &mut std::process::Command) {
 fn a_c_program_lists_an_archive() {
     let fx = Fixture::new();
     let archive = fx.pack("t.zip", "zip", &[fx.write("a.txt", b"abc")], None);
-    let done = std::process::Command::new(build_c_program(&fx)).arg(&archive).output().unwrap();
+    let done = std::process::Command::new(build_c_program(&fx))
+        .arg(&archive)
+        .output()
+        .unwrap();
     let text = String::from_utf8(done.stdout).unwrap();
     assert!(done.status.success(), "{text}");
-    assert!(text.lines().next().unwrap().contains(r#""path":"a.txt""#), "{text}");
+    assert!(
+        text.lines().next().unwrap().contains(r#""path":"a.txt""#),
+        "{text}"
+    );
 }
 
 /// UnRAR takes a file that cannot be read for one that is cut off there.
@@ -1162,7 +1500,10 @@ fn a_disk_error_in_a_rar_is_not_damage() {
     let library = fx.path("eio.dylib");
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/c/eio.c");
     let mut cc = std::process::Command::new("cc");
-    run(cc.args(["-Wall", "-Wextra", "-Werror", "-dynamiclib", "-o"]).arg(&library).arg(source));
+    run(cc
+        .args(["-Wall", "-Wextra", "-Werror", "-dynamiclib", "-o"])
+        .arg(&library)
+        .arg(source));
 
     // Two archives with the same first header, joined to one with two files.
     let whole = rar(0, &noise());
@@ -1183,10 +1524,22 @@ fn a_disk_error_in_a_rar_is_not_damage() {
         (line(0), line(1))
     };
     let (list, test) = replies(bytes.len());
-    assert_eq!((&ok(list)["entryCount"], &ok(test)["filesTested"]), (&json!(2), &json!(2)));
+    assert_eq!(
+        (&ok(list)["entryCount"], &ok(test)["filesTested"]),
+        (&json!(2), &json!(2))
+    );
     let second = first.len();
     // In the signature, the headers, where the library would only see fewer files, and the data.
-    for at in [0, 5, 10, RAR_START, RAR_START + 5, second, second + 5, bytes.len() - 1] {
+    for at in [
+        0,
+        5,
+        10,
+        RAR_START,
+        RAR_START + 5,
+        second,
+        second + 5,
+        bytes.len() - 1,
+    ] {
         let (list, test) = replies(at);
         assert_code(&list, "io");
         assert_code(&test, "io");
@@ -1203,6 +1556,14 @@ fn a_disk_error_in_a_rar_is_not_damage() {
 fn swift_can_import_the_module() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut swiftc = std::process::Command::new("swiftc");
-    swiftc.args(["-typecheck", "-swift-version", "6", "-warnings-as-errors", "-I"]);
-    run(swiftc.arg(root.join("include")).arg(root.join("tests/swift/use.swift")));
+    swiftc.args([
+        "-typecheck",
+        "-swift-version",
+        "6",
+        "-warnings-as-errors",
+        "-I",
+    ]);
+    run(swiftc
+        .arg(root.join("include"))
+        .arg(root.join("tests/swift/use.swift")));
 }

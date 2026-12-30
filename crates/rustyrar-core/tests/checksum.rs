@@ -44,7 +44,13 @@ impl Fixture {
 
     fn pipe(&self, name: &str) -> PathBuf {
         let path = self.path(name);
-        assert!(Command::new("mkfifo").arg(&path).status().unwrap().success());
+        assert!(
+            Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
         path
     }
 }
@@ -61,27 +67,45 @@ fn sums_with(
     std::thread::spawn(move || {
         let _ = done.send(checksum_files(&paths, &kinds, &tracker, &cancel));
     });
-    result.recv_timeout(Duration::from_secs(60)).expect("it hangs or has panicked")
+    result
+        .recv_timeout(Duration::from_secs(60))
+        .expect("it hangs or has panicked")
 }
 
 fn sums(paths: &[PathBuf]) -> Result<Vec<FileChecksums>, RustyRarError> {
-    sums_with(paths, &[ChecksumKind::Crc32], ProgressTracker::noop("checksum"), &CancelToken::new())
+    sums_with(
+        paths,
+        &[ChecksumKind::Crc32],
+        ProgressTracker::noop("checksum"),
+        &CancelToken::new(),
+    )
 }
 
 fn listed(paths: &[PathBuf]) -> Vec<PathBuf> {
-    sums(paths).unwrap().into_iter().map(|file| file.path).collect()
+    sums(paths)
+        .unwrap()
+        .into_iter()
+        .map(|file| file.path)
+        .collect()
 }
 
 fn assert_error_names(paths: &[PathBuf], name: &Path, text: &str) {
     let error = sums(paths).unwrap_err().to_string();
-    assert!(error.contains(name.to_str().unwrap()) && error.contains(text), "{error}");
+    assert!(
+        error.contains(name.to_str().unwrap()) && error.contains(text),
+        "{error}"
+    );
 }
 
 #[test]
 fn known_values() {
     let fx = Fixture::new();
     let abc = fx.write("abc", b"abc");
-    let shasum = Command::new("shasum").args(["-a", "512"]).arg(&abc).output().unwrap();
+    let shasum = Command::new("shasum")
+        .args(["-a", "512"])
+        .arg(&abc)
+        .output()
+        .unwrap();
     let shasum = String::from_utf8(shasum.stdout).unwrap();
     let sha512 = shasum.split(' ').next().unwrap();
     assert_eq!(sha512.len(), 128);
@@ -96,7 +120,14 @@ fn known_values() {
     let tracker = || ProgressTracker::noop("checksum");
     let paths = [abc.clone()];
     let result = sums_with(&paths, &ALL, tracker(), &CancelToken::new()).unwrap();
-    assert_eq!(result, [FileChecksums { path: abc, size: 3, values: expected.clone() }]);
+    assert_eq!(
+        result,
+        [FileChecksums {
+            path: abc,
+            size: 3,
+            values: expected.clone()
+        }]
+    );
 
     // In the order that was asked for.
     let kinds = [ALL[3], ALL[0]];
@@ -104,22 +135,34 @@ fn known_values() {
     assert_eq!(result[0].values, [expected[3].clone(), expected[0].clone()]);
 
     let empty = sums(&[fx.write("empty", b"")]).unwrap();
-    assert_eq!((empty[0].size, empty[0].values[0].1.as_str()), (0, "00000000"));
+    assert_eq!(
+        (empty[0].size, empty[0].values[0].1.as_str()),
+        (0, "00000000")
+    );
 }
 
 #[test]
 fn a_file_of_several_blocks_is_read_completely() {
     let fx = Fixture::new();
-    let data: Vec<u8> = (0..5_000_011u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let data: Vec<u8> = (0..5_000_011u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
     let file = fx.write("big", &data);
-    let shasum = Command::new("shasum").args(["-a", "256"]).arg(&file).output().unwrap();
+    let shasum = Command::new("shasum")
+        .args(["-a", "256"])
+        .arg(&file)
+        .output()
+        .unwrap();
     let shasum = String::from_utf8(shasum.stdout).unwrap();
     let kinds = [ChecksumKind::Sha256, ChecksumKind::Crc32];
     let tracker = ProgressTracker::noop("checksum");
     let result = sums_with(&[file], &kinds, tracker, &CancelToken::new()).unwrap();
     assert_eq!(result[0].size, data.len() as u64);
     assert_eq!(result[0].values[0].1, shasum[..64]);
-    assert_eq!(result[0].values[1].1, format!("{:08X}", crc32fast::hash(&data)));
+    assert_eq!(
+        result[0].values[1].1,
+        format!("{:08X}", crc32fast::hash(&data))
+    );
 }
 
 #[test]
@@ -131,7 +174,15 @@ fn kinds_are_named_in_snake_case() {
 #[test]
 fn folder_lists_every_file() {
     let fx = Fixture::new();
-    for name in ["d/b", "d/a.txt", "d/a/z", "d/a/ä *[1]", "d/.hidden", "d/c/empty", "first"] {
+    for name in [
+        "d/b",
+        "d/a.txt",
+        "d/a/z",
+        "d/a/ä *[1]",
+        "d/.hidden",
+        "d/c/empty",
+        "first",
+    ] {
         fx.write(name, name.as_bytes());
     }
     fs::create_dir(fx.path("d/nothing")).unwrap();
@@ -142,7 +193,17 @@ fn folder_lists_every_file() {
     fx.pipe("d/pipe");
     let _socket = UnixListener::bind(fx.path("d/socket")).unwrap();
 
-    let expected = ["z", "d/.hidden", "d/a/z", "d/a/ä *[1]", "d/a.txt", "d/b", "d/c/empty", "d/same", "first"];
+    let expected = [
+        "z",
+        "d/.hidden",
+        "d/a/z",
+        "d/a/ä *[1]",
+        "d/a.txt",
+        "d/b",
+        "d/c/empty",
+        "d/same",
+        "first",
+    ];
     let z = fx.write("z", b"");
     let result = listed(&[z, fx.path("d"), fx.path("first")]);
     assert_eq!(result, expected.map(|name| fx.path(name)));
@@ -153,7 +214,12 @@ fn folder_lists_every_file() {
 fn a_link_is_followed_only_as_an_input_and_to_a_file() {
     let fx = Fixture::new();
     fx.write("d/a", b"abc");
-    for (link, target) in [("to a", "d/a"), ("to d", "d"), ("broken", "missing"), ("to p", "pipe")] {
+    for (link, target) in [
+        ("to a", "d/a"),
+        ("to d", "d"),
+        ("broken", "missing"),
+        ("to p", "pipe"),
+    ] {
         symlink(target, fx.path(link)).unwrap();
     }
     fx.pipe("pipe");
@@ -174,7 +240,11 @@ fn special_files_as_inputs_are_an_error() {
     let fx = Fixture::new();
     let a = fx.write("a", b"abc");
     let _socket = UnixListener::bind(fx.path("socket")).unwrap();
-    for path in [fx.pipe("pipe"), fx.path("socket"), PathBuf::from("/dev/null")] {
+    for path in [
+        fx.pipe("pipe"),
+        fx.path("socket"),
+        PathBuf::from("/dev/null"),
+    ] {
         assert_error_names(&[a.clone(), path.clone()], &path, "not a regular file");
     }
 }
@@ -186,9 +256,18 @@ fn a_file_chosen_twice_is_listed_once() {
     let b = fx.write("d/b", b"abc");
     symlink("d/a", fx.path("link")).unwrap();
     let dotted = fx.path("d/../d/./a");
-    assert_eq!(listed(&[b.clone(), a.clone(), b.clone(), dotted.clone()]), [b.clone(), a.clone()]);
-    assert_eq!(listed(&[b.clone(), fx.path("d"), fx.path("d")]), [b.clone(), a.clone()]);
-    assert_eq!(listed(&[fx.path("link"), fx.path("d")]), [fx.path("link"), b]);
+    assert_eq!(
+        listed(&[b.clone(), a.clone(), b.clone(), dotted.clone()]),
+        [b.clone(), a.clone()]
+    );
+    assert_eq!(
+        listed(&[b.clone(), fx.path("d"), fx.path("d")]),
+        [b.clone(), a.clone()]
+    );
+    assert_eq!(
+        listed(&[fx.path("link"), fx.path("d")]),
+        [fx.path("link"), b]
+    );
     assert_eq!(listed(&[dotted.clone(), a]), [dotted]);
 }
 
@@ -230,10 +309,20 @@ fn large(fx: &Fixture) -> PathBuf {
 #[test]
 fn a_file_that_changes_its_size_is_named() {
     let grow = |path: &Path| {
-        File::options().append(true).open(path).unwrap().write_all(b"more").unwrap();
+        File::options()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(b"more")
+            .unwrap();
     };
     let shrink = |path: &Path| {
-        File::options().write(true).open(path).unwrap().set_len(10).unwrap();
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(10)
+            .unwrap();
     };
     for change in [grow, shrink] as [fn(&Path); 2] {
         let fx = Fixture::new();
@@ -260,7 +349,10 @@ fn cancel_and_pause_react_quickly() {
         token.cancel();
     });
     let result = sums_with(&[path.clone()], &ALL, tracker, &cancel);
-    assert!(matches!(result, Err(RustyRarError::Cancelled)), "{result:?}");
+    assert!(
+        matches!(result, Err(RustyRarError::Cancelled)),
+        "{result:?}"
+    );
     let waited = cancelled.lock().unwrap().unwrap().elapsed();
     assert!(waited < Duration::from_secs(1), "{waited:?}");
 
@@ -296,6 +388,13 @@ fn progress_counts_bytes_and_files() {
     sums_with(&[fx.path("d")], &ALL, tracker, &CancelToken::new()).unwrap();
     let event = last.lock().unwrap().take().unwrap();
     assert_eq!((event.files_done, event.files_total), (2, 2));
-    assert_eq!((event.bytes_done, event.bytes_total), (3_000_003, 3_000_003));
-    assert!(event.current_file.ends_with("d/b"), "{}", event.current_file);
+    assert_eq!(
+        (event.bytes_done, event.bytes_total),
+        (3_000_003, 3_000_003)
+    );
+    assert!(
+        event.current_file.ends_with("d/b"),
+        "{}",
+        event.current_file
+    );
 }

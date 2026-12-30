@@ -56,7 +56,10 @@ fn last_stream(
         return Ok(None);
     }
     let index_len = (u64::from(u32::from_le_bytes([s0, s1, s2, s3])) + 1) * 4;
-    let Some(index_start) = index_end.checked_sub(index_len).filter(|_| index_len <= *left) else {
+    let Some(index_start) = index_end
+        .checked_sub(index_len)
+        .filter(|_| index_len <= *left)
+    else {
         return Ok(None);
     };
     *left -= index_len;
@@ -66,7 +69,10 @@ fn last_stream(
     let Some((blocks, content)) = sum_of(&index) else {
         return Ok(None);
     };
-    let Some(start) = index_start.checked_sub(blocks).and_then(|at| at.checked_sub(ENDS)) else {
+    let Some(start) = index_start
+        .checked_sub(blocks)
+        .and_then(|at| at.checked_sub(ENDS))
+    else {
         return Ok(None);
     };
     let mut header = [0; ENDS as usize];

@@ -83,7 +83,11 @@ impl Sparse {
     /// A file of the old form, with `size` bytes. `parts` is `None` if its list is damaged.
     pub fn old(size: u64, parts: Option<Vec<Part>>) -> Self {
         let map = parts.map(Map::InHeader).ok_or(Refused::Damaged);
-        Self { name: None, size: Some(size), map }
+        Self {
+            name: None,
+            size: Some(size),
+            map,
+        }
     }
 
     /// `None` if the entry is stored completely. It must be a file.
@@ -91,7 +95,8 @@ impl Sparse {
         let stored = entry.size();
         let made_up_name = {
             let name = entry.header().path_bytes();
-            name.split(|b| *b == b'/').any(|part| part.starts_with(b"GNUSparseFile."))
+            name.split(|b| *b == b'/')
+                .any(|part| part.starts_with(b"GNUSparseFile."))
         };
         let Some(mut extensions) = entry.pax_extensions()? else {
             return Ok(None);
@@ -149,8 +154,13 @@ impl Sparse {
                     // Room for all at once. A list that grows stays in memory after it is freed.
                     let count = value.iter().filter(|b| **b == b',').count() / 2 + 1;
                     let room = Vec::with_capacity(count.min(MAX_PARTS as usize));
-                    parts = Parts { parts: room, ..Parts::default() };
-                    value.split(|b| *b == b',').for_each(|value| parts.add(number(value)));
+                    parts = Parts {
+                        parts: room,
+                        ..Parts::default()
+                    };
+                    value
+                        .split(|b| *b == b',')
+                        .for_each(|value| parts.add(number(value)));
                 }
                 _ => problem = Some(Refused::Unknown),
             }
@@ -167,13 +177,18 @@ impl Sparse {
         } else {
             match (major, minor) {
                 (Some(b"1"), Some(b"0")) => Ok(Map::BeforeData),
-                (None, None) | (Some(b"0"), Some(b"0" | b"1")) if count.is_some() => {
-                    parts.complete(count.flatten()).map(Map::InHeader).ok_or(Refused::Damaged)
-                }
+                (None, None) | (Some(b"0"), Some(b"0" | b"1")) if count.is_some() => parts
+                    .complete(count.flatten())
+                    .map(Map::InHeader)
+                    .ok_or(Refused::Damaged),
                 _ => Err(Refused::Unknown),
             }
         };
-        let map = if size.is_none() { map.and(Err(Refused::Damaged)) } else { map };
+        let map = if size.is_none() {
+            map.and(Err(Refused::Damaged))
+        } else {
+            map
+        };
         Ok(Some(Self { name, size, map }))
     }
 }
@@ -190,7 +205,9 @@ pub(crate) fn content<'e, R: Read>(
         return Ok(Box::new(WholeEntry::new(entry, stored)));
     };
     let damaged = |what: &str| {
-        RustyRarError::Damaged(format!("TAR archive error: the sparse file '{name}': {what}"))
+        RustyRarError::Damaged(format!(
+            "TAR archive error: the sparse file '{name}': {what}"
+        ))
     };
     let unsupported = |what: &str| {
         RustyRarError::UnsupportedFormat(format!("TAR with the sparse file '{name}': {what}"))
@@ -210,7 +227,14 @@ pub(crate) fn content<'e, R: Read>(
     if !fits(&parts, size, stored) {
         return Err(damaged("the list of its parts is damaged"));
     }
-    Ok(Box::new(SparseContent { entry, parts: parts.into_iter(), position: 0, gap: 0, data: 0, size }))
+    Ok(Box::new(SparseContent {
+        entry,
+        parts: parts.into_iter(),
+        position: 0,
+        gap: 0,
+        data: 0,
+        size,
+    }))
 }
 
 /// Whether the parts are in order and inside the file, and are exactly what is stored.

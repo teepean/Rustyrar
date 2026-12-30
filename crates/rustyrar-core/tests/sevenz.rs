@@ -31,7 +31,9 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        Self { tmp: TempDir::new().unwrap() }
+        Self {
+            tmp: TempDir::new().unwrap(),
+        }
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -76,22 +78,38 @@ impl Fixture {
             overwrite: true,
             name_encoding: Default::default(),
         };
-        extract_archive(&opts, 0, &ProgressTracker::noop("extract"), &CancelToken::new())
+        extract_archive(
+            &opts,
+            0,
+            &ProgressTracker::noop("extract"),
+            &CancelToken::new(),
+        )
     }
 }
 
 fn create(opts: &CreateOptions) -> PathBuf {
     let tracker = ProgressTracker::noop("create");
-    create_archive(opts, &tracker, &CancelToken::new()).unwrap().output_path
+    create_archive(opts, &tracker, &CancelToken::new())
+        .unwrap()
+        .output_path
 }
 
 fn with_password(opts: CreateOptions, password: Option<&str>) -> CreateOptions {
-    CreateOptions { password: password.map(str::to_owned), ..opts }
+    CreateOptions {
+        password: password.map(str::to_owned),
+        ..opts
+    }
 }
 
 fn with_blocks_of(opts: CreateOptions, solid_block_size: u64) -> CreateOptions {
     let defaults = sevenz_defaults(opts.level, u64::MAX);
-    CreateOptions { advanced: Some(SevenZAdvanced { solid_block_size, ..defaults }), ..opts }
+    CreateOptions {
+        advanced: Some(SevenZAdvanced {
+            solid_block_size,
+            ..defaults
+        }),
+        ..opts
+    }
 }
 
 /// What the library reads of the header.
@@ -102,7 +120,11 @@ fn header(archive: &Path) -> Archive {
 /// The names in each block.
 fn blocks(archive: &Archive) -> Vec<Vec<&str>> {
     let mut blocks = vec![Vec::new(); archive.blocks.len()];
-    for (file, block) in archive.files.iter().zip(&archive.stream_map.file_block_index) {
+    for (file, block) in archive
+        .files
+        .iter()
+        .zip(&archive.stream_map.file_block_index)
+    {
         if let Some(block) = block {
             blocks[*block].push(file.name());
         }
@@ -112,7 +134,9 @@ fn blocks(archive: &Archive) -> Vec<Vec<&str>> {
 
 fn methods(archive: &Archive, block: usize) -> Vec<&'static str> {
     let coders = archive.blocks[block].coders.iter();
-    coders.map(|c| EncoderMethod::by_id(c.encoder_method_id()).unwrap().name()).collect()
+    coders
+        .map(|c| EncoderMethod::by_id(c.encoder_method_id()).unwrap().name())
+        .collect()
 }
 
 fn have_7z() -> bool {
@@ -124,7 +148,11 @@ fn have_7z() -> bool {
 }
 
 fn run_7z(dir: &Path, args: &[&str]) {
-    let out = Command::new("7z").args(args).current_dir(dir).output().unwrap();
+    let out = Command::new("7z")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
     assert!(out.status.success(), "{args:?}: {out:?}");
 }
 
@@ -176,7 +204,11 @@ fn blocks_are_solid_and_sorted() {
     ] {
         let archive = create(&fx.options(level));
         let read = header(&archive);
-        assert_eq!(blocks(&read), [sorted.clone(), vec!["src/program"]], "{level:?}");
+        assert_eq!(
+            blocks(&read),
+            [sorted.clone(), vec!["src/program"]],
+            "{level:?}"
+        );
         assert!(!methods(&read, 0).contains(&"BCJ_X86"));
         assert!(methods(&read, 1).contains(&"BCJ_X86"));
         fx.extract(&archive, None, &[]).unwrap();
@@ -186,7 +218,11 @@ fn blocks_are_solid_and_sorted() {
 
     // A small limit splits them.
     let archive = create(&with_blocks_of(fx.options(CompressionLevel::Normal), 10));
-    let expected = [vec!["src/b.txt", "src/c.rs"], vec!["src/x/a.txt"], vec!["src/program"]];
+    let expected = [
+        vec!["src/b.txt", "src/c.rs"],
+        vec!["src/x/a.txt"],
+        vec!["src/program"],
+    ];
     assert_eq!(blocks(&header(&archive)), expected);
 }
 
@@ -240,7 +276,11 @@ fn levels_have_the_settings_of_the_table() {
     for (level, preset, dictionary, word, solid) in table {
         let settings = sevenz_defaults(level, u64::MAX);
         assert_eq!(level.sevenz_level(), preset);
-        assert_eq!(u64::from(settings.dictionary_size), dictionary * mib, "{level:?}");
+        assert_eq!(
+            u64::from(settings.dictionary_size),
+            dictionary * mib,
+            "{level:?}"
+        );
         assert_eq!(settings.word_size, word, "{level:?}");
         assert_eq!(settings.solid_block_size, solid * mib, "{level:?}");
         assert!(settings.encrypt_names);
@@ -249,9 +289,21 @@ fn levels_have_the_settings_of_the_table() {
 
 #[test]
 fn dictionary_never_exceeds_the_data() {
-    for level in [CompressionLevel::Normal, CompressionLevel::Maximum, CompressionLevel::Ultra] {
-        assert_eq!(sevenz_defaults(level, 10_000_000).dictionary_size, 16 << 20, "{level:?}");
-        assert_eq!(sevenz_defaults(level, 10).dictionary_size, 1 << 20, "{level:?}");
+    for level in [
+        CompressionLevel::Normal,
+        CompressionLevel::Maximum,
+        CompressionLevel::Ultra,
+    ] {
+        assert_eq!(
+            sevenz_defaults(level, 10_000_000).dictionary_size,
+            16 << 20,
+            "{level:?}"
+        );
+        assert_eq!(
+            sevenz_defaults(level, 10).dictionary_size,
+            1 << 20,
+            "{level:?}"
+        );
     }
     // Also in the archive, and for a dictionary of the caller.
     let fx = Fixture::new();
@@ -275,7 +327,11 @@ fn any_allowed_dictionary_can_be_read_again() {
     for dictionary_size in [64 << 10, 100_000, 1_500_000, 1_600_000, 768 << 20] {
         let mut opts = fx.options(CompressionLevel::Fast);
         let defaults = sevenz_defaults(opts.level, u64::MAX);
-        opts.advanced = Some(SevenZAdvanced { dictionary_size, word_size: 8, ..defaults });
+        opts.advanced = Some(SevenZAdvanced {
+            dictionary_size,
+            word_size: 8,
+            ..defaults
+        });
         fx.extract(&create(&opts), None, &[]).unwrap();
         let same = fs::read(fx.out().join("src/a")).unwrap() == fs::read(fx.path("src/a")).unwrap();
         assert!(same, "{dictionary_size}");
@@ -298,7 +354,11 @@ fn impossible_settings_are_named() {
         (1 << 20, 274, "word size"),
     ] {
         let mut opts = fx.options(CompressionLevel::Normal);
-        opts.advanced = Some(SevenZAdvanced { dictionary_size, word_size, ..good.clone() });
+        opts.advanced = Some(SevenZAdvanced {
+            dictionary_size,
+            word_size,
+            ..good.clone()
+        });
         let res = create_archive(&opts, &ProgressTracker::noop("create"), &CancelToken::new());
         match res {
             Err(RustyRarError::InvalidInput(message)) => {
@@ -318,7 +378,11 @@ fn ultra_beats_todays_maximum_by_15_percent() {
     for dir in crates.iter().map(String::as_str).chain(["desktop/src"]) {
         let target = fx.path("src").join(dir);
         fs::create_dir_all(target.parent().unwrap()).unwrap();
-        let status = Command::new("cp").arg("-R").arg(root.join(dir)).arg(&target).status();
+        let status = Command::new("cp")
+            .arg("-R")
+            .arg(root.join(dir))
+            .arg(&target)
+            .status();
         assert!(status.unwrap().success());
     }
     let size = |opts: &CreateOptions| fs::metadata(create(opts)).unwrap().len();
@@ -340,7 +404,11 @@ fn store_does_not_compress() {
     assert!(blocks(&read).iter().all(|names| names.len() == 1));
     assert_eq!(methods(&read, 0), ["COPY"]);
     let listing = list_archive(&archive, None).unwrap();
-    let entry = listing.entries.iter().find(|e| e.path == "src/a.txt").unwrap();
+    let entry = listing
+        .entries
+        .iter()
+        .find(|e| e.path == "src/a.txt")
+        .unwrap();
     assert_eq!(entry.method.as_deref(), Some("7z/COPY"));
     fx.extract(&archive, None, &[]).unwrap();
     assert_eq!(fs::read(fx.out().join("src/a.txt")).unwrap().len(), 100_000);
@@ -373,7 +441,10 @@ fn seven_zip_accepts_every_level() {
                 run_7z(fx.tmp.path(), &["x", "-ppw", "-oout", "t.7z"]);
                 for name in ["a.txt", "b.bin", "program", "none"] {
                     let read = |dir| fs::read(fx.path(dir).join(name)).unwrap();
-                    assert!(read("src") == read("out/src"), "{level:?} {password:?} {name}");
+                    assert!(
+                        read("src") == read("out/src"),
+                        "{level:?} {password:?} {name}"
+                    );
                 }
             }
         }
@@ -388,7 +459,9 @@ fn archives_of_seven_zip_can_be_read() {
     let fx = Fixture::new();
     fx.write("src/a.txt", &b"some text ".repeat(5000));
     fx.write("src/b.bin", &x86_program());
-    let split = ["-m0=BCJ2", "-m1=LZMA", "-m2=LZMA", "-m3=LZMA", "-mb0:1", "-mb0s1:2", "-mb0s2:3"];
+    let split = [
+        "-m0=BCJ2", "-m1=LZMA", "-m2=LZMA", "-m3=LZMA", "-mb0:1", "-mb0s1:2", "-mb0s2:3",
+    ];
     let cases: [(&str, &[&str]); 14] = [
         ("lzma", &["-m0=LZMA"]),
         ("lzma2", &["-m0=LZMA2"]),
@@ -407,13 +480,24 @@ fn archives_of_seven_zip_can_be_read() {
     ];
     for (name, options) in cases {
         let file = format!("{name}.7z");
-        run_7z(fx.tmp.path(), &[&["a"], options, &[file.as_str(), "src"]].concat());
+        run_7z(
+            fx.tmp.path(),
+            &[&["a"], options, &[file.as_str(), "src"]].concat(),
+        );
         let archive = fx.path(&file);
         let password = options.contains(&"-ppw").then_some("pw");
         let listing = list_archive(&archive, password).unwrap();
         assert_eq!(listing.entry_count, 2, "{name}");
-        println!("{name}: {:?}", listing.entries.iter().map(|e| &e.method).collect::<Vec<_>>());
-        fx.extract(&archive, password, &[]).unwrap_or_else(|e| panic!("{name}: {e}"));
+        println!(
+            "{name}: {:?}",
+            listing
+                .entries
+                .iter()
+                .map(|e| &e.method)
+                .collect::<Vec<_>>()
+        );
+        fx.extract(&archive, password, &[])
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
         for file in ["src/a.txt", "src/b.bin"] {
             let same = fs::read(fx.out().join(file)).unwrap() == fs::read(fx.path(file)).unwrap();
             assert!(same, "{name}: {file}");
@@ -429,11 +513,17 @@ fn archives_of_seven_zip_can_be_read() {
         // The same method with a password and readable names. A decoder can take the garbage of a
         // wrong password for good at first, so try several.
         let file = format!("{name}-locked.7z");
-        run_7z(fx.tmp.path(), &[&["a", "-ppw"], options, &[file.as_str(), "src"]].concat());
+        run_7z(
+            fx.tmp.path(),
+            &[&["a", "-ppw"], options, &[file.as_str(), "src"]].concat(),
+        );
         for i in 0..10 {
             let wrong = format!("wrong {i}");
             let res = fx.extract(&fx.path(&file), Some(&wrong), &[]);
-            assert!(matches!(res, Err(RustyRarError::InvalidPassword)), "{name}, {wrong}: {res:?}");
+            assert!(
+                matches!(res, Err(RustyRarError::InvalidPassword)),
+                "{name}, {wrong}: {res:?}"
+            );
             assert!(!fx.out().exists(), "{name}");
         }
         fx.extract(&fx.path(&file), Some("pw"), &[]).unwrap();
@@ -489,21 +579,29 @@ fn damage_is_described_with_the_name_of_the_file() {
 #[test]
 fn the_last_entry_of_a_name_wins_also_when_it_is_older_and_empty() {
     let fx = Fixture::new();
-    let contents: [&[&[u8]]; 4] =
-        [&[b"", b"new"], &[b"old", b""], &[b"x", b"", b"new"], &[b"", b""]];
+    let contents: [&[&[u8]]; 4] = [
+        &[b"", b"new"],
+        &[b"old", b""],
+        &[b"x", b"", b"new"],
+        &[b"", b""],
+    ];
     for contents in contents {
         let archive = fx.path("t.7z");
         let mut writer = sevenz_rust2::ArchiveWriter::create(&archive).unwrap();
         for data in contents {
             let entry = sevenz_rust2::ArchiveEntry::new_file("a");
-            writer.push_archive_entry(entry, (!data.is_empty()).then_some(*data)).unwrap();
+            writer
+                .push_archive_entry(entry, (!data.is_empty()).then_some(*data))
+                .unwrap();
         }
         writer.finish().unwrap();
         fx.extract(&archive, None, &[]).unwrap();
         let last = *contents.last().unwrap();
         assert_eq!(fs::read(fx.out().join("a")).unwrap(), last);
         let preview = preview_entry(&archive, "a", None).unwrap();
-        let PreviewContent::Text { text, .. } = preview else { panic!("{preview:?}") };
+        let PreviewContent::Text { text, .. } = preview else {
+            panic!("{preview:?}")
+        };
         assert_eq!(text.as_bytes(), last);
     }
 }
@@ -521,9 +619,19 @@ fn a_mark_to_delete_a_file_is_skipped_and_reported() {
     fs::remove_file(fx.path("src/gone")).unwrap();
     fs::remove_dir_all(fx.path("src/folder")).unwrap();
     // An update that holds only what changed.
-    run_7z(fx.tmp.path(), &["u", "t.7z", "src", "-u-", "-up0q3r2x2y2z0w2!update.7z"]);
+    run_7z(
+        fx.tmp.path(),
+        &["u", "t.7z", "src", "-u-", "-up0q3r2x2y2z0w2!update.7z"],
+    );
     let update = fx.path("update.7z");
-    assert_eq!(header(&update).files.iter().filter(|f| f.is_anti_item()).count(), 3);
+    assert_eq!(
+        header(&update)
+            .files
+            .iter()
+            .filter(|f| f.is_anti_item())
+            .count(),
+        3
+    );
 
     fx.extract(&fx.path("t.7z"), None, &[]).unwrap();
     let summary = fx.extract(&update, None, &[]).unwrap();
@@ -534,20 +642,36 @@ fn a_mark_to_delete_a_file_is_skipped_and_reported() {
     skipped.sort();
     assert_eq!(skipped, ["src/folder", "src/folder/x", "src/gone"]);
     let reason = "it only marks something to delete, and nothing is deleted";
-    assert!(summary.skipped.iter().all(|s| s.reason == reason), "{:?}", summary.skipped);
+    assert!(
+        summary.skipped.iter().all(|s| s.reason == reason),
+        "{:?}",
+        summary.skipped
+    );
     let listing = list_archive(&update, None).unwrap();
-    assert!(listing.entries.iter().all(|e| !e.path.contains("gone")), "{:?}", listing.entries);
-    assert!(listing.entries.iter().all(|e| !e.path.contains("folder")), "{:?}", listing.entries);
+    assert!(
+        listing.entries.iter().all(|e| !e.path.contains("gone")),
+        "{:?}",
+        listing.entries
+    );
+    assert!(
+        listing.entries.iter().all(|e| !e.path.contains("folder")),
+        "{:?}",
+        listing.entries
+    );
     let res = preview_entry(&update, "src/gone", None);
-    assert!(matches!(res, Err(RustyRarError::EntryNotFound(_))), "{res:?}");
+    assert!(
+        matches!(res, Err(RustyRarError::EntryNotFound(_))),
+        "{res:?}"
+    );
 }
 
 #[test]
 fn archives_of_older_versions_can_be_read() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
-    for (name, password) in
-        [("made-by-0.3.1.7z", None), ("made-by-0.3.1-password.7z", Some("secret"))]
-    {
+    for (name, password) in [
+        ("made-by-0.3.1.7z", None),
+        ("made-by-0.3.1-password.7z", Some("secret")),
+    ] {
         let fx = Fixture::new();
         fx.extract(&data.join(name), password, &[]).unwrap();
         let read = |name: &str| fs::read_to_string(fx.out().join(name)).unwrap();
@@ -556,7 +680,12 @@ fn archives_of_older_versions_can_be_read() {
         assert_eq!(read("old/none"), "");
         assert!(fx.out().join("old/empty").is_dir());
         let listing = list_archive(&data.join(name), password).unwrap();
-        assert!(listing.entries.iter().any(|e| e.path == "old/empty" && e.is_dir));
+        assert!(
+            listing
+                .entries
+                .iter()
+                .any(|e| e.path == "old/empty" && e.is_dir)
+        );
     }
 }
 
@@ -569,7 +698,10 @@ fn the_password_check_ignores_entries_that_are_not_wanted() {
     fx.write("src/b", &noise(800_000, 3));
     let mut opts = with_password(fx.options(CompressionLevel::Normal), Some("pw"));
     let defaults = sevenz_defaults(opts.level, u64::MAX);
-    opts.advanced = Some(SevenZAdvanced { encrypt_names: false, ..defaults });
+    opts.advanced = Some(SevenZAdvanced {
+        encrypt_names: false,
+        ..defaults
+    });
     let archive = create(&opts);
     assert_eq!(blocks(&header(&archive)), [["src/a", "src/b"]]);
     let mut bytes = fs::read(&archive).unwrap();
@@ -591,22 +723,39 @@ fn encrypted_names_need_the_password_to_list() {
         opts.inputs = vec![fx.path(input)];
         let archive = create(&opts);
         let res = list_archive(&archive, None);
-        assert!(matches!(res, Err(RustyRarError::PasswordRequired)), "{input}: {res:?}");
+        assert!(
+            matches!(res, Err(RustyRarError::PasswordRequired)),
+            "{input}: {res:?}"
+        );
         let res = list_archive(&archive, Some("wrong"));
-        assert!(matches!(res, Err(RustyRarError::InvalidPassword)), "{input}: {res:?}");
+        assert!(
+            matches!(res, Err(RustyRarError::InvalidPassword)),
+            "{input}: {res:?}"
+        );
         let listing = list_archive(&archive, Some("pw")).unwrap();
-        assert!(listing.entries.iter().any(|e| e.name.starts_with("secret-name")));
+        assert!(
+            listing
+                .entries
+                .iter()
+                .any(|e| e.name.starts_with("secret-name"))
+        );
     }
 
     let mut opts = with_password(fx.options(CompressionLevel::Normal), Some("pw"));
     let defaults = sevenz_defaults(opts.level, u64::MAX);
-    opts.advanced = Some(SevenZAdvanced { encrypt_names: false, ..defaults });
+    opts.advanced = Some(SevenZAdvanced {
+        encrypt_names: false,
+        ..defaults
+    });
     let archive = create(&opts);
     let listing = list_archive(&archive, None).unwrap();
     assert!(listing.has_encrypted_entries);
     assert!(listing.entries.iter().any(|e| e.name == "secret-name.txt"));
     let res = fx.extract(&archive, None, &[]);
-    assert!(matches!(res, Err(RustyRarError::PasswordRequired)), "{res:?}");
+    assert!(
+        matches!(res, Err(RustyRarError::PasswordRequired)),
+        "{res:?}"
+    );
 }
 
 #[test]
@@ -619,7 +768,10 @@ fn wrong_password_leaves_nothing() {
             fs::create_dir(fx.path("src/empty")).unwrap();
             let mut opts = with_password(fx.options(level), Some("right"));
             let defaults = sevenz_defaults(level, u64::MAX);
-            opts.advanced = Some(SevenZAdvanced { encrypt_names, ..defaults });
+            opts.advanced = Some(SevenZAdvanced {
+                encrypt_names,
+                ..defaults
+            });
             let archive = create(&opts);
             let res = fx.extract(&archive, Some("wrong"), &[]);
             let what = format!("{level:?}, names {encrypt_names}: {res:?}");
@@ -652,12 +804,20 @@ fn details_survive_7z() {
         for (name, mode) in [("run.sh", 0o4755), ("none", 0o600), ("ro", 0o555)] {
             let file = File::open(fx.path("src").join(name)).unwrap();
             file.set_modified(date).unwrap();
-            file.set_permissions(fs::Permissions::from_mode(mode)).unwrap();
+            file.set_permissions(fs::Permissions::from_mode(mode))
+                .unwrap();
         }
-        let archive =
-            create(&with_password(fx.options(CompressionLevel::Normal), password));
+        let archive = create(&with_password(
+            fx.options(CompressionLevel::Normal),
+            password,
+        ));
         for file in &header_with(&archive, password).files {
-            assert_eq!(file.windows_attributes() >> 16 & 0o7000, 0, "{}", file.name());
+            assert_eq!(
+                file.windows_attributes() >> 16 & 0o7000,
+                0,
+                "{}",
+                file.name()
+            );
         }
         let summary = fx.extract(&archive, password, &[]).unwrap();
         assert!(summary.skipped.is_empty(), "{:?}", summary.skipped);
@@ -683,10 +843,7 @@ fn details_survive_7z() {
         }
         // Read-only folders would stop the temporary folder from being deleted.
         for dir in ["src", "out/src", "system/src"] {
-            let _ = fs::set_permissions(
-                fx.path(dir).join("ro"),
-                fs::Permissions::from_mode(0o755),
-            );
+            let _ = fs::set_permissions(fx.path(dir).join("ro"), fs::Permissions::from_mode(0o755));
         }
     }
 }
@@ -700,7 +857,10 @@ fn header_with(archive: &Path, password: Option<&str>) -> Archive {
 fn one_file_from_a_solid_block() {
     let fx = Fixture::new();
     for i in 0..20 {
-        fx.write(&format!("src/{i:02}.txt"), format!("file {i} ").repeat(1000).as_bytes());
+        fx.write(
+            &format!("src/{i:02}.txt"),
+            format!("file {i} ").repeat(1000).as_bytes(),
+        );
     }
     let archive = create(&fx.options(CompressionLevel::Normal));
     assert_eq!(header(&archive).blocks.len(), 1);
@@ -710,7 +870,10 @@ fn one_file_from_a_solid_block() {
         assert_eq!(summary.files_processed, 1);
         let found: Vec<_> = fs::read_dir(fx.out().join("src")).unwrap().collect();
         assert_eq!(found.len(), 1, "{name}");
-        assert_eq!(fs::read(fx.out().join(name)).unwrap(), fs::read(fx.path(name)).unwrap());
+        assert_eq!(
+            fs::read(fx.out().join(name)).unwrap(),
+            fs::read(fx.path(name)).unwrap()
+        );
         fs::remove_dir_all(fx.out()).unwrap();
         preview_entry(&archive, name, None).unwrap();
     }
@@ -754,10 +917,21 @@ fn progress_moves_while_blocks_are_compressed() {
         });
         let summary = create_archive(&opts, &tracker, &CancelToken::new()).unwrap();
         let total = 16 * MIB as u64;
-        assert_eq!((summary.files_processed, summary.bytes_processed), (8, total));
+        assert_eq!(
+            (summary.files_processed, summary.bytes_processed),
+            (8, total)
+        );
         let seen = seen.lock().unwrap();
-        let largest_step = seen.iter().zip(seen.iter().skip(1)).map(|(a, b)| b - a).max().unwrap();
-        assert!(seen.len() > 3 && largest_step < total / 2, "{several}: {seen:?}");
+        let largest_step = seen
+            .iter()
+            .zip(seen.iter().skip(1))
+            .map(|(a, b)| b - a)
+            .max()
+            .unwrap();
+        assert!(
+            seen.len() > 3 && largest_step < total / 2,
+            "{several}: {seen:?}"
+        );
     }
 }
 
@@ -789,8 +963,15 @@ fn cancel_and_pause_stop_the_compression() {
             let start = Instant::now();
             cancel.cancel();
             let res = job.join().unwrap();
-            assert!(matches!(res, Err(RustyRarError::Cancelled)), "{several}: {res:?}");
-            assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+            assert!(
+                matches!(res, Err(RustyRarError::Cancelled)),
+                "{several}: {res:?}"
+            );
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "{:?}",
+                start.elapsed()
+            );
         });
         assert_eq!(fs::read(fx.path("t.7z")).unwrap(), b"old");
         assert_eq!(fs::read_dir(fx.tmp.path()).unwrap().count(), 2);

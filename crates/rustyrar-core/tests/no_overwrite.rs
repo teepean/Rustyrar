@@ -4,9 +4,8 @@
 mod disk;
 
 use rustyrar_core::{
-    ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, MIN_EVENT_GAP,
-    OperationSummary, ProgressTracker,
-    RustyRarError, create_archive, test_archive,
+    ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, MIN_EVENT_GAP, OperationSummary,
+    ProgressTracker, RustyRarError, create_archive, test_archive,
 };
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -54,7 +53,11 @@ impl Fixture {
         .collect();
         fs::write(&input, data).unwrap();
         fs::create_dir(&out).unwrap();
-        Self { _tmp: tmp, input, out }
+        Self {
+            _tmp: tmp,
+            input,
+            out,
+        }
     }
 
     fn options(&self, format: ArchiveFormat, volume_size: Option<u64>) -> CreateOptions {
@@ -76,8 +79,10 @@ fn create(opts: &CreateOptions) -> Result<OperationSummary, RustyRarError> {
 }
 
 fn names_in(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> =
-        fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
     names.sort();
     names
 }
@@ -100,22 +105,40 @@ fn free_names_are_used() {
         }
         let single = create(&fx.options(format, None)).unwrap();
         assert_eq!(single.output_path, fx.out.join("t.x"));
-        test_archive(&single.output_path, None, &ProgressTracker::noop("x"), &CancelToken::new())
-            .unwrap();
+        test_archive(
+            &single.output_path,
+            None,
+            &ProgressTracker::noop("x"),
+            &CancelToken::new(),
+        )
+        .unwrap();
         fs::remove_file(&single.output_path).unwrap();
         let split = create(&fx.options(format, SPLIT)).unwrap();
-        assert_eq!((split.output_path, split.volume_count), (fx.out.join("t.x.001"), 3));
+        assert_eq!(
+            (split.output_path, split.volume_count),
+            (fx.out.join("t.x.001"), 3)
+        );
         let made = ["t.x.001", "t.x.002", "t.x.003"];
         let mut expected = [&["t.y", "t.x.0001x", "at.x.001", "t.x.part1"][..], &made].concat();
         expected.sort();
         assert_eq!(names_in(&fx.out), expected, "{format:?}");
-        test_archive(&fx.out.join(made[0]), None, &ProgressTracker::noop("x"), &CancelToken::new())
-            .unwrap();
+        test_archive(
+            &fx.out.join(made[0]),
+            None,
+            &ProgressTracker::noop("x"),
+            &CancelToken::new(),
+        )
+        .unwrap();
         // The same permissions as with `overwrite`.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = |name| fs::metadata(fx.out.join(name)).unwrap().permissions().mode();
+            let mode = |name| {
+                fs::metadata(fx.out.join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+            };
             assert_eq!(mode(made[0]), mode("t.y"));
         }
     }
@@ -163,8 +186,14 @@ fn the_name_of_the_first_volume_can_be_given() {
         fs::remove_file(&taken).unwrap();
     }
     let made = create(&opts).unwrap();
-    assert_eq!((made.output_path, made.volume_count), (fx.out.join("old.7z.001"), 3));
-    assert_eq!(names_in(&fx.out), ["old.7z", "old.7z.001", "old.7z.002", "old.7z.003"]);
+    assert_eq!(
+        (made.output_path, made.volume_count),
+        (fx.out.join("old.7z.001"), 3)
+    );
+    assert_eq!(
+        names_in(&fx.out),
+        ["old.7z", "old.7z.001", "old.7z.002", "old.7z.003"]
+    );
 }
 
 #[test]
@@ -240,7 +269,10 @@ fn write_old(fx: &Fixture, count: usize) -> Vec<(String, Vec<u8>)> {
 }
 
 fn contents(dir: &Path) -> Vec<(String, Vec<u8>)> {
-    names_in(dir).into_iter().map(|n| (n.clone(), fs::read(dir.join(n)).unwrap())).collect()
+    names_in(dir)
+        .into_iter()
+        .map(|n| (n.clone(), fs::read(dir.join(n)).unwrap()))
+        .collect()
 }
 
 #[test]
@@ -249,10 +281,17 @@ fn a_new_set_replaces_all_of_the_old_one() {
         for old in [0, 1, 2, 3, 6] {
             let fx = Fixture::new();
             write_old(&fx, old);
-            let opts = CreateOptions { overwrite: true, ..fx.options(format, SPLIT) };
+            let opts = CreateOptions {
+                overwrite: true,
+                ..fx.options(format, SPLIT)
+            };
             let made = create(&opts).unwrap();
             assert_eq!(made.volume_count, 3);
-            assert_eq!(names_in(&fx.out), ["t.x.001", "t.x.002", "t.x.003"], "{format:?} {old}");
+            assert_eq!(
+                names_in(&fx.out),
+                ["t.x.001", "t.x.002", "t.x.003"],
+                "{format:?} {old}"
+            );
             let tracker = ProgressTracker::noop("x");
             test_archive(&made.output_path, None, &tracker, &CancelToken::new()).unwrap();
         }
@@ -269,7 +308,12 @@ fn an_old_volume_after_a_gap_is_refused() {
         (&["t.x.001", "t.x.002", "t.x.005/"], "t.x.005"),
         (&["t.x.001", "t.x.006*"], "t.x.006"),
         (&["t.x.001", "t.x.002", "t.x.003", "t.x.005"], "t.x.005"),
-        (&["t.x.001", "t.x.002", "t.x.003", "t.x.004", "t.x.005", "t.x.007"], "t.x.007"),
+        (
+            &[
+                "t.x.001", "t.x.002", "t.x.003", "t.x.004", "t.x.005", "t.x.007",
+            ],
+            "t.x.007",
+        ),
         (&["t.x.005"], "t.x.005"),
         (&["t.x.002"], "t.x.002"),
         (&["t.x.001", "T.X.003"], "T.X.003"),
@@ -295,7 +339,10 @@ fn an_old_volume_after_a_gap_is_refused() {
                 names_in(&fx.out).into_iter().map(read).collect::<Vec<_>>()
             };
             let before = state();
-            let mut opts = CreateOptions { overwrite: true, ..fx.options(format, SPLIT) };
+            let mut opts = CreateOptions {
+                overwrite: true,
+                ..fx.options(format, SPLIT)
+            };
             // Again with an input that is missing: this comes before the work.
             for _ in 0..2 {
                 let result = create(&opts);
@@ -322,11 +369,20 @@ fn an_old_set_can_have_another_case() {
         for i in 1..=5 {
             fs::write(fx.out.join(format!("{old}.{i:03}")), "old").unwrap();
         }
-        let mut opts = CreateOptions { overwrite: true, ..fx.options(ArchiveFormat::Zip, SPLIT) };
+        let mut opts = CreateOptions {
+            overwrite: true,
+            ..fx.options(ArchiveFormat::Zip, SPLIT)
+        };
         opts.output_path = fx.out.join(old.to_lowercase());
         let made = create(&opts).unwrap().output_path;
         assert_eq!(names_in(&fx.out).len(), 3);
-        test_archive(&made, None, &ProgressTracker::noop("x"), &CancelToken::new()).unwrap();
+        test_archive(
+            &made,
+            None,
+            &ProgressTracker::noop("x"),
+            &CancelToken::new(),
+        )
+        .unwrap();
     }
 }
 
@@ -339,10 +395,19 @@ fn other_files_and_folders_are_no_volumes() {
     }
     // No volume is written like this, and reading ignores folders.
     fs::create_dir(fx.out.join("t.x.0007")).unwrap();
-    let opts = CreateOptions { overwrite: true, ..fx.options(ArchiveFormat::Zip, SPLIT) };
+    let opts = CreateOptions {
+        overwrite: true,
+        ..fx.options(ArchiveFormat::Zip, SPLIT)
+    };
     let made = create(&opts).unwrap();
     assert!(made.skipped.is_empty(), "{:?}", made.skipped);
-    test_archive(&made.output_path, None, &ProgressTracker::noop("x"), &CancelToken::new()).unwrap();
+    test_archive(
+        &made.output_path,
+        None,
+        &ProgressTracker::noop("x"),
+        &CancelToken::new(),
+    )
+    .unwrap();
     assert_eq!(names_in(&fx.out).len(), 3 + 6);
 }
 
@@ -350,7 +415,12 @@ fn other_files_and_folders_are_no_volumes() {
 fn a_volume_after_a_gap_that_appears_during_the_work_is_refused() {
     let fx = Fixture::new();
     let mut before = write_old(&fx, 2);
-    File::options().write(true).open(&fx.input).unwrap().set_len(17 << 20).unwrap();
+    File::options()
+        .write(true)
+        .open(&fx.input)
+        .unwrap()
+        .set_len(17 << 20)
+        .unwrap();
     let mut opts = fx.options(ArchiveFormat::Zip, LARGE_SPLIT);
     opts.overwrite = true;
     let late = fx.out.join("t.x.009");
@@ -370,7 +440,12 @@ fn an_old_set_survives_a_cancel_and_an_error() {
         for cancelled in [true, false] {
             let fx = Fixture::new();
             let old = write_old(&fx, 5);
-            File::options().write(true).open(&fx.input).unwrap().set_len(17 << 20).unwrap();
+            File::options()
+                .write(true)
+                .open(&fx.input)
+                .unwrap()
+                .set_len(17 << 20)
+                .unwrap();
             let mut opts = fx.options(format, LARGE_SPLIT);
             opts.overwrite = true;
             let cancel = CancelToken::new();
@@ -379,13 +454,22 @@ fn an_old_set_survives_a_cancel_and_an_error() {
                 if cancelled {
                     token.cancel();
                 } else {
-                    File::options().write(true).open(&input).unwrap().set_len(10).unwrap();
+                    File::options()
+                        .write(true)
+                        .open(&input)
+                        .unwrap()
+                        .set_len(10)
+                        .unwrap();
                 }
             });
             let result = create_archive(&opts, &tracker, &cancel);
             assert!(result.is_err(), "{format:?}: {result:?}");
             assert_eq!(matches!(result, Err(RustyRarError::Cancelled)), cancelled);
-            assert!(contents(&fx.out) == old, "{format:?}: {:?}", names_in(&fx.out));
+            assert!(
+                contents(&fx.out) == old,
+                "{format:?}: {:?}",
+                names_in(&fx.out)
+            );
         }
     }
 }
@@ -394,7 +478,11 @@ fn an_old_set_survives_a_cancel_and_an_error() {
 #[test]
 fn an_old_set_is_not_packed_into_the_new_one() {
     let fx = Fixture::new();
-    for format in [ArchiveFormat::Zip, ArchiveFormat::SevenZ, ArchiveFormat::Tar] {
+    for format in [
+        ArchiveFormat::Zip,
+        ArchiveFormat::SevenZ,
+        ArchiveFormat::Tar,
+    ] {
         let opts = CreateOptions {
             inputs: vec![fx.out.clone()],
             overwrite: true,
@@ -403,7 +491,11 @@ fn an_old_set_is_not_packed_into_the_new_one() {
         fs::copy(&fx.input, fx.out.join("data")).unwrap();
         let first = create(&opts).unwrap();
         let second = create(&opts).unwrap();
-        assert_eq!((first.files_processed, second.files_processed), (1, 1), "{format:?}");
+        assert_eq!(
+            (first.files_processed, second.files_processed),
+            (1, 1),
+            "{format:?}"
+        );
     }
 }
 
@@ -415,7 +507,10 @@ fn a_folder_with_the_name_of_a_volume_fails_before_the_work() {
     let mut opts = fx.options(ArchiveFormat::Zip, SPLIT);
     opts.overwrite = true;
     let result = create(&opts);
-    assert!(matches!(result, Err(RustyRarError::InvalidInput(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(RustyRarError::InvalidInput(_))),
+        "{result:?}"
+    );
     assert_eq!(names_in(&fx.out), ["t.x.001", "t.x.002"]);
 }
 
@@ -440,14 +535,22 @@ const LARGE_SPLIT: Option<u64> = Some(6 << 20);
 #[test]
 fn a_name_that_is_taken_during_the_work_stays() {
     for format in FORMATS {
-        for (volume_size, name) in
-            [(None, "t.x"), (LARGE_SPLIT, "t.x.001"), (LARGE_SPLIT, "t.x.002"), (LARGE_SPLIT, "t.x.099")]
-        {
+        for (volume_size, name) in [
+            (None, "t.x"),
+            (LARGE_SPLIT, "t.x.001"),
+            (LARGE_SPLIT, "t.x.002"),
+            (LARGE_SPLIT, "t.x.099"),
+        ] {
             let fx = Fixture::new();
             let mut opts = fx.options(format, volume_size);
             opts.level = CompressionLevel::Store;
             // The larger file is read while the archive is written.
-            File::options().write(true).open(&fx.input).unwrap().set_len(17 << 20).unwrap();
+            File::options()
+                .write(true)
+                .open(&fx.input)
+                .unwrap()
+                .set_len(17 << 20)
+                .unwrap();
             let taken = fx.out.join(name);
             let path = taken.clone();
             let tracker = act_mid_work(move || fs::write(&path, "new").unwrap());
@@ -462,12 +565,24 @@ fn a_name_that_is_taken_during_the_work_stays() {
 fn a_cancelled_creation_leaves_nothing() {
     for volume_size in [None, LARGE_SPLIT] {
         let fx = Fixture::new();
-        File::options().write(true).open(&fx.input).unwrap().set_len(17 << 20).unwrap();
+        File::options()
+            .write(true)
+            .open(&fx.input)
+            .unwrap()
+            .set_len(17 << 20)
+            .unwrap();
         let cancel = CancelToken::new();
         let token = cancel.clone();
         let tracker = act_mid_work(move || token.cancel());
-        let result = create_archive(&fx.options(ArchiveFormat::Tar, volume_size), &tracker, &cancel);
-        assert!(matches!(result, Err(RustyRarError::Cancelled)), "{result:?}");
+        let result = create_archive(
+            &fx.options(ArchiveFormat::Tar, volume_size),
+            &tracker,
+            &cancel,
+        );
+        assert!(
+            matches!(result, Err(RustyRarError::Cancelled)),
+            "{result:?}"
+        );
         assert!(names_in(&fx.out).is_empty());
     }
 }
@@ -487,11 +602,20 @@ fn race(fx: &Fixture, volume_size: Option<u64>) {
     let (made, failed): (Vec<_>, Vec<_>) = results.into_iter().partition(Result::is_ok);
     assert_eq!(made.len(), 1, "{failed:?}");
     for result in failed {
-        assert!(matches!(result, Err(RustyRarError::AlreadyExists(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(RustyRarError::AlreadyExists(_))),
+            "{result:?}"
+        );
     }
     let made = made.into_iter().next().unwrap().unwrap();
     assert_eq!(names_in(&fx.out).len(), made.volume_count);
-    test_archive(&made.output_path, None, &ProgressTracker::noop("x"), &CancelToken::new()).unwrap();
+    test_archive(
+        &made.output_path,
+        None,
+        &ProgressTracker::noop("x"),
+        &CancelToken::new(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -515,12 +639,21 @@ fn it_also_works_on_exfat_and_fat32() {
             let before = names_in(&fx.out);
             let mut opts = fx.options(ArchiveFormat::Zip, volume_size);
             let result = create(&opts);
-            assert!(matches!(result, Err(RustyRarError::AlreadyExists(_))), "{result:?}");
+            assert!(
+                matches!(result, Err(RustyRarError::AlreadyExists(_))),
+                "{result:?}"
+            );
             assert_eq!(names_in(&fx.out), before);
             opts.overwrite = true;
             let made = create(&opts).unwrap().output_path;
             assert_eq!(names_in(&fx.out), before);
-            test_archive(&made, None, &ProgressTracker::noop("x"), &CancelToken::new()).unwrap();
+            test_archive(
+                &made,
+                None,
+                &ProgressTracker::noop("x"),
+                &CancelToken::new(),
+            )
+            .unwrap();
         }
     }
 }

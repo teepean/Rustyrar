@@ -33,7 +33,11 @@ fn from_io(error: io::Error) -> RustyRarError {
 
 /// Refuse a CAB that continues in another file. With `with_data`, also one whose files do not add
 /// up to the data that it has.
-pub(crate) fn check(path: &Path, with_data: bool, cancel: &CancelToken) -> Result<(), RustyRarError> {
+pub(crate) fn check(
+    path: &Path,
+    with_data: bool,
+    cancel: &CancelToken,
+) -> Result<(), RustyRarError> {
     let file = File::open(path)?;
     let size = file.metadata()?.len();
     let mut reader = BufReader::new(file);
@@ -48,8 +52,9 @@ pub(crate) fn check(path: &Path, with_data: bool, cancel: &CancelToken) -> Resul
         reader.seek(SeekFrom::Start(folder.start.into()))?;
         for _ in 0..folder.blocks {
             cancel.check()?;
-            blocks_left =
-                blocks_left.checked_sub(1).ok_or_else(|| damaged("it has too many blocks"))?;
+            blocks_left = blocks_left
+                .checked_sub(1)
+                .ok_or_else(|| damaged("it has too many blocks"))?;
             let head: [u8; 8] = read(&mut reader)?;
             // Empty in a block that continues in another cabinet.
             match u16_at(&head, 6) {
@@ -129,7 +134,10 @@ fn read_table(
             .ok_or_else(|| damaged("the list of files is damaged"))?;
         folder.files.push((u32_at(&file, 4), u32_at(&file, 0)));
         let mut name = Vec::new();
-        reader.take(MAX_NAME).read_until(0, &mut name).map_err(from_io)?;
+        reader
+            .take(MAX_NAME)
+            .read_until(0, &mut name)
+            .map_err(from_io)?;
         if name.last() != Some(&0) {
             return Err(damaged("the list of files is damaged"));
         }

@@ -72,9 +72,16 @@ fn a_cancel_after_the_last_byte_was_read_keeps_the_old_archive() {
         let trigger = cancel.clone();
         let tracker = when_read(move || trigger.cancel());
         let result = create_archive(&options(&input, &output, format), &tracker, &cancel);
-        assert!(matches!(result, Err(RustyRarError::Cancelled)), "{format:?}: {result:?}");
+        assert!(
+            matches!(result, Err(RustyRarError::Cancelled)),
+            "{format:?}: {result:?}"
+        );
         assert_eq!(fs::read(&output).unwrap(), b"old", "{format:?}");
-        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 2, "{format:?}");
+        assert_eq!(
+            fs::read_dir(folder.path()).unwrap().count(),
+            2,
+            "{format:?}"
+        );
     }
 }
 
@@ -88,8 +95,15 @@ fn a_cancel_after_the_last_byte_was_read_removes_the_volumes() {
         let mut options = options(&input, &output, format);
         options.volume_size = Some(4096);
         let result = create_archive(&options, &tracker, &cancel);
-        assert!(matches!(result, Err(RustyRarError::Cancelled)), "{format:?}: {result:?}");
-        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 2, "{format:?}");
+        assert!(
+            matches!(result, Err(RustyRarError::Cancelled)),
+            "{format:?}: {result:?}"
+        );
+        assert_eq!(
+            fs::read_dir(folder.path()).unwrap().count(),
+            2,
+            "{format:?}"
+        );
     }
 }
 
@@ -148,11 +162,20 @@ fn a_cancel_interrupts_the_work_of_the_zst_encoder() {
             (result, start.elapsed(), percent)
         };
         let (result, cancelled_after, _) = run(true);
-        assert!(matches!(result, Err(RustyRarError::Cancelled)), "{format:?}: {result:?}");
+        assert!(
+            matches!(result, Err(RustyRarError::Cancelled)),
+            "{format:?}: {result:?}"
+        );
         assert_eq!(fs::read(&output).unwrap(), b"old", "{format:?}");
         let (result, done_after, percent) = run(false);
         result.unwrap();
-        assert!(cancelled_after < done_after / 3, "{cancelled_after:?} of {done_after:?}");
-        assert!(percent < 50.0, "{format:?}: {percent} %, but nearly all is still to do");
+        assert!(
+            cancelled_after < done_after / 3,
+            "{cancelled_after:?} of {done_after:?}"
+        );
+        assert!(
+            percent < 50.0,
+            "{format:?}: {percent} %, but nearly all is still to do"
+        );
     }
 }

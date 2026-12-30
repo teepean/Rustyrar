@@ -75,7 +75,11 @@ pub(crate) fn check_advanced(
     if level == CompressionLevel::Store {
         return Ok(());
     }
-    let SevenZAdvanced { dictionary_size, word_size, .. } = *advanced;
+    let SevenZAdvanced {
+        dictionary_size,
+        word_size,
+        ..
+    } = *advanced;
     if !(MIN_DICTIONARY..=MAX_DICTIONARY).contains(&dictionary_size) {
         return Err(RustyRarError::InvalidInput(format!(
             "the dictionary size must be from {} KiB to {} MiB, not {dictionary_size} bytes",
@@ -94,7 +98,10 @@ pub(crate) fn check_advanced(
 /// A larger dictionary than the data is of no use, and the encoder has to stay below half of the
 /// memory.
 fn limit_dictionary(size: u32, total_bytes: u64, memory: u64) -> u32 {
-    let data = total_bytes.checked_next_power_of_two().unwrap_or(u64::MAX).max(MIB);
+    let data = total_bytes
+        .checked_next_power_of_two()
+        .unwrap_or(u64::MAX)
+        .max(MIB);
     let limit = data.min(memory / (2 * ENCODER_FACTOR));
     // The result is not above `size`, so it fits.
     nameable(u64::from(size).min(limit)) as u32
@@ -107,7 +114,11 @@ fn nameable(size: u64) -> u64 {
         return 0;
     };
     let power = 1 << log;
-    if size - power >= power / 2 { power + power / 2 } else { power }
+    if size - power >= power / 2 {
+        power + power / 2
+    } else {
+        power
+    }
 }
 
 /// Which files are next to each other in a block.
@@ -154,14 +165,22 @@ pub(crate) fn plan_blocks(
         Order::Extension => items.sort_by_cached_key(|item| {
             let path = Path::new(&item.archive_path);
             let part = |part: Option<&std::ffi::OsStr>| part.map(|p| p.to_owned());
-            (part(path.extension()), part(path.file_name()), item.archive_path.clone())
+            (
+                part(path.extension()),
+                part(path.file_name()),
+                item.archive_path.clone(),
+            )
         }),
         Order::Path => items.sort_by(|a, b| a.archive_path.cmp(&b.archive_path)),
     }
     let (mut programs, mut rest) = (Vec::new(), Vec::new());
     for item in items {
         cancel.check()?;
-        let list = if find_programs && is_x86_program(&item) { &mut programs } else { &mut rest };
+        let list = if find_programs && is_x86_program(&item) {
+            &mut programs
+        } else {
+            &mut rest
+        };
         list.push(item);
     }
     let mut blocks: Vec<Block> = Vec::new();
@@ -176,7 +195,10 @@ pub(crate) fn plan_blocks(
                 }
                 _ => {
                     size = item.size;
-                    blocks.push(Block { items: vec![item], x86_filter });
+                    blocks.push(Block {
+                        items: vec![item],
+                        x86_filter,
+                    });
                 }
             }
         }
@@ -227,7 +249,9 @@ pub(crate) fn blocks_at_once(
     sizes
         .take(threads)
         .take_while(|size| {
-            used = used.saturating_add(encoder).saturating_add(size.saturating_mul(2));
+            used = used
+                .saturating_add(encoder)
+                .saturating_add(size.saturating_mul(2));
             used <= memory / 2
         })
         .count()
@@ -238,8 +262,12 @@ pub(crate) fn blocks_at_once(
 #[cfg(unix)]
 pub(crate) fn physical_memory() -> u64 {
     // SAFETY: `sysconf` only reads its argument.
-    let (pages, page) =
-        unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+    let (pages, page) = unsafe {
+        (
+            libc::sysconf(libc::_SC_PHYS_PAGES),
+            libc::sysconf(libc::_SC_PAGESIZE),
+        )
+    };
     match (u64::try_from(pages), u64::try_from(page)) {
         (Ok(pages), Ok(page)) if pages > 0 && page > 0 => pages.saturating_mul(page),
         _ => UNKNOWN_MEMORY,
@@ -262,7 +290,10 @@ pub(crate) fn physical_memory() -> u64 {
         fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
     }
     let length = size_of::<MemoryStatus>() as u32;
-    let mut status = MemoryStatus { length, ..Default::default() };
+    let mut status = MemoryStatus {
+        length,
+        ..Default::default()
+    };
     // SAFETY: `status` has the layout and the length that the function expects.
     if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 || status.total == 0 {
         return UNKNOWN_MEMORY;
@@ -292,7 +323,11 @@ mod tests {
 
     fn names(blocks: &[Block]) -> Vec<Vec<&str>> {
         fn of(block: &Block) -> Vec<&str> {
-            block.items.iter().map(|item| item.archive_path.as_str()).collect()
+            block
+                .items
+                .iter()
+                .map(|item| item.archive_path.as_str())
+                .collect()
         }
         blocks.iter().map(of).collect()
     }
@@ -303,13 +338,22 @@ mod tests {
         assert_eq!(limit_dictionary(ultra, u64::MAX, 8 * GIB), ultra);
         // 1/22 of 4 GiB is 186 MiB, and the format can name 128 and 192.
         assert_eq!(limit_dictionary(ultra, u64::MAX, 4 * GIB), 128 * MIB as u32);
-        assert_eq!(limit_dictionary(ultra, 10_000_000, 8 * GIB), 16 * MIB as u32);
+        assert_eq!(
+            limit_dictionary(ultra, 10_000_000, 8 * GIB),
+            16 * MIB as u32
+        );
         assert_eq!(limit_dictionary(ultra, 0, 8 * GIB), MIB as u32);
     }
 
     #[test]
     fn dictionaries_have_sizes_the_format_can_name() {
-        for (size, expected) in [(0, 0), (4096, 4096), (6143, 4096), (6144, 6144), (8191, 6144)] {
+        for (size, expected) in [
+            (0, 0),
+            (4096, 4096),
+            (6143, 4096),
+            (6144, 6144),
+            (8191, 6144),
+        ] {
             assert_eq!(nameable(size), expected, "{size}");
         }
         assert_eq!(nameable(100 * MIB), 96 * MIB);
@@ -318,19 +362,36 @@ mod tests {
     #[test]
     fn blocks_are_filled_up_to_the_limit() {
         let items = || {
-            [("b.txt", 6), ("z/a.txt", 5), ("c.rs", 4), ("big.rs", 100), ("none", 1)]
-                .map(|(name, size)| item(name, size))
-                .to_vec()
+            [
+                ("b.txt", 6),
+                ("z/a.txt", 5),
+                ("c.rs", 4),
+                ("big.rs", 100),
+                ("none", 1),
+            ]
+            .map(|(name, size)| item(name, size))
+            .to_vec()
         };
         let plan = |items, solid, order| {
             plan_blocks(items, solid, order, true, &CancelToken::new()).unwrap()
         };
-        let by_extension = [vec!["none"], vec!["big.rs"], vec!["c.rs", "z/a.txt"], vec!["b.txt"]];
+        let by_extension = [
+            vec!["none"],
+            vec!["big.rs"],
+            vec!["c.rs", "z/a.txt"],
+            vec!["b.txt"],
+        ];
         assert_eq!(names(&plan(items(), 10, Order::Extension)), by_extension);
-        let by_path = [vec!["b.txt"], vec!["big.rs"], vec!["c.rs", "none", "z/a.txt"]];
+        let by_path = [
+            vec!["b.txt"],
+            vec!["big.rs"],
+            vec!["c.rs", "none", "z/a.txt"],
+        ];
         assert_eq!(names(&plan(items(), 10, Order::Path)), by_path);
-        let sorted =
-            [(Order::Extension, by_extension.concat()), (Order::Path, by_path.concat())];
+        let sorted = [
+            (Order::Extension, by_extension.concat()),
+            (Order::Path, by_path.concat()),
+        ];
         for (order, sorted) in sorted {
             let alone: Vec<_> = sorted.into_iter().map(|name| vec![name]).collect();
             assert_eq!(names(&plan(items(), 0, order)), alone);
@@ -361,7 +422,12 @@ mod tests {
         let mut data = vec![0; 4096];
         data[..8].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1]);
         std::fs::write(&path, data).unwrap();
-        let items = || vec![InputItem { disk_path: path.clone(), ..item("program", 4096) }];
+        let items = || {
+            vec![InputItem {
+                disk_path: path.clone(),
+                ..item("program", 4096)
+            }]
+        };
         let cancel = CancelToken::new();
         for find in [true, false] {
             let blocks = plan_blocks(items(), 10, Order::Path, find, &cancel).unwrap();

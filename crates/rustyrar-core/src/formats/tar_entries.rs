@@ -87,12 +87,16 @@ impl OldSparse {
     /// in order, and a part that follows one that does not fill its last block.
     fn add(&mut self, parts: &[GnuSparseHeader]) -> Result<(), RustyRarError> {
         for part in parts.iter().filter(|part| !part.is_empty()) {
-            let Some(list) = &mut self.parts else { return Ok(()) };
+            let Some(list) = &mut self.parts else {
+                return Ok(());
+            };
             if list.len() as u64 >= tar_sparse::MAX_PARTS {
                 return Err(too_many_parts());
             }
             let end = match (part.offset(), part.length()) {
-                (Ok(start), Ok(len)) if start >= self.end && (len == 0 || self.stored % BLOCK == 0) => {
+                (Ok(start), Ok(len))
+                    if start >= self.end && (len == 0 || self.stored % BLOCK == 0) =>
+                {
                     list.push((start, len));
                     start.checked_add(len).zip(self.stored.checked_add(len))
                 }
@@ -119,9 +123,11 @@ impl Headers {
             _ if self.listing.is_some() || self.attributes.is_some() => None,
             Some(next) if next == self.position => None,
             // Up to the next header.
-            Some(next) if next > self.position => {
-                Some(usize::try_from(next - self.position).unwrap_or(usize::MAX).min(wanted))
-            }
+            Some(next) if next > self.position => Some(
+                usize::try_from(next - self.position)
+                    .unwrap_or(usize::MAX)
+                    .min(wanted),
+            ),
             _ => Some(wanted),
         }
     }
@@ -166,10 +172,14 @@ impl Headers {
         self.next = self.after(self.position, &block)?;
         let header = Header::from_byte_slice(&block);
         // The crate refuses a header with a wrong checksum, and takes one of another form for a file.
-        let sum: u32 = block.iter().enumerate().map(|(at, byte)| match at {
-            148..156 => u32::from(b' '),
-            _ => u32::from(*byte),
-        }).sum();
+        let sum: u32 = block
+            .iter()
+            .enumerate()
+            .map(|(at, byte)| match at {
+                148..156 => u32::from(b' '),
+                _ => u32::from(*byte),
+            })
+            .sum();
         let is_right = header.cksum().is_ok_and(|stated| stated == sum);
         let is_known = header.as_gnu().is_some() || header.as_ustar().is_some();
         let size = header.entry_size().unwrap_or(0);
@@ -177,7 +187,9 @@ impl Headers {
             (self.next, self.attributes) = (None, Some((block, size)));
             return Ok(());
         }
-        let gnu = header.as_gnu().filter(|_| header.entry_type().is_gnu_sparse() && is_right);
+        let gnu = header
+            .as_gnu()
+            .filter(|_| header.entry_type().is_gnu_sparse() && is_right);
         let Some(gnu) = gnu else {
             self.give(block);
             return Ok(());
@@ -239,7 +251,10 @@ impl Headers {
         let is_name = matches!(kind, EntryType::GNULongName | EntryType::GNULongLink);
         let is_pax = matches!(kind, EntryType::XHeader | EntryType::XGlobalHeader);
         // Zeros are the end. If something is wrong with the size, the crate finds it too.
-        let size = header.entry_size().ok().filter(|_| block.iter().any(|byte| *byte != 0));
+        let size = header
+            .entry_size()
+            .ok()
+            .filter(|_| block.iter().any(|byte| *byte != 0));
         let Some(size) = size.filter(|_| is_name || is_pax) else {
             return Ok(None);
         };
@@ -248,7 +263,11 @@ impl Headers {
             return Err(Names::too_long(ArchiveFormat::Tar));
         }
         // One for the whole archive is an entry for the crate, and its content is skipped.
-        let most = if kind == EntryType::XHeader { MAX_STORED_PAX } else { MAX_PAX };
+        let most = if kind == EntryType::XHeader {
+            MAX_STORED_PAX
+        } else {
+            MAX_PAX
+        };
         if size > most {
             return Err(too_large(size));
         }
@@ -257,8 +276,16 @@ impl Headers {
 
     /// A long PAX header was read, with `size` bytes of `content` and what fills up its last block.
     /// The crate gets it without the long attributes that nothing reads.
-    fn shorten(&mut self, header: Vec<u8>, content: &[u8], size: usize) -> Result<(), RustyRarError> {
-        let Some(stored) = content.get(..size).filter(|_| content.len() as u64 % BLOCK == 0) else {
+    fn shorten(
+        &mut self,
+        header: Vec<u8>,
+        content: &[u8],
+        size: usize,
+    ) -> Result<(), RustyRarError> {
+        let Some(stored) = content
+            .get(..size)
+            .filter(|_| content.len() as u64 % BLOCK == 0)
+        else {
             // The file ends in it. The crate tells what is wrong with that.
             self.next = None;
             self.give([&header[..], content].concat());
@@ -276,7 +303,8 @@ impl Headers {
         let whole = BLOCK + len.next_multiple_of(BLOCK);
         let mut ready = Vec::with_capacity(whole as usize);
         ready.extend(shorter.as_bytes());
-        kept.iter().for_each(|(start, end)| ready.extend(&stored[*start..*end]));
+        kept.iter()
+            .for_each(|(start, end)| ready.extend(&stored[*start..*end]));
         ready.resize(whole as usize, 0);
         self.next = Some(self.position + whole);
         self.give(ready);
@@ -286,7 +314,9 @@ impl Headers {
     /// The crate has returned an entry with `size` bytes of data, which start here. Returns how it
     /// is stored if it is an old sparse file.
     fn entry(&mut self, size: u64) -> Option<OldSparse> {
-        self.next = size.checked_next_multiple_of(BLOCK).and_then(|len| self.position.checked_add(len));
+        self.next = size
+            .checked_next_multiple_of(BLOCK)
+            .and_then(|len| self.position.checked_add(len));
         self.listed.take()
     }
 }
@@ -300,9 +330,17 @@ fn kept_records(stored: &[u8]) -> Vec<(usize, usize)> {
     let mut at = 0;
     while at < stored.len() {
         let rest = &stored[at..];
-        let digits = rest.iter().take(20).take_while(|byte| byte.is_ascii_digit()).count();
-        let len = std::str::from_utf8(&rest[..digits]).ok().and_then(|len| len.parse::<usize>().ok());
-        let record = len.and_then(|len| rest.get(digits..len)).and_then(|record| record.strip_prefix(b" "));
+        let digits = rest
+            .iter()
+            .take(20)
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        let len = std::str::from_utf8(&rest[..digits])
+            .ok()
+            .and_then(|len| len.parse::<usize>().ok());
+        let record = len
+            .and_then(|len| rest.get(digits..len))
+            .and_then(|record| record.strip_prefix(b" "));
         let record = record.and_then(|record| record.strip_suffix(b"\n"));
         let pair = record.and_then(|record| {
             let split = record.iter().position(|byte| *byte == b'=')?;
@@ -378,8 +416,17 @@ pub(crate) struct TarReader<R: Read> {
 
 impl<R: Read> TarReader<R> {
     pub fn new(inner: R) -> Self {
-        let headers = Rc::new(RefCell::new(Headers { next: Some(0), ..Headers::default() }));
-        Self { archive: Archive::new(Checked { inner, headers: headers.clone() }), headers }
+        let headers = Rc::new(RefCell::new(Headers {
+            next: Some(0),
+            ..Headers::default()
+        }));
+        Self {
+            archive: Archive::new(Checked {
+                inner,
+                headers: headers.clone(),
+            }),
+            headers,
+        }
     }
 
     /// Call it only once. `keeps_names` tells whether the caller keeps the names of all entries,
@@ -421,7 +468,9 @@ impl<'a, R: Read> TarEntries<'a, R> {
     /// The next entry, without those for the whole archive or for the folder that was packed.
     pub fn next(&mut self) -> Result<Option<TarEntry<'a, R>>, RustyRarError> {
         loop {
-            let Some(entry) = self.entries.next() else { return Ok(None) };
+            let Some(entry) = self.entries.next() else {
+                return Ok(None);
+            };
             let mut entry = entry.map_err(reading_error)?;
             let old = self.headers.borrow_mut().entry(entry.size());
             // Metadata, not a file.
@@ -432,10 +481,15 @@ impl<'a, R: Read> TarEntries<'a, R> {
             self.names.add(path.len())?;
             let kind = entry.header().entry_type();
             if kind.is_symlink() || kind.is_hard_link() {
-                self.names.add(entry.link_name_bytes().map_or(0, |target| target.len()))?;
+                self.names
+                    .add(entry.link_name_bytes().map_or(0, |target| target.len()))?;
             }
             if !matches!(path.as_str(), "" | "." | "./") {
-                return Ok(Some(TarEntry { entry, path, sparse }));
+                return Ok(Some(TarEntry {
+                    entry,
+                    path,
+                    sparse,
+                }));
             }
         }
     }
@@ -453,14 +507,25 @@ fn name_of<R: Read>(
         || kind.is_character_special()
         || kind.is_block_special()
         || kind.is_fifo());
-    let mut sparse = if is_file { Sparse::of(entry).map_err(reading_error)? } else { None };
+    let mut sparse = if is_file {
+        Sparse::of(entry).map_err(reading_error)?
+    } else {
+        None
+    };
     if let Some(old) = old {
         // Both forms for one file have no meaning.
-        sparse = Some(Sparse::old(old.size, old.parts.filter(|_| sparse.is_none())));
+        sparse = Some(Sparse::old(
+            old.size,
+            old.parts.filter(|_| sparse.is_none()),
+        ));
     }
     let name = match sparse.as_mut().and_then(|sparse| sparse.name.take()) {
         Some(name) => name,
-        None => entry.path().map_err(reading_error)?.to_string_lossy().into_owned(),
+        None => entry
+            .path()
+            .map_err(reading_error)?
+            .to_string_lossy()
+            .into_owned(),
     };
     Ok((name, sparse))
 }

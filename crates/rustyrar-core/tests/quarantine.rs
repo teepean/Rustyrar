@@ -18,14 +18,26 @@ use tempfile::TempDir;
 
 const NAME: &str = "com.apple.quarantine";
 const MARK: &[u8] = b"0083;00000000;Test;";
-const FORMATS: [ArchiveFormat; 3] =
-    [ArchiveFormat::Zip, ArchiveFormat::SevenZ, ArchiveFormat::TarGz];
+const FORMATS: [ArchiveFormat; 3] = [
+    ArchiveFormat::Zip,
+    ArchiveFormat::SevenZ,
+    ArchiveFormat::TarGz,
+];
 const LOST: &str = "the \"downloaded from the internet\" mark could not be kept";
 /// What the test archives hold.
-const FOLDERS: [&str; 5] =
-    ["in", "in/Demo.app", "in/Demo.app/Contents", "in/Demo.app/Contents/MacOS", "in/keep"];
-const FILES: [&str; 4] =
-    ["in/Demo.app/Contents/MacOS/run", "in/readonly.txt", "in/old.txt", "in/keep/new.txt"];
+const FOLDERS: [&str; 5] = [
+    "in",
+    "in/Demo.app",
+    "in/Demo.app/Contents",
+    "in/Demo.app/Contents/MacOS",
+    "in/keep",
+];
+const FILES: [&str; 4] = [
+    "in/Demo.app/Contents/MacOS/run",
+    "in/readonly.txt",
+    "in/old.txt",
+    "in/keep/new.txt",
+];
 
 fn mark_of(path: &Path) -> Option<Vec<u8>> {
     xattr::get(path, NAME).unwrap()
@@ -50,7 +62,9 @@ fn archive(tmp: &Path, format: ArchiveFormat, volume_size: Option<u64>) -> PathB
     mode(&tmp.join("src").join(FILES[0]), 0o755);
     mode(&tmp.join("src").join(FILES[1]), 0o444);
     // Big enough to need several volumes, and not compressible.
-    let noise: Vec<u8> = (0..20_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let noise: Vec<u8> = (0..20_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
     fs::write(src.join("noise.bin"), noise).unwrap();
     symlink("old.txt", src.join("link")).unwrap();
 
@@ -97,7 +111,12 @@ fn reasons(summary: &OperationSummary) -> Vec<&str> {
 
 /// Adds an access rule, as `chmod +a` does.
 fn deny(path: &Path, rule: &str) {
-    let status = Command::new("chmod").arg("+a").arg(rule).arg(path).status().unwrap();
+    let status = Command::new("chmod")
+        .arg("+a")
+        .arg(rule)
+        .arg(path)
+        .status()
+        .unwrap();
     assert!(status.success());
 }
 
@@ -117,13 +136,25 @@ fn extracted_files_inherit_quarantine() {
         assert_eq!(reasons(&summary), [""; 0], "{format:?}");
 
         for file in FILES {
-            assert_eq!(mark_of(&dest.join(file)).as_deref(), Some(MARK), "{format:?} {file}");
+            assert_eq!(
+                mark_of(&dest.join(file)).as_deref(),
+                Some(MARK),
+                "{format:?} {file}"
+            );
         }
         for folder in &FOLDERS[1..4] {
-            assert_eq!(mark_of(&dest.join(folder)).as_deref(), Some(MARK), "{format:?} {folder}");
+            assert_eq!(
+                mark_of(&dest.join(folder)).as_deref(),
+                Some(MARK),
+                "{format:?} {folder}"
+            );
         }
         for untouched in ["", "in", "in/keep", "in/keep/mine.txt"] {
-            assert_eq!(mark_of(&dest.join(untouched)), None, "{format:?} '{untouched}'");
+            assert_eq!(
+                mark_of(&dest.join(untouched)),
+                None,
+                "{format:?} '{untouched}'"
+            );
         }
         let readonly = fs::metadata(dest.join(FILES[1])).unwrap();
         assert_eq!(readonly.permissions().mode() & 0o777, 0o444, "{format:?}");
@@ -137,7 +168,11 @@ fn a_new_destination_is_marked_too() {
     set_mark(&archive, MARK);
     extract(&archive, &tmp.path().join("made/dest"));
     for folder in ["made", "made/dest", "made/dest/in"] {
-        assert_eq!(mark_of(&tmp.path().join(folder)).as_deref(), Some(MARK), "{folder}");
+        assert_eq!(
+            mark_of(&tmp.path().join(folder)).as_deref(),
+            Some(MARK),
+            "{folder}"
+        );
     }
     assert_eq!(mark_of(tmp.path()), None);
 }
@@ -171,7 +206,11 @@ fn a_link_does_not_mark_its_target() {
     set_mark(&path, MARK);
 
     extract(&path, &tmp.path().join("dest"));
-    assert!(fs::symlink_metadata(tmp.path().join("dest/in/link")).unwrap().is_symlink());
+    assert!(
+        fs::symlink_metadata(tmp.path().join("dest/in/link"))
+            .unwrap()
+            .is_symlink()
+    );
     assert_eq!(mark_of(&tmp.path().join("dest/in/mine")), None);
 }
 
@@ -181,7 +220,8 @@ fn attributes_stored_in_a_tar_do_not_change_the_mark() {
     let path = tmp.path().join("t.tar");
     let mut tar = tar::Builder::new(fs::File::create(&path).unwrap());
     let key = "SCHILY.xattr.com.apple.quarantine";
-    tar.append_pax_extensions([(key, b"0000;00000000;Evil;".as_slice())]).unwrap();
+    tar.append_pax_extensions([(key, b"0000;00000000;Evil;".as_slice())])
+        .unwrap();
     let mut header = tar::Header::new_ustar();
     header.set_size(1);
     header.set_mode(0o644);
@@ -211,16 +251,27 @@ fn a_split_archive_takes_the_mark_of_its_first_volume() {
 /// Such as when only a later part was downloaded again.
 #[test]
 fn the_mark_of_any_volume_counts() {
-    for format in [ArchiveFormat::Zip, ArchiveFormat::SevenZ, ArchiveFormat::TarGz] {
+    for format in [
+        ArchiveFormat::Zip,
+        ArchiveFormat::SevenZ,
+        ArchiveFormat::TarGz,
+    ] {
         for marked in ["002", "003"] {
             let tmp = TempDir::new().unwrap();
             archive(tmp.path(), format, Some(4096));
-            let volume = |number: &str| tmp.path().join(format!("t.{}.{number}", format.extension()));
+            let volume = |number: &str| {
+                tmp.path()
+                    .join(format!("t.{}.{number}", format.extension()))
+            };
             set_mark(&volume(marked), MARK);
             let dest = tmp.path().join("dest");
             assert_eq!(reasons(&extract(&volume("001"), &dest)), [""; 0]);
             for name in FILES.iter().chain(&FOLDERS) {
-                assert_eq!(mark_of(&dest.join(name)).as_deref(), Some(MARK), "{format:?} {marked} {name}");
+                assert_eq!(
+                    mark_of(&dest.join(name)).as_deref(),
+                    Some(MARK),
+                    "{format:?} {marked} {name}"
+                );
             }
         }
     }
@@ -247,12 +298,19 @@ fn a_mark_that_cannot_be_set_is_reported_once() {
         set_mark(&archive, MARK);
         let dest = tmp.path().join("dest");
         fs::create_dir(&dest).unwrap();
-        deny(&dest, "everyone deny writeextattr,file_inherit,directory_inherit");
+        deny(
+            &dest,
+            "everyone deny writeextattr,file_inherit,directory_inherit",
+        );
 
         let summary = extract(&archive, &dest);
         assert_eq!(reasons(&summary), [LOST], "{format:?}");
         for file in FILES {
-            assert_eq!(fs::read_to_string(dest.join(file)).unwrap(), file, "{format:?}");
+            assert_eq!(
+                fs::read_to_string(dest.join(file)).unwrap(),
+                file,
+                "{format:?}"
+            );
             assert_eq!(mark_of(&dest.join(file)), None, "{format:?}");
         }
     }
@@ -288,7 +346,8 @@ fn tar_of(path: &Path, entries: &[(Kind, &str)]) {
         match kind {
             Kind::File => {
                 header.set_size(4);
-                tar.append_data(&mut header, name, b"junk".as_slice()).unwrap();
+                tar.append_data(&mut header, name, b"junk".as_slice())
+                    .unwrap();
             }
             Kind::Folder => {
                 header.set_entry_type(tar::EntryType::Directory);
@@ -317,7 +376,10 @@ fn names_below(root: &Path) -> Vec<String> {
 
 fn assert_no_stray(root: &Path) {
     let names = names_below(root);
-    assert!(!names.iter().any(|n| n.starts_with("._.rustyrar-")), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n.starts_with("._.rustyrar-")),
+        "{names:?}"
+    );
 }
 
 #[test]
@@ -329,7 +391,13 @@ fn an_entry_cannot_take_the_mark_away_on_a_disk_without_attributes() {
         &[(File, "d/._a"), (File, "d/a"), (File, "d/._a")],
         &[(File, "._a/x"), (File, "a")],
         &[(File, "._b"), (File, "._B"), (File, "b 2"), (File, "._B")],
-        &[(Folder, "._e"), (File, "a"), (Symlink, "._l"), (Hardlink, "._h"), (File, "d/._f/g")],
+        &[
+            (Folder, "._e"),
+            (File, "a"),
+            (Symlink, "._l"),
+            (Hardlink, "._h"),
+            (File, "d/._f/g"),
+        ],
     ];
     for disk in disks() {
         let tmp = TempDir::new().unwrap();
@@ -347,9 +415,17 @@ fn an_entry_cannot_take_the_mark_away_on_a_disk_without_attributes() {
                     refused.push(name);
                     continue;
                 }
-                assert_eq!(mark_of(&dest.join(name)).as_deref(), Some(MARK), "case {i}: {name}");
+                assert_eq!(
+                    mark_of(&dest.join(name)).as_deref(),
+                    Some(MARK),
+                    "case {i}: {name}"
+                );
                 if let Some((folder, _)) = name.split_once('/') {
-                    assert_eq!(mark_of(&dest.join(folder)).as_deref(), Some(MARK), "case {i}");
+                    assert_eq!(
+                        mark_of(&dest.join(folder)).as_deref(),
+                        Some(MARK),
+                        "case {i}"
+                    );
                 }
             }
             let skipped: Vec<&str> = summary.skipped.iter().map(|s| s.path.as_str()).collect();
@@ -371,7 +447,10 @@ fn an_entry_cannot_take_away_the_mark_of_a_file_that_was_there() {
 
         let summary = extract(&path, &disk.mount);
         assert_eq!(summary.skipped.len(), 1);
-        assert_eq!(mark_of(&disk.mount.join("a")).as_deref(), Some(&b"0081;00000000;Mine;"[..]));
+        assert_eq!(
+            mark_of(&disk.mount.join("a")).as_deref(),
+            Some(&b"0081;00000000;Mine;"[..])
+        );
     }
 }
 
@@ -441,7 +520,11 @@ fn a_mark_that_is_gone_after_placing_is_reported() {
     // Asked at commit, when the temporary file is marked and not yet in place.
     let ask = |_: &Path| {
         for entry in fs::read_dir(&dest).unwrap().flatten() {
-            if entry.file_name().to_string_lossy().starts_with(".rustyrar-") {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".rustyrar-")
+            {
                 xattr::remove(entry.path(), NAME).unwrap();
             }
         }
@@ -474,7 +557,11 @@ fn a_mark_that_is_gone_after_placing_a_hard_link_is_reported() {
     let ex = Extractor::new(&dest, false, Some(&ask), &tracker, &cancel)
         .unwrap()
         .with_quarantine(Some(MARK.to_vec()));
-    ex.file("a", EntryMeta::default()).unwrap().unwrap().commit().unwrap();
+    ex.file("a", EntryMeta::default())
+        .unwrap()
+        .unwrap()
+        .commit()
+        .unwrap();
     ex.hardlink("b", "a").unwrap();
     fs::write(dest.join("b"), "appeared").unwrap();
 
@@ -522,7 +609,10 @@ fn unmarked_files_are_counted_after_an_error_or_a_cancel() {
         let dest = tmp.path().join("dest");
         fs::create_dir(&dest).unwrap();
         if case != "marked" {
-            deny(&dest, "everyone deny writeextattr,file_inherit,directory_inherit");
+            deny(
+                &dest,
+                "everyone deny writeextattr,file_inherit,directory_inherit",
+            );
         }
         fs::write(dest.join("old.exe"), "old").unwrap();
         let tracker = ProgressTracker::noop("extract");
@@ -543,6 +633,10 @@ fn unmarked_files_are_counted_after_an_error_or_a_cancel() {
         }
         assert_eq!(fs::read(dest.join("old.exe")).unwrap(), b"data", "{case}");
         assert!(!dest.join("new.exe").exists(), "{case}");
-        assert_eq!(tracker.unmarked_files(), u64::from(case != "marked"), "{case}");
+        assert_eq!(
+            tracker.unmarked_files(),
+            u64::from(case != "marked"),
+            "{case}"
+        );
     }
 }

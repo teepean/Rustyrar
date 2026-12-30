@@ -40,12 +40,18 @@ enum Form {
 
 /// An entry with this path, or a link to this target.
 fn long(form: Form, text: &[u8], is_link: bool) -> Vec<u8> {
-    let (kind, key) = if is_link { (EntryType::GNULongLink, "linkpath") } else { (EntryType::GNULongName, "path") };
+    let (kind, key) = if is_link {
+        (EntryType::GNULongLink, "linkpath")
+    } else {
+        (EntryType::GNULongName, "path")
+    };
     let mut out = match form {
         Form::Gnu => entry(b"././@LongLink", kind, &[text, &[0]].concat()),
         Form::Pax => {
             let rest = key.len() + text.len() + 3;
-            let len = (rest + 1..).find(|len| len.to_string().len() + rest == *len).unwrap();
+            let len = (rest + 1..)
+                .find(|len| len.to_string().len() + rest == *len)
+                .unwrap();
             let record = [format!("{len} {key}=").as_bytes(), text, b"\n"].concat();
             entry(b"PaxHeader/x", EntryType::XHeader, &record)
         }
@@ -99,7 +105,13 @@ fn each_tar(parts: &dyn Fn(&mut dyn FnMut(&[u8])), work: &dyn Fn(&TempDir, &Path
                 write(&mut fs::File::create(tmp.path().join("plain/data")).unwrap());
                 let mut tar = std::process::Command::new("/usr/bin/tar");
                 tar.args(["--format", "raw", option]).arg(&path).arg("-C");
-                assert!(tar.arg(tmp.path().join("plain")).arg("data").status().unwrap().success());
+                assert!(
+                    tar.arg(tmp.path().join("plain"))
+                        .arg("data")
+                        .status()
+                        .unwrap()
+                        .success()
+                );
                 fs::remove_file(tmp.path().join("plain/data")).unwrap();
             }
         }
@@ -125,9 +137,18 @@ fn results(tmp: &TempDir, archive: &Path) -> [(&'static str, Result<(), RustyRar
     };
     [
         ("list", list(archive).map(|_| ())),
-        ("test", test_archive(archive, None, &tracker, &cancel).map(|_| ())),
-        ("extract", extract_archive_with(&options, 0, &tracker, &cancel, None).map(|_| ())),
-        ("extract one", extract_entry_to(archive, "last", None, &dest, &tracker, &cancel).map(|_| ())),
+        (
+            "test",
+            test_archive(archive, None, &tracker, &cancel).map(|_| ()),
+        ),
+        (
+            "extract",
+            extract_archive_with(&options, 0, &tracker, &cancel, None).map(|_| ()),
+        ),
+        (
+            "extract one",
+            extract_entry_to(archive, "last", None, &dest, &tracker, &cancel).map(|_| ()),
+        ),
         ("preview", preview_entry(archive, "last", None).map(|_| ())),
     ]
 }
@@ -136,7 +157,10 @@ fn assert_refused(case: &str, tmp: &TempDir, archive: &Path, text: &str) {
     for (way, result) in results(tmp, archive) {
         let case = format!("{case}: {}: {way}", archive.display());
         let error = result.err().unwrap_or_else(|| panic!("{case}: works"));
-        assert!(matches!(error, RustyRarError::UnsupportedFormat(_)), "{case}: {error:?}");
+        assert!(
+            matches!(error, RustyRarError::UnsupportedFormat(_)),
+            "{case}: {error:?}"
+        );
         assert!(error.to_string().contains(text), "{case}: {error}");
     }
     assert!(!tmp.path().join("dest").exists(), "{case}");
@@ -162,22 +186,38 @@ fn one_name_in_a_tar_has_a_limit() {
                 let listing = list(archive).unwrap_or_else(|e| panic!("{case}: {e}"));
                 assert_eq!(listing.entries.len(), 2, "{case}");
                 let first = &listing.entries[0];
-                let name = if is_link { first.link_target.as_ref().unwrap() } else { &first.path };
+                let name = if is_link {
+                    first.link_target.as_ref().unwrap()
+                } else {
+                    &first.path
+                };
                 assert_eq!(name.len(), LONGEST - 1, "{case}");
             });
             let too_long = |write: &mut dyn FnMut(&[u8])| {
                 write(&long(form, &text(LONGEST + 1), is_link));
                 last(write);
             };
-            each_tar(&too_long, &|tmp, archive| assert_refused(&case, tmp, archive, "more than 64 KB"));
+            each_tar(&too_long, &|tmp, archive| {
+                assert_refused(&case, tmp, archive, "more than 64 KB")
+            });
         }
     }
 }
 
 fn assert_not_listed(archive: &Path, text: &str) {
-    let error = list(archive).err().unwrap_or_else(|| panic!("{}: works", archive.display()));
-    assert!(matches!(error, RustyRarError::UnsupportedFormat(_)), "{}: {error:?}", archive.display());
-    assert!(error.to_string().contains(text), "{}: {error}", archive.display());
+    let error = list(archive)
+        .err()
+        .unwrap_or_else(|| panic!("{}: works", archive.display()));
+    assert!(
+        matches!(error, RustyRarError::UnsupportedFormat(_)),
+        "{}: {error:?}",
+        archive.display()
+    );
+    assert!(
+        error.to_string().contains(text),
+        "{}: {error}",
+        archive.display()
+    );
 }
 
 /// A listing keeps all names in memory. The other ways to read a TAR keep none, so they work.
@@ -195,7 +235,10 @@ fn all_names_in_a_listing_of_a_tar_have_a_limit() {
     // for each library.
     each_tar(&many(false), &|tmp, archive| {
         assert_not_listed(archive, TEXT);
-        if archive.extension().is_some_and(|suffix| suffix == "zst" || suffix == "xz") {
+        if archive
+            .extension()
+            .is_some_and(|suffix| suffix == "zst" || suffix == "xz")
+        {
             for (way, result) in results(tmp, archive).into_iter().skip(1) {
                 result.unwrap_or_else(|e| panic!("{}: {way}: {e}", archive.display()));
             }
@@ -208,14 +251,27 @@ fn all_names_in_a_listing_of_a_tar_have_a_limit() {
 /// The size in the header is enough. If the content were read, the file would end too early.
 #[test]
 fn a_long_header_is_refused_before_it_is_read() {
-    let kinds = [EntryType::GNULongName, EntryType::GNULongLink, EntryType::XHeader, EntryType::XGlobalHeader];
+    let kinds = [
+        EntryType::GNULongName,
+        EntryType::GNULongLink,
+        EntryType::XHeader,
+        EntryType::XGlobalHeader,
+    ];
     for kind in kinds {
         let tmp = TempDir::new().unwrap();
         let archive = tmp.path().join("t.tar");
-        let data = [entry(b"first", EntryType::Regular, b"data"), header(b"x", kind, 1 << 40)].concat();
+        let data = [
+            entry(b"first", EntryType::Regular, b"data"),
+            header(b"x", kind, 1 << 40),
+        ]
+        .concat();
         fs::write(&archive, [&data[..], &[b'n'; 2000]].concat()).unwrap();
         let is_pax = matches!(kind, EntryType::XHeader | EntryType::XGlobalHeader);
-        let text = if is_pax { "header of 1048576 MB" } else { "more than 64 KB" };
+        let text = if is_pax {
+            "header of 1048576 MB"
+        } else {
+            "more than 64 KB"
+        };
         assert_refused(&format!("{kind:?}"), &tmp, &archive, text);
     }
 }
@@ -229,7 +285,9 @@ fn the_place_of_the_next_header_is_always_found() {
     sparse.set_mode(0o644);
     // 30 parts of 512 bytes, each after a hole. Four are in the header, the others in two more.
     let field = |number: u64| format!("{number:011o}\0").into_bytes();
-    let parts: Vec<u8> = (0..30u64).flat_map(|i| [field(1024 * i + 512), field(512)].concat()).collect();
+    let parts: Vec<u8> = (0..30u64)
+        .flat_map(|i| [field(1024 * i + 512), field(512)].concat())
+        .collect();
     sparse.set_size(30 * 512);
     let bytes = sparse.as_mut_bytes();
     bytes[386..386 + 96].copy_from_slice(&parts[..96]);
@@ -262,7 +320,11 @@ fn the_place_of_the_next_header_is_always_found() {
         out
     };
     let parts = |write: &mut dyn FnMut(&[u8])| {
-        write(&entry(b"pax_global_header", EntryType::XGlobalHeader, b"12 comment=\n"));
+        write(&entry(
+            b"pax_global_header",
+            EntryType::XGlobalHeader,
+            b"12 comment=\n",
+        ));
         write(&entry(b"file", EntryType::Regular, &trap[..1000]));
         write(&sparse);
         write(&sized);
@@ -272,8 +334,19 @@ fn the_place_of_the_next_header_is_always_found() {
     };
     each_tar(&parts, &|tmp, archive| {
         let listing = list(archive).unwrap();
-        let entries: Vec<_> = listing.entries.iter().map(|e| (e.path.as_str(), e.size)).collect();
-        let sizes = [("file", 1000), ("sparse", 30 * 1024), ("sized", 1536), ("long", 4), ("link", 0), ("last", 4)];
+        let entries: Vec<_> = listing
+            .entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.size))
+            .collect();
+        let sizes = [
+            ("file", 1000),
+            ("sparse", 30 * 1024),
+            ("sized", 1536),
+            ("long", 4),
+            ("link", 0),
+            ("last", 4),
+        ];
         assert_eq!(entries, sizes, "{}", archive.display());
         for (way, result) in results(tmp, archive) {
             result.unwrap_or_else(|e| panic!("{}: {way}: {e}", archive.display()));
@@ -305,7 +378,9 @@ fn one_name_in_a_7z_has_a_limit() {
 /// A record of a PAX header.
 fn pax_record(key: &str, value: &[u8]) -> Vec<u8> {
     let rest = key.len() + value.len() + 3;
-    let len = (rest + 1..).find(|len| len.to_string().len() + rest == *len).unwrap();
+    let len = (rest + 1..)
+        .find(|len| len.to_string().len() + rest == *len)
+        .unwrap();
     [format!("{len} {key}=").as_bytes(), value, b"\n"].concat()
 }
 
@@ -335,18 +410,34 @@ fn long_attributes_in_headers_have_no_limit_together() {
         let records = [
             pax_record("mtime", b"1700000000.5"),
             pax_record("LIBARCHIVE.xattr.com.apple.ResourceFork", text.as_bytes()),
-            pax_record("path", format!("fonts/a long name for the font {i}").as_bytes()),
+            pax_record(
+                "path",
+                format!("fonts/a long name for the font {i}").as_bytes(),
+            ),
             pax_record("SCHILY.xattr.com.apple.ResourceFork", &fork),
         ];
-        packer.write_all(&entry(b"PaxHeader/font", EntryType::XHeader, &records.concat())).unwrap();
-        packer.write_all(&entry(b"font", EntryType::Regular, b"data")).unwrap();
+        packer
+            .write_all(&entry(
+                b"PaxHeader/font",
+                EntryType::XHeader,
+                &records.concat(),
+            ))
+            .unwrap();
+        packer
+            .write_all(&entry(b"font", EntryType::Regular, b"data"))
+            .unwrap();
     }
-    packer.write_all(&entry(b"last", EntryType::Regular, b"last")).unwrap();
+    packer
+        .write_all(&entry(b"last", EntryType::Regular, b"last"))
+        .unwrap();
     packer.write_all(&[0; 1024]).unwrap();
     packer.finish().unwrap();
     let listing = list(&archive).unwrap();
     assert_eq!(listing.entries.len(), 81);
-    assert_eq!(listing.entries[79].path, "fonts/a long name for the font 79");
+    assert_eq!(
+        listing.entries[79].path,
+        "fonts/a long name for the font 79"
+    );
     for (way, result) in results(&tmp, &archive) {
         result.unwrap_or_else(|e| panic!("{way}: {e}"));
     }
@@ -356,12 +447,23 @@ fn long_attributes_in_headers_have_no_limit_together() {
 /// One header alone still has a limit: 128 MB as it is stored, and 32 MB of what is read from it.
 #[test]
 fn one_header_of_a_tar_has_a_limit() {
-    for (key, len, text) in [("a", 129usize << 20, "header of 129 MB"), ("GNU.sparse.map", 33 << 20, "header of 33 MB")] {
+    for (key, len, text) in [
+        ("a", 129usize << 20, "header of 129 MB"),
+        ("GNU.sparse.map", 33 << 20, "header of 33 MB"),
+    ] {
         let tmp = TempDir::new().unwrap();
         let archive = tmp.path().join("t.tar.zst");
         let mut packer = zstd::Encoder::new(fs::File::create(&archive).unwrap(), 1).unwrap();
-        packer.write_all(&entry(b"PaxHeader/x", EntryType::XHeader, &pax_record(key, &vec![b'0'; len]))).unwrap();
-        packer.write_all(&entry(b"file", EntryType::Regular, b"data")).unwrap();
+        packer
+            .write_all(&entry(
+                b"PaxHeader/x",
+                EntryType::XHeader,
+                &pax_record(key, &vec![b'0'; len]),
+            ))
+            .unwrap();
+        packer
+            .write_all(&entry(b"file", EntryType::Regular, b"data"))
+            .unwrap();
         last(&mut |part| packer.write_all(part).unwrap());
         packer.write_all(&[0; 1024]).unwrap();
         packer.finish().unwrap();
@@ -380,9 +482,17 @@ fn all_long_headers_of_a_tar_have_a_limit() {
         let mut packer = zstd::Encoder::new(fs::File::create(&archive).unwrap(), 1).unwrap();
         for i in 0..count {
             packer.write_all(&header).unwrap();
-            packer.write_all(&entry(format!("file {i}").as_bytes(), EntryType::Regular, b"")).unwrap();
+            packer
+                .write_all(&entry(
+                    format!("file {i}").as_bytes(),
+                    EntryType::Regular,
+                    b"",
+                ))
+                .unwrap();
         }
-        packer.write_all(&entry(b"last", EntryType::Regular, b"last")).unwrap();
+        packer
+            .write_all(&entry(b"last", EntryType::Regular, b"last"))
+            .unwrap();
         packer.write_all(&[0; 1024]).unwrap();
         packer.finish().unwrap();
         (tmp, archive)
@@ -404,9 +514,19 @@ fn a_tar_can_have_much_after_its_end() {
     let tmp = TempDir::new().unwrap();
     let archive = tmp.path().join("t.tar");
     fs::write(&archive, entry(b"file", EntryType::Regular, b"data")).unwrap();
-    fs::File::options().write(true).open(&archive).unwrap().set_len(40 << 20).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&archive)
+        .unwrap()
+        .set_len(40 << 20)
+        .unwrap();
     assert_eq!(list(&archive).unwrap().entries.len(), 1);
-    let summary = test_archive(&archive, None, &ProgressTracker::noop("test"), &CancelToken::new());
+    let summary = test_archive(
+        &archive,
+        None,
+        &ProgressTracker::noop("test"),
+        &CancelToken::new(),
+    );
     assert_eq!(summary.unwrap().files_tested, 1);
 }
 
@@ -426,5 +546,10 @@ fn the_list_of_a_sparse_file_has_a_limit() {
     let tmp = TempDir::new().unwrap();
     let archive = tmp.path().join("t.tar");
     fs::write(&archive, data).unwrap();
-    assert_refused("sparse", &tmp, &archive, "sparse file of more than 1048576 parts");
+    assert_refused(
+        "sparse",
+        &tmp,
+        &archive,
+        "sparse file of more than 1048576 parts",
+    );
 }

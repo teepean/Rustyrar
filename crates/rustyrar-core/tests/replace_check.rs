@@ -95,7 +95,11 @@ fn replace(_: &Path) -> ConflictChoice {
     ConflictChoice::Replace
 }
 /// What an entry can be. Links are not created on Windows.
-const KINDS: &[&str] = if cfg!(unix) { &["file", "soft", "hard"] } else { &["file"] };
+const KINDS: &[&str] = if cfg!(unix) {
+    &["file", "soft", "hard"]
+} else {
+    &["file"]
+};
 
 fn refuse(_: &Path) -> bool {
     false
@@ -111,20 +115,32 @@ fn a_refused_file_is_kept_and_the_new_one_gets_a_number() {
         let asked = Mutex::new(Vec::new());
         let check = |p: &Path| {
             // The old file is still there, and the new one is complete.
-            assert_eq!(fs::read_to_string(p).unwrap(), format!("old {}", p.file_name().unwrap().display()));
+            assert_eq!(
+                fs::read_to_string(p).unwrap(),
+                format!("old {}", p.file_name().unwrap().display())
+            );
             asked.lock().unwrap().push(p.to_path_buf());
             p.ends_with("b.txt")
         };
         let ex = fx.open(overwrite, ask, Some(&check));
         let mut out = ex.file("a.txt", EntryMeta::default()).unwrap().unwrap();
         out.write_all(b"new").unwrap();
-        assert!(asked.lock().unwrap().is_empty(), "asked when it is put in place, not before");
+        assert!(
+            asked.lock().unwrap().is_empty(),
+            "asked when it is put in place, not before"
+        );
         out.commit().unwrap();
         put(&ex, "b.txt", "new");
         put(&ex, "free.txt", "new");
         let summary = done(ex);
-        assert_eq!(*asked.lock().unwrap(), [fx.dest.join("a.txt"), fx.dest.join("b.txt")]);
-        assert_eq!((fx.read("a.txt"), fx.read("a 2.txt")), ("old a.txt".into(), "new".into()));
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [fx.dest.join("a.txt"), fx.dest.join("b.txt")]
+        );
+        assert_eq!(
+            (fx.read("a.txt"), fx.read("a 2.txt")),
+            ("old a.txt".into(), "new".into())
+        );
         assert_eq!(fx.read("b.txt"), "new");
         assert_eq!(fx.names(), ["a 2.txt", "a.txt", "b.txt", "free.txt"]);
         // As for Keep Both.
@@ -175,7 +191,11 @@ fn a_name_too_long_for_a_number_is_skipped_and_reported() {
 fn nobody_is_asked_without_a_replacement() {
     let fx = Fixture::new(&["skip", "both"]);
     let ask = |p: &Path| {
-        if p.ends_with("skip") { ConflictChoice::Skip } else { ConflictChoice::KeepBoth }
+        if p.ends_with("skip") {
+            ConflictChoice::Skip
+        } else {
+            ConflictChoice::KeepBoth
+        }
     };
     let check = |p: &Path| -> bool { panic!("asked about {}", p.display()) };
     let ex = fx.open(false, Some(&ask), Some(&check));
@@ -266,13 +286,23 @@ fn add(ex: &Extractor<'_>, kind: &str, name: &str, text: &str) {
 #[test]
 fn a_numbered_file_is_not_replaced_by_the_entry_with_that_name() {
     let both = |p: &Path| {
-        if p.ends_with("a") { ConflictChoice::KeepBoth } else { ConflictChoice::Replace }
+        if p.ends_with("a") {
+            ConflictChoice::KeepBoth
+        } else {
+            ConflictChoice::Replace
+        }
     };
     let refuse_a = |p: &Path| !p.ends_with("a");
-    let ways: [(ConflictHandler<'_>, Option<ReplaceCheck<'_>>); 3] =
-        [(&replace, Some(&refuse_a)), (&both, None), (&both, Some(&refuse_a))];
+    let ways: [(ConflictHandler<'_>, Option<ReplaceCheck<'_>>); 3] = [
+        (&replace, Some(&refuse_a)),
+        (&both, None),
+        (&both, Some(&refuse_a)),
+    ];
     for (way, (answer, check)) in ways.into_iter().enumerate() {
-        for (first, second) in KINDS.iter().flat_map(|a| KINDS.iter().map(move |b| (*a, *b))) {
+        for (first, second) in KINDS
+            .iter()
+            .flat_map(|a| KINDS.iter().map(move |b| (*a, *b)))
+        {
             for reversed in [false, true] {
                 let case = format!("{way}: {first}, {second}, reversed {reversed}");
                 let fx = Fixture::new(&["a"]);
@@ -316,7 +346,10 @@ fn a_numbered_file_is_replaced_by_its_own_entry() {
     put(&ex, "a", "two");
     put(&ex, "a 2", "other");
     done(ex);
-    assert_eq!((fx.read("a 2"), fx.read("a 2 2")), ("two".into(), "other".into()));
+    assert_eq!(
+        (fx.read("a 2"), fx.read("a 2 2")),
+        ("two".into(), "other".into())
+    );
     assert_eq!(fx.names(), ["a", "a 2", "a 2 2"]);
 }
 
@@ -345,7 +378,10 @@ mod swapped {
         out.commit().unwrap();
         done(ex);
         assert_eq!(questions.load(Ordering::SeqCst), 1);
-        assert_eq!((fx.read("a.txt"), fx.read("a 2.txt")), ("the user's".into(), "new".into()));
+        assert_eq!(
+            (fx.read("a.txt"), fx.read("a 2.txt")),
+            ("the user's".into(), "new".into())
+        );
         assert_eq!(fx.names().len(), 2);
     }
 
@@ -357,7 +393,10 @@ mod swapped {
             let asked = AtomicBool::new(false);
             let check = |_: &Path| {
                 // Without this, a mistake would go on forever.
-                assert!(!asked.swap(true, Ordering::SeqCst), "asked again after a swap");
+                assert!(
+                    !asked.swap(true, Ordering::SeqCst),
+                    "asked again after a swap"
+                );
                 fx.swap("a");
                 true
             };
@@ -369,7 +408,11 @@ mod swapped {
                 _ => ex.hardlink("a", "t").unwrap(),
             }
             done(ex);
-            assert_eq!((fx.read("a"), fx.read("a 2")), ("the user's".into(), "new".into()), "{kind}");
+            assert_eq!(
+                (fx.read("a"), fx.read("a 2")),
+                ("the user's".into(), "new".into()),
+                "{kind}"
+            );
             assert_eq!(fx.names(), ["a", "a 2", "t"], "{kind}");
         }
     }
@@ -394,7 +437,10 @@ mod swapped {
         out.commit().unwrap();
         done(ex);
         assert_eq!(questions.load(Ordering::SeqCst), 2);
-        assert_eq!((fx.read("a"), fx.read("a 2")), ("the user's".into(), "new".into()));
+        assert_eq!(
+            (fx.read("a"), fx.read("a 2")),
+            ("the user's".into(), "new".into())
+        );
     }
 
     /// The user would be asked for as long as the file changes.
@@ -412,7 +458,10 @@ mod swapped {
         put(&ex, "a", "new");
         let summary = done(ex);
         assert_eq!(questions.load(Ordering::SeqCst), 2);
-        assert_eq!((fx.read("a"), fx.read("a 2")), ("changechange".into(), "new".into()));
+        assert_eq!(
+            (fx.read("a"), fx.read("a 2")),
+            ("changechange".into(), "new".into())
+        );
         assert!(summary.skipped.is_empty());
     }
 
@@ -435,7 +484,10 @@ mod swapped {
         fx.swap("a");
         put(&ex, "a", "two");
         done(ex);
-        assert_eq!((fx.read("a"), fx.read("a 2")), ("the user's".into(), "two".into()));
+        assert_eq!(
+            (fx.read("a"), fx.read("a 2")),
+            ("the user's".into(), "two".into())
+        );
         assert_eq!(fx.names().len(), 2);
     }
 
@@ -453,7 +505,10 @@ mod swapped {
             fs::write(fx.dest.join("a"), "the user's").unwrap();
             out.commit().unwrap();
             done(ex);
-            assert_eq!((fx.read("a"), fx.read("a 2")), ("the user's".into(), "new".into()));
+            assert_eq!(
+                (fx.read("a"), fx.read("a 2")),
+                ("the user's".into(), "new".into())
+            );
             assert_eq!(fx.names().len(), 2);
         }
     }
@@ -467,7 +522,10 @@ mod swapped {
             put(&ex, "a", "one");
             fs::write(fx.dest.join("a"), "the user's").unwrap();
             let res = ex.file(next, EntryMeta::default());
-            assert!(matches!(res.err(), Some(RustyRarError::AlreadyExists(_))), "{next}");
+            assert!(
+                matches!(res.err(), Some(RustyRarError::AlreadyExists(_))),
+                "{next}"
+            );
             drop(ex);
             assert_eq!(fx.read("a"), "the user's");
         }
@@ -482,12 +540,18 @@ mod swapped {
         out.write_all(b"new").unwrap();
         fs::write(fx.dest.join("a"), "OLD A").unwrap();
         let date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
-        let file = fs::File::options().write(true).open(fx.dest.join("a")).unwrap();
+        let file = fs::File::options()
+            .write(true)
+            .open(fx.dest.join("a"))
+            .unwrap();
         file.set_modified(date).unwrap();
         drop(file);
         out.commit().unwrap();
         done(ex);
-        assert_eq!((fx.read("a"), fx.read("a 2")), ("OLD A".into(), "new".into()));
+        assert_eq!(
+            (fx.read("a"), fx.read("a 2")),
+            ("OLD A".into(), "new".into())
+        );
     }
 
     /// The link would lead to a file that is not from the archive.
@@ -502,8 +566,15 @@ mod swapped {
         fx.swap("t");
         let summary = done(ex);
         assert_eq!(skipped(&summary), ["h", "free"]);
-        assert!(summary.skipped[0].reason.contains("'t'"), "{:?}", summary.skipped);
-        assert_eq!((fx.read("h"), fx.read("t")), ("old h".into(), "the user's".into()));
+        assert!(
+            summary.skipped[0].reason.contains("'t'"),
+            "{:?}",
+            summary.skipped
+        );
+        assert_eq!(
+            (fx.read("h"), fx.read("t")),
+            ("old h".into(), "the user's".into())
+        );
         assert_eq!(fx.names(), ["h", "t"]);
         assert_eq!(summary.files_processed, 1);
     }
@@ -521,7 +592,10 @@ mod links {
     fn archive(fx: &Fixture) -> PathBuf {
         let path = fx.parent.join("t.tar");
         let mut tar = tar::Builder::new(fs::File::create(&path).unwrap());
-        for (name, kind) in [("b.tar", tar::EntryType::Symlink), ("c.tar", tar::EntryType::Link)] {
+        for (name, kind) in [
+            ("b.tar", tar::EntryType::Symlink),
+            ("c.tar", tar::EntryType::Link),
+        ] {
             let mut header = tar::Header::new_gnu();
             header.set_size(0);
             header.set_entry_type(kind);
@@ -571,9 +645,15 @@ mod links {
             for name in ["b.tar", "c.tar"] {
                 assert!(fx.read(name) == format!("old {name}"), "{name} is lost");
             }
-            assert_eq!(fs::read_link(fx.dest.join("b 2.tar")).unwrap(), Path::new("large"));
+            assert_eq!(
+                fs::read_link(fx.dest.join("b 2.tar")).unwrap(),
+                Path::new("large")
+            );
             assert_eq!(fs::read(fx.dest.join("c 2.tar")).unwrap().len(), 4 << 20);
-            assert_eq!(fx.names(), ["b 2.tar", "b.tar", "c 2.tar", "c.tar", "large", "mark"]);
+            assert_eq!(
+                fx.names(),
+                ["b 2.tar", "b.tar", "c 2.tar", "c.tar", "large", "mark"]
+            );
             assert!(summary.skipped.is_empty());
             assert_eq!(summary.files_processed, 4);
         }
@@ -620,8 +700,14 @@ mod links {
         ex.symlink("b", "t").unwrap();
         ex.hardlink("c", "t").unwrap();
         done(ex);
-        assert_eq!((fx.read("b 2"), fx.read("c 2")), ("old b 2".into(), "old c 2".into()));
-        assert_eq!((fx.read("b 3"), fx.read("c 3")), ("new".into(), "new".into()));
+        assert_eq!(
+            (fx.read("b 2"), fx.read("c 2")),
+            ("old b 2".into(), "old c 2".into())
+        );
+        assert_eq!(
+            (fx.read("b 3"), fx.read("c 3")),
+            ("new".into(), "new".into())
+        );
         assert_eq!(fx.names().len(), 7);
     }
 
@@ -675,7 +761,10 @@ mod links {
                     Err(_) => assert!(panics),
                 }
                 assert_eq!(fx.names(), ["first", "last"], "{last}, panics {panics}");
-                assert_eq!((fx.read("first"), fx.read("last")), ("old first".into(), "old last".into()));
+                assert_eq!(
+                    (fx.read("first"), fx.read("last")),
+                    ("old first".into(), "old last".into())
+                );
             }
         }
     }
@@ -698,7 +787,10 @@ mod links {
         let error = ex.finish(ArchiveFormat::Tar, 1).unwrap_err();
         assert!(matches!(error, RustyRarError::Cancelled), "{error}");
         assert_eq!(fx.names(), ["a", "z"]);
-        assert_eq!((fx.read("a"), fx.read("z")), ("the user's".into(), "old z".into()));
+        assert_eq!(
+            (fx.read("a"), fx.read("z")),
+            ("the user's".into(), "old z".into())
+        );
     }
 
     fn chmod(path: &Path, mode: u32) {
@@ -730,7 +822,10 @@ mod links {
         let summary = succeed(&fx, "b", || chmod(&fx.dest, 0o555));
         chmod(&fx.dest, 0o755);
         let names = fx.names();
-        assert_eq!((names.len(), &names[1..]), (3, &["b".to_owned(), "z".to_owned()][..]));
+        assert_eq!(
+            (names.len(), &names[1..]),
+            (3, &["b".to_owned(), "z".to_owned()][..])
+        );
         assert_eq!(fx.read(&names[0]), "old b");
         assert!(fx.dest.join("b").is_symlink());
         assert_eq!(skipped(&summary), ["b"]);
@@ -754,7 +849,11 @@ mod links {
             std::os::unix::fs::symlink(&outside, fx.dest.join("d")).unwrap();
         });
         assert_eq!(skipped(&summary), ["d/b"]);
-        assert!(summary.skipped[0].reason.contains("moved"), "{:?}", summary.skipped);
+        assert!(
+            summary.skipped[0].reason.contains("moved"),
+            "{:?}",
+            summary.skipped
+        );
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
         assert_eq!(fs::read_dir(&moved).unwrap().count(), 2);
     }
@@ -778,13 +877,18 @@ mod links {
             tar.append_link(&mut header, name, "t").unwrap();
         }
         tar.finish().unwrap();
-        let opts = ExtractOptions { archive_path: path, ..options(fx, true) };
+        let opts = ExtractOptions {
+            archive_path: path,
+            ..options(fx, true)
+        };
         let check = |p: &Path| {
             if p.ends_with("c.tar") {
                 act();
                 match end {
                     // It cannot be renamed any more.
-                    End::Fails => fs::set_permissions(&fx.dest, Permissions::from_mode(0o555)).unwrap(),
+                    End::Fails => {
+                        fs::set_permissions(&fx.dest, Permissions::from_mode(0o555)).unwrap()
+                    }
                     End::Cancelled => fx.cancel.cancel(),
                     End::Panics => panic!("a secret of the test"),
                 }
@@ -816,9 +920,8 @@ mod links {
             assert_kind(&error, end);
             let names = fx.names();
             // The new link for `c.tar` could not be removed either.
-            let is_old = |name: &&String| {
-                name.starts_with(".rustyrar-") && !fx.dest.join(name).is_symlink()
-            };
+            let is_old =
+                |name: &&String| name.starts_with(".rustyrar-") && !fx.dest.join(name).is_symlink();
             let hidden = names.iter().find(is_old).unwrap();
             assert_eq!(fx.read(hidden), "old b.tar");
             let text = error.to_string();
@@ -838,7 +941,10 @@ mod links {
             let error = end_between(&fx, end, || fx.swap("b.tar"));
             assert_kind(&error, end);
             assert_eq!(fx.names(), ["b 2.tar", "b 3.tar", "b.tar", "c.tar"]);
-            assert_eq!((fx.read("b.tar"), fx.read("b 3.tar")), ("the user's".into(), "old b.tar".into()));
+            assert_eq!(
+                (fx.read("b.tar"), fx.read("b 3.tar")),
+                ("the user's".into(), "old b.tar".into())
+            );
             let text = error.to_string();
             for name in ["b.tar", "b 3.tar"] {
                 let path = format!("'{}'", fx.dest.join(name).display());
