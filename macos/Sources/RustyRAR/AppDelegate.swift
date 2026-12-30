@@ -11,7 +11,7 @@ import RustyRARKit
         checksums: { ChecksumWindow.show($0) },
         extracted: { if GeneralSettings(defaults: .standard).afterExtracting == .showInFinder { showInFinder($0) } })
     private lazy var mailer: Mailer = Mailer(
-        reveal: { NSWorkspace.shared.activateFileViewerSelecting([$0]) },
+        reveal: { Front.reveal([$0]) },
         tell: { _ = await ask(Question(title: L("RustyRAR can't open a message with the archive."), text: $0, buttons: [L("OK")])) },
         moved: { [unowned self] in queue.moved($0, to: $1) })
     private lazy var progress = ProgressWindow(queue: queue)
@@ -228,8 +228,8 @@ import RustyRARKit
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.delegate = archiveFilter
-        panel.begin { [weak self] in
-            if $0 == .OK { self?.openArchives(panel.urls) }
+        Task { [weak self] in
+            if await Front.ask(panel, over: nil) == .OK { self?.openArchives(panel.urls) }
         }
     }
 
@@ -277,7 +277,7 @@ import RustyRARKit
     }
 
     @objc func showAbout(_ sender: Any?) {
-        NSApp.orderFrontStandardAboutPanel(options: aboutOptions(notices: Bundle.main.url(forResource: "THIRD-PARTY-NOTICES", withExtension: "md")))
+        Front.showAbout(aboutOptions(notices: Bundle.main.url(forResource: "THIRD-PARTY-NOTICES", withExtension: "md")))
     }
 
     @objc func showSettings(_ sender: Any?) { showSettings(page: nil) }
@@ -289,7 +289,7 @@ import RustyRARKit
             model: SettingsModel(defaults: .standard, isExtensionOn: { FIFinderSyncController.isExtensionEnabled }),
             apps: DefaultApps(suffixes: DefaultApps.declaredSuffixes(in: Bundle.main.infoDictionary),
                               identifier: Bundle.main.bundleIdentifier ?? "dev.rustyrar.native", system: SystemDefaultApps()),
-            defaults: .standard, openExtensionSettings: { FIFinderSyncController.showExtensionManagementInterface() })
+            defaults: .standard, openExtensionSettings: { Front.openExtensionSettings() })
         self.settings = settings
         if let page { settings.select(page) }
         settings.show()

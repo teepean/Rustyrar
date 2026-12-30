@@ -26,7 +26,7 @@ extension ArchiveWindowController: @preconcurrency QLPreviewPanelDataSource, @pr
         if isPreviewOpen {
             panel?.orderOut(nil)
         } else if let node = list.focused, !node.isFolder, browser.isUsable {
-            QLPreviewPanel.shared()?.makeKeyAndOrderFront(nil)
+            Front.showQuickLook()
         }
     }
 

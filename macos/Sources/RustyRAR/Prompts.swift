@@ -28,42 +28,6 @@ struct Answer {
     var isChecked: Bool
 }
 
-/// Brings windows to the front. RustyRAR is made active only once until no window is left, so that
-/// several questions do not keep taking the keyboard away from another app.
-@MainActor enum Front {
-    private static var hasActivated = false
-
-    static func show(_ window: NSWindow, needsAnswer: Bool) {
-        if NSApp.isActive {
-            window.makeKeyAndOrderFront(nil)
-        } else if needsAnswer, !hasActivated {
-            hasActivated = true
-            NSApp.activate(ignoringOtherApps: true)
-            window.makeKeyAndOrderFront(nil)
-            window.orderFrontRegardless()
-        } else {
-            window.orderFrontRegardless()
-            if needsAnswer { NSApp.requestUserAttention(.informationalRequest) }
-        }
-    }
-
-    /// For what the user has just asked to see, also from Finder.
-    static func open(_ window: NSWindow) {
-        if window.isMiniaturized { window.deminiaturize(nil) }
-        if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
-        window.makeKeyAndOrderFront(nil)
-    }
-
-    /// Visible, but the keyboard stays where it is, also if RustyRAR is active.
-    static func showQuietly(_ window: NSWindow) {
-        window.orderFrontRegardless()
-        NSApp.requestUserAttention(.informationalRequest)
-    }
-
-    /// For when the last window has closed.
-    static func reset() { hasActivated = false }
-}
-
 /// Shows the question as a sheet of `host`, or in a window of its own, and returns when it has been
 /// answered. Nil if the user chose Cancel or the task was cancelled. No modal loop runs meanwhile.
 @MainActor func ask(_ question: Question, over host: NSWindow? = nil) async -> Answer? {
@@ -168,9 +132,11 @@ private final class PromptWindow: NSWindow {
 
     func show(over host: NSWindow?, _ continuation: CheckedContinuation<Answer?, Never>) {
         self.continuation = continuation
+        // Then nobody can answer it.
+        guard Front.mayShow(question.value.title) else { return finish(nil) }
         if let host {
             Front.show(host, needsAnswer: true)
-            host.beginSheet(window)
+            Front.sheet(window, over: host)
         } else if question.value.isUninvited {
             window.waitsForUser = true
             window.center()
@@ -302,9 +268,7 @@ struct DetailList: View {
     panel.message = message
     Front.show(host, needsAnswer: true)
     let response = await withTaskCancellationHandler {
-        await withCheckedContinuation { continuation in
-            panel.beginSheetModal(for: host) { continuation.resume(returning: $0) }
-        }
+        await Front.ask(panel, over: host)
     } onCancel: {
         Task { @MainActor in panel.cancel(nil) }
     }

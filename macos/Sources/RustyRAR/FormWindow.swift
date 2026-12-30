@@ -24,11 +24,12 @@ final class FormWindow: NSWindow, NSWindowDelegate {
     func run(over host: NSWindow?) async -> Bool {
         await withCheckedContinuation { continuation in
             self.continuation = continuation
+            guard Front.mayShow(title) else { return finish(false) }
             // A window can have only one sheet at a time.
             if let host, host.isVisible, host.attachedSheet == nil {
                 // The user may have dropped files from Finder.
                 Front.open(host)
-                host.beginSheet(self)
+                Front.sheet(self, over: host)
             } else {
                 center()
                 if let last = Self.last, NSApp.windows.contains(where: { $0 is FormWindow && $0 !== self && $0.isVisible }) {

@@ -97,7 +97,7 @@ import SwiftUI
         guard !Task.isCancelled else { return nil }
         if forJob { model.isJobWaiting = true }
         defer { if forJob { model.isJobWaiting = false } }
-        if window.isMiniaturized { window.deminiaturize(nil) }
+        Front.restore(window)
         return await show(window)
     }
 
@@ -221,11 +221,11 @@ private final class EscapeWindow: NSWindow {
 /// Brings Finder to the front. All in one folder, or a single `.inside`.
 @MainActor func showInFinder(_ places: [Job.Place]) {
     if case .inside(let folder)? = places.first {
-        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: folder.exactPath)
+        Front.revealInside(folder)
         return
     }
     let files = places.compactMap { if case .item(let file) = $0 { return file } else { return nil } }
-    if !files.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(files) }
+    Front.reveal(files)
 }
 
 struct ProgressContent: View {

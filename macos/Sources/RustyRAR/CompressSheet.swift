@@ -196,9 +196,7 @@ struct CompressSheet: View {
     panel.resolvesAliases = false
     panel.message = L("Choose files and folders for a new archive.")
     panel.prompt = L("Choose")
-    let response = await withCheckedContinuation { continuation in
-        if let host { panel.beginSheetModal(for: host) { continuation.resume(returning: $0) } } else { panel.begin { continuation.resume(returning: $0) } }
-    }
+    let response = await Front.ask(panel, over: host)
     return response == .OK && !panel.urls.isEmpty ? panel.urls : nil
 }
 

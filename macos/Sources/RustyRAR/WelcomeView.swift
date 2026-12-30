@@ -22,7 +22,7 @@ import SwiftUI
         let window = window ?? makeWindow()
         self.window = window
         if !window.isVisible { window.center() }
-        window.makeKeyAndOrderFront(nil)
+        Front.raise(window)
         isOpen = true
     }
 
@@ -70,7 +70,7 @@ struct WelcomeView: View {
                 HStack {
                     Label(L("The Finder menu is off."), systemImage: "exclamationmark.triangle")
                     Spacer()
-                    Button(L("Open System Settings…")) { FIFinderSyncController.showExtensionManagementInterface() }
+                    Button(L("Open System Settings…")) { Front.openExtensionSettings() }
                 }
             }
         }

@@ -75,8 +75,8 @@ import SwiftUI
     // Only tests set these four.
     var askUser: @MainActor (Question, NSWindow) async -> Answer? = { await ask($0, over: $1) }
     var currentEvent: () -> NSEvent? = { NSApp.currentEvent }
-    var openFile: @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) }
-    var showFile: @MainActor (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
+    var openFile: @MainActor (URL) -> Bool = { Front.openInItsApp($0) }
+    var showFile: @MainActor (URL) -> Void = { Front.reveal([$0]) }
     var shownPreview = ArchiveBrowser.Preview.none
 
     private let queue: JobQueue
@@ -270,7 +270,7 @@ import SwiftUI
     private func askPassword(_ question: ArchiveBrowser.PasswordQuestion) async -> String? {
         guard let window else { return nil }
         noteOpened()
-        if window.isMiniaturized { window.deminiaturize(nil) }
+        Front.restore(window)
         // The panel is above the window, and would hide its sheet.
         closePreviewForQuestion()
         return await askUser(Question(
@@ -282,14 +282,14 @@ import SwiftUI
 
     private func confirmLarge(_ warning: ExtractWarning) async -> Bool {
         guard let window else { return false }
-        if window.isMiniaturized { window.deminiaturize(nil) }
+        Front.restore(window)
         closePreviewForQuestion()
         return await ask(largeQuestion(warning), over: window) != nil
     }
 
     private func confirmOpen(_ node: EntryNode) async -> OpenAnswer {
         guard let window else { return .cancel }
-        if window.isMiniaturized { window.deminiaturize(nil) }
+        Front.restore(window)
         closePreviewForQuestion()
         switch await askUser(openQuestion(node.name), window)?.button {
         case 0: return .open
@@ -298,7 +298,7 @@ import SwiftUI
         }
     }
 
-    private func closePreviewForQuestion() { if isPreviewOpen { window?.makeKeyAndOrderFront(nil) } }
+    private func closePreviewForQuestion() { if isPreviewOpen, let window { Front.raise(window) } }
 
     // ---- Commands ----
 
