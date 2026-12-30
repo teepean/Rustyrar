@@ -384,7 +384,8 @@ struct CompressSettings: Codable, Equatable {
         folderProblem = nil
         guard !isForEmail else { return }
         lookingAtFolder = Task { [weak self, folder] in
-            let problem = try? await onDisk { problem(withFolder: folder) }
+            // With the module's name, as some older compilers take the constant for the function.
+            let problem = try? await onDisk { RustyRARKit.problem(withFolder: folder) }
             guard let self, !Task.isCancelled else { return }
             folderProblem = problem ?? nil
         }

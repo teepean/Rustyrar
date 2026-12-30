@@ -200,7 +200,8 @@ public final class NeededArchives: @unchecked Sendable {
     private func lookNow(for file: URL) -> (isNeeded: Bool, generation: Int) {
         let id = FileID(file)
         return diskLock.withLock {
-            let (archives, generation) = lock.withLock { (archives, generation) }
+            // With `self`, as some older compilers take the constants for the properties.
+            let (archives, generation) = lock.withLock { (self.archives, self.generation) }
             guard let id else { return (false, generation) }
             if found == nil || found?.generation != generation || found.map({ $0.end < .now }) ?? true {
                 let start = ContinuousClock.now
