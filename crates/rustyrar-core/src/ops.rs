@@ -399,7 +399,7 @@ pub fn add_entries_to_archive(
     cancel: &CancelToken,
 ) -> Result<OperationSummary, RustyRarError> {
     cancel.check()?;
-    let format = detect_format_with(archive_path, cancel)?;
+    let format = cancelled_or(detect_format_with(archive_path, cancel), cancel)?;
     if !matches!(format, ArchiveFormat::Zip | ArchiveFormat::SevenZ) {
         return Err(RustyRarError::UnsupportedFormat(format!(
             "adding entries is only supported for ZIP and 7Z ({} archives cannot be modified)",

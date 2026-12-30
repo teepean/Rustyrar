@@ -490,6 +490,37 @@ fn a_cancel_or_another_program_changes_nothing() {
     }
 }
 
+/// Also at the very start, when the kind of the archive is not known yet.
+#[test]
+fn a_cancel_is_never_another_error() {
+    let fx = Fixture::new();
+    let archive = fx.archive(ArchiveFormat::Zip, None);
+    let input = [fx.path("tree")];
+    let mut cancelled = 0;
+    for i in 0..3000u32 {
+        let cancel = CancelToken::new();
+        let stop = cancel.clone();
+        let ready = std::sync::Barrier::new(2);
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                ready.wait();
+                (0..i % 300 * 20).for_each(|_| std::hint::spin_loop());
+                stop.cancel();
+            });
+            ready.wait();
+            let tracker = ProgressTracker::noop("add");
+            add_entries_to_archive(&archive, &input, CompressionLevel::Fast, &tracker, &cancel)
+        });
+        match result.unwrap_err() {
+            RustyRarError::Cancelled => cancelled += 1,
+            // Without a cancel, the names are taken.
+            RustyRarError::InvalidInput(text) if text.contains("already") => {}
+            error => panic!("{error:?}"),
+        }
+    }
+    assert!(cancelled > 0);
+}
+
 /// What is new is read back before the old archive is replaced.
 #[test]
 fn a_new_entry_that_the_disk_damages_is_noticed() {
