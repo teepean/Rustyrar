@@ -39,7 +39,7 @@ function OutcomeNotes({ outcome }: { outcome: JobFinishedPayload }) {
   const found = outcomeNotes(outcome);
   if (!found) return null;
   return (
-    <div className="flex min-w-0 items-start gap-2 rounded-[var(--rr-r-8)] border border-[var(--rr-line)] bg-[var(--rr-surface)] p-2.5 text-[12px] text-foreground">
+    <div className="flex min-w-0 shrink-0 items-start gap-2 rounded-[var(--rr-r-8)] border border-[var(--rr-line)] bg-[var(--rr-surface)] p-2.5 text-[12px] text-foreground">
       <AlertTriangle className="mt-0.5 size-4 shrink-0 text-[var(--rr-warn)]" />
       <div className="flex min-w-0 flex-1 flex-col gap-1 select-text">
         {found.lostMarks ? <span className="break-words">{found.lostMarks}</span> : null}
@@ -259,8 +259,9 @@ export function OperationCenter({
           </>
         ) : lastOutcome ? (
           <>
-            <div className="flex flex-1 flex-col justify-center gap-3 rounded-[var(--rr-r-8)] border border-[var(--rr-line)] bg-[var(--rr-surface)] p-4">
-              <div className="flex items-start gap-2.5">
+            {/* With many notes, the card scrolls and the buttons stay in the window. */}
+            <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto rounded-[var(--rr-r-8)] border border-[var(--rr-line)] bg-[var(--rr-surface)] p-4 [&>:first-child]:mt-auto [&>:last-child]:mb-auto">
+              <div className="flex shrink-0 items-start gap-2.5">
                 {lastOutcome.ok ? (
                   <CheckCircle2 className="mt-0.5 size-5 shrink-0 text-[var(--rr-synced)]" />
                 ) : (
@@ -289,7 +290,7 @@ export function OperationCenter({
               <OutcomeNotes outcome={lastOutcome} />
             </div>
 
-            <div className="mt-auto flex items-center justify-between gap-2 pt-0.5">
+            <div className="mt-auto flex shrink-0 items-center justify-between gap-2 pt-0.5">
               <Button variant="ghost" size="sm" onClick={onOpenFullApp}>
                 Open app
               </Button>
