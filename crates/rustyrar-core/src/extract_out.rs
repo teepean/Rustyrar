@@ -95,6 +95,8 @@ struct State {
     placed: HashMap<String, Placed>,
     /// Every file and folder made by this extraction. Tells them from what was there before.
     written: HashSet<FileId>,
+    /// The files and links among them, as they were made.
+    made: HashMap<FileId, Identity>,
     /// Those files and links that have a number. Such a name can also be that of another entry, which
     /// must not replace them: nobody would learn that the numbered one is gone. A hard link has the
     /// identity of its file, so then the other name of that file is protected as well.
@@ -342,7 +344,14 @@ impl State {
             self.new_files.entry(id.clone()).or_default().push(file.clone());
         }
         self.written.insert(id.clone());
+        self.made.insert(id.clone(), file.identity.clone());
         Ok(file)
+    }
+
+    /// Whether this extraction made the file, and nobody has changed or replaced it since. `ours`
+    /// does not tell that.
+    fn is_as_made(&self, identity: &Identity) -> bool {
+        self.made.get(&identity.id) == Some(identity)
     }
 
     /// Report the current entry of the archive as skipped.
@@ -813,7 +822,7 @@ impl<'a> Extractor<'a> {
             }
             if !is_dir {
                 // A file of the archive itself is no reason to fail.
-                let is_ours = id_of(&path).is_ok_and(|id| state.written.contains(&id));
+                let is_ours = Identity::read(&path).is_ok_and(|now| state.is_as_made(&now));
                 if !self.overwrite && self.on_conflict.is_none() && !is_ours {
                     return Err(RustyRarError::AlreadyExists(path.display().to_string()));
                 }
@@ -876,7 +885,7 @@ impl<'a> Extractor<'a> {
             let choice = ask(&slot.path);
             self.cancel.check()?;
             (choice, "a file with this name already exists")
-        } else if existing.ours {
+        } else if existing.ours && (existing.is_dir || state.is_as_made(&existing.identity)) {
             state.reasons.insert(slot.key.clone(), TWICE);
             (ConflictChoice::KeepBoth, "")
         } else if !self.overwrite {

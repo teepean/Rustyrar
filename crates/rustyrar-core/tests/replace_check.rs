@@ -458,6 +458,21 @@ mod swapped {
         }
     }
 
+    /// Then it is no longer a file of the archive, so it is a conflict like any other.
+    #[test]
+    fn a_file_changed_in_place_is_a_conflict_by_default() {
+        for next in ["a", "a/b"] {
+            let fx = Fixture::new(&[]);
+            let ex = fx.open(false, None, None);
+            put(&ex, "a", "one");
+            fs::write(fx.dest.join("a"), "the user's").unwrap();
+            let res = ex.file(next, EntryMeta::default());
+            assert!(matches!(res.err(), Some(RustyRarError::AlreadyExists(_))), "{next}");
+            drop(ex);
+            assert_eq!(fx.read("a"), "the user's");
+        }
+    }
+
     /// Only the date tells the two apart here, apart from the inode.
     #[test]
     fn a_file_of_the_same_length_is_noticed_by_its_date() {
