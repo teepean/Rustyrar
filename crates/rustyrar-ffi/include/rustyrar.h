@@ -216,6 +216,8 @@
  *   off, and the volumes are a.7z.001, a.7z.002 and so on. A file a.7z does not matter then.
  *   In the reply, `outputPath` is the archive, or its first volume, such as a.7z.001, and `skipped`
  *   has everything that was left out or altered.
+ *   It also has a note about every link that is stored, but leads to something that is not in the
+ *   archive.
  *
  *   create request: {"inputs": ["/tmp/d"], "outputPath": "/tmp/a.7z", "format": "seven_z", "level": "normal", "password": "secret", "threads": 0, "volumeSize": null, "advanced": {"dictionarySize": 16777216, "wordSize": 32, "solidBlockSize": 268435456, "encryptNames": true}, "overwrite": false}
  *   create reply: {"ok": {"outputPath": "/tmp/a.7z", "format": "seven_z", "filesProcessed": 1, "bytesProcessed": 5, "elapsedMs": 12, "averageSpeedMbS": 0.4, "volumeCount": 1, "skipped": []}}

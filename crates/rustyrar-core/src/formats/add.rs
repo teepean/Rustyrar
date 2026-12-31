@@ -10,7 +10,7 @@ use icu_normalizer::DecomposingNormalizerBorrowed;
 
 use crate::RustyRarError;
 use crate::download_mark;
-use crate::formats::{InputItem, Inputs, collect_input_items, report};
+use crate::formats::{InputItem, Inputs, find_items, report};
 use crate::progress::ProgressTracker;
 use crate::security::normalize_archive_entry_path;
 use crate::volume::{ArchiveSink, Unchanged};
@@ -25,7 +25,7 @@ pub(super) fn new_items<'a>(
     inputs: &[PathBuf],
     old: impl Iterator<Item = (&'a str, bool)>,
 ) -> Result<Inputs, RustyRarError> {
-    let mut found = collect_input_items(inputs, path, false)?;
+    let mut found = find_items(inputs, path, false)?;
     let archive = fs::canonicalize(path)?;
     for item in &found.items {
         // One that is in a folder is left out by the search.

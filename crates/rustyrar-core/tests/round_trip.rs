@@ -55,7 +55,16 @@ impl Fixture {
             ..Default::default()
         };
         let summary = create_archive(&opts, &ProgressTracker::noop("t"), &CancelToken::new())?;
-        assert!(summary.skipped.is_empty(), "{:?}", summary.skipped);
+        // A note for each link without its target.
+        let noted: Vec<&str> = summary.skipped.iter().map(|note| note.path.as_str()).collect();
+        let expected = match input {
+            "src" if fs::symlink_metadata(self.path("src/to-nothing")).is_ok() => {
+                vec!["src/to-nothing"]
+            }
+            "src" => vec![],
+            link => vec![link.trim_start_matches("src/")],
+        };
+        assert_eq!(noted, expected, "{:?}", summary.skipped);
         Ok(output)
     }
 
@@ -138,6 +147,55 @@ fn a_folder_comes_back_with_its_links() {
             let archive = fx.pack(format, &format!("src/{name}")).unwrap();
             let found = fx.extract(&archive, name);
             assert_eq!(found, expected(&[(name, target)]), "{format:?}");
+        }
+    }
+}
+
+/// The creation tells already what will be missing after the extraction, and the reason is the right one.
+#[test]
+fn links_that_do_not_come_back_have_a_note() {
+    for format in FORMATS {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir(&src).unwrap();
+        for (name, target) in [("abs", "/etc/hosts"), ("circle", "circle"), ("up", "../../../x")] {
+            symlink(target, src.join(name)).unwrap();
+        }
+        let (tracker, cancel) = (ProgressTracker::noop("t"), CancelToken::new());
+        let archive = tmp.path().join("a.zip");
+        let opts = CreateOptions {
+            inputs: vec![src],
+            output_path: archive.clone(),
+            format,
+            ..Default::default()
+        };
+        let texts = |summary: OperationSummary| -> Vec<String> {
+            let mut texts: Vec<_> =
+                summary.skipped.into_iter().map(|n| format!("{}: {}", n.path, n.reason)).collect();
+            texts.sort();
+            texts
+        };
+        let created = texts(create_archive(&opts, &tracker, &cancel).unwrap());
+        let opts = ExtractOptions {
+            archive_path: archive,
+            target: ExtractTarget::Custom(tmp.path().join("out")),
+            password: None,
+            selected_entries: Vec::new(),
+            overwrite: false,
+            name_encoding: Default::default(),
+        };
+        let extracted = texts(extract_archive(&opts, 2, &tracker, &cancel).unwrap());
+        for (found, circle, outside) in [
+            (&created, "leads in a circle", "is outside the archive"),
+            (&extracted, "leads in a circle", "leads outside the destination"),
+        ] {
+            assert_eq!(found.len(), 3, "{format:?}: {found:?}");
+            for (text, (name, reason)) in
+                found.iter().zip([("abs", outside), ("circle", circle), ("up", outside)])
+            {
+                let is_right = text.starts_with(&format!("src/{name}: ")) && text.contains(reason);
+                assert!(is_right, "{format:?}: {text}");
+            }
         }
     }
 }

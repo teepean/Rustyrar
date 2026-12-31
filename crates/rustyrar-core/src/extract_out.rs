@@ -27,6 +27,7 @@ use tempfile::{NamedTempFile, TempPath};
 
 use crate::RustyRarError;
 use crate::download_mark::{DownloadMark, LOST};
+use crate::formats::link_notes::MAX_LINKS;
 use crate::model::{
     ArchiveFormat, ConflictChoice, ExtractedEntry, LeftFile, OperationSummary, SkippedEntry,
 };
@@ -690,10 +691,16 @@ impl<'a> Extractor<'a> {
         let Some(slot) = self.reserve(&mut state, raw, name, true)? else {
             return Ok(());
         };
-        if !hard && (target.is_empty() || !self.stays_inside(parent_of(&slot.path), target)) {
-            let reason = format!("link to '{target}' leads outside the destination");
-            state.skip_at(&slot.name, slot.seq, reason);
-            return Ok(());
+        if !hard {
+            let end = match target {
+                "" => End::Outside,
+                _ => self.follow(parent_of(&slot.path), target),
+            };
+            if end != End::Inside {
+                let reason = format!("link to '{target}' {}", end.text());
+                state.skip_at(&slot.name, slot.seq, reason);
+                return Ok(());
+            }
         }
         state.links.push(Link {
             slot,
@@ -1230,14 +1237,18 @@ impl<'a> Extractor<'a> {
         // depend on one that is removed. But removing a link can bring back what it had replaced,
         // an earlier link among them, so check again until nothing is removed.
         loop {
-            let (escaping, safe): (Vec<_>, Vec<_>) = created
-                .into_iter()
-                .partition(|(link, landed)| self.leads_out(link, landed));
+            let (mut escaping, mut safe) = (Vec::new(), Vec::new());
+            for (link, landed) in created {
+                match self.end_of(link, &landed) {
+                    End::Inside => safe.push((link, landed)),
+                    end => escaping.push((link, landed, end)),
+                }
+            }
             created = safe;
             if escaping.is_empty() {
                 break;
             }
-            for (link, landed) in escaping.into_iter().rev() {
+            for (link, landed, end) in escaping.into_iter().rev() {
                 // The last one, since several links can have had this path.
                 match state.set_aside.iter().rposition(|s| s.path == landed.path) {
                     Some(i) => {
@@ -1251,7 +1262,7 @@ impl<'a> Extractor<'a> {
                     }
                     None => fs::remove_file(&landed.path)?,
                 }
-                let reason = format!("link to '{}' leads outside the destination", link.target);
+                let reason = format!("link to '{}' {}", link.target, end.text());
                 state.skip_at(&link.slot.name, link.slot.seq, reason);
             }
         }
@@ -1259,16 +1270,16 @@ impl<'a> Extractor<'a> {
         Ok(())
     }
 
-    /// Whether a created link leads outside. False for one that a later link has replaced. Where
-    /// the identity is a path, only the target tells those two apart.
-    fn leads_out(&self, link: &Link, landed: &NewFile) -> bool {
+    /// Where a created link leads. `Inside` for one that a later link has replaced. Where the
+    /// identity is a path, only the target tells those two apart.
+    fn end_of(&self, link: &Link, landed: &NewFile) -> End {
         if !id_of(&landed.path).is_ok_and(|id| id == landed.identity.id) {
-            return false;
+            return End::Inside;
         }
-        fs::read_link(&landed.path).map_or(true, |target| {
+        fs::read_link(&landed.path).map_or(End::Outside, |target| {
             // An inode identity has settled that this is the same link.
             let is_same = cfg!(all(unix, not(path_ids))) || target == Path::new(&link.target);
-            is_same && !self.stays_inside(parent_of(&landed.path), target)
+            if is_same { self.follow(parent_of(&landed.path), target) } else { End::Inside }
         })
     }
 
@@ -1334,11 +1345,8 @@ impl<'a> Extractor<'a> {
     }
 
     /// Follow a link in `folder` step by step, as the system would. Unlike `fs::canonicalize`
-    /// this also works when the end does not exist yet. False if any step leaves the destination.
-    fn stays_inside(&self, folder: &Path, target: impl AsRef<Path>) -> bool {
-        // More links than any system follows.
-        const MAX_LINKS: usize = 40;
-
+    /// this also works when the end does not exist yet. Every step has to stay in the destination.
+    fn follow(&self, folder: &Path, target: impl AsRef<Path>) -> End {
         /// The parts of a relative path, last one first.
         fn steps(path: &Path) -> Option<Vec<PathBuf>> {
             path.components()
@@ -1351,10 +1359,10 @@ impl<'a> Extractor<'a> {
         }
 
         let Ok(mut at) = fs::canonicalize(folder) else {
-            return false;
+            return End::Outside;
         };
         let Some(mut todo) = steps(target.as_ref()) else {
-            return false;
+            return End::Outside;
         };
         let mut links = 0;
         while let Some(step) = todo.pop() {
@@ -1364,18 +1372,39 @@ impl<'a> Extractor<'a> {
                 at.push(step);
                 if let Ok(next) = fs::read_link(&at) {
                     links += 1;
-                    let Some(next) = steps(&next).filter(|_| links <= MAX_LINKS) else {
-                        return false;
+                    if links > MAX_LINKS {
+                        return End::Circle;
+                    }
+                    let Some(next) = steps(&next) else {
+                        return End::Outside;
                     };
                     at.pop();
                     todo.extend(next);
                 }
             }
             if !at.starts_with(&self.root) {
-                return false;
+                return End::Outside;
             }
         }
-        true
+        End::Inside
+    }
+}
+
+/// Where a symbolic link leads. Only one that stays inside the destination is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Inside,
+    Outside,
+    Circle,
+}
+
+impl End {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Inside => "stays inside the destination",
+            Self::Outside => "leads outside the destination",
+            Self::Circle => "leads in a circle",
+        }
     }
 }
 
@@ -2089,6 +2118,6 @@ mod tests {
         };
         let landed = NewFile::read(&path).unwrap();
         // A path identity cannot tell this from a later link, which is checked on its own.
-        assert_eq!(ex.leads_out(&link, &landed), cfg!(not(path_ids)));
+        assert_eq!(ex.end_of(&link, &landed) == End::Outside, cfg!(not(path_ids)));
     }
 }

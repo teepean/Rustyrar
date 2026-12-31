@@ -5,6 +5,7 @@ mod cab_table;
 mod iso_table;
 #[cfg(target_os = "macos")]
 pub mod libarchive_fmt;
+pub(crate) mod link_notes;
 mod rar_end;
 pub mod rar_fmt;
 pub mod sevenz_fmt;
@@ -313,7 +314,8 @@ fn archive_name(relative: &Path) -> (String, bool) {
 
 #[cfg(not(unix))]
 fn archive_name(relative: &Path) -> (String, bool) {
-    (relative.to_string_lossy().replace('\\', "/"), false)
+    let is_unicode = relative.file_name().is_none_or(|name| name.to_str().is_some());
+    (relative.to_string_lossy().replace('\\', "/"), !is_unicode)
 }
 
 /// Whether two paths name the same file. A link at the end is not followed.
@@ -392,7 +394,21 @@ impl Collector {
 ///
 /// An older archive at `output_path`, or its volumes with `split`, is skipped when it is inside one
 /// of the input folders, so it is not packed into the archive that replaces it.
+///
+/// A link that leads to nothing in the new archive is in it, but gets a note.
 pub fn collect_input_items(
+    inputs: &[PathBuf],
+    output_path: &Path,
+    split: bool,
+) -> Result<Inputs, RustyRarError> {
+    let mut found = find_items(inputs, output_path, split)?;
+    link_notes::report_links(&found.items, &mut found.skipped);
+    Ok(found)
+}
+
+/// Like `collect_input_items`, but without notes about links: they can lead to what an archive has
+/// already.
+fn find_items(
     inputs: &[PathBuf],
     output_path: &Path,
     split: bool,
@@ -453,6 +469,11 @@ pub fn collect_input_items(
                 .path()
                 .strip_prefix(base_parent)
                 .unwrap_or(entry.path());
+            // Where links are followed, the input itself can be one.
+            if entry.depth() == 0 {
+                found.add(entry.path(), relative, &meta)?;
+                continue;
+            }
             let meta = entry.metadata().map_err(|e| RustyRarError::Io(e.into()))?;
             found.add(entry.path(), relative, &meta)?;
         }
