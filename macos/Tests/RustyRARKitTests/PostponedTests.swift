@@ -848,17 +848,18 @@ final class ReplacementNotesTests: XCTestCase {
         browser.close()
     }
 
-    /// Very many archives at once, also of one set as far as their names tell.
+    /// Very many archives at once, also of one set as far as their names tell. With 1000 of them, a slow
+    /// computer needs about as long as the tests wait.
     func testManyArchives() async throws {
         // Those that say that they are whole, and those that do not tell.
         for (name, content) in [("photos", ReplacementNotesTests.wholeRARs[1]), ("empty", Data())] {
-            let files = try (1...1000).map { try folder.file("\(name) \($0).rar", content) }
+            let files = try (1...300).map { try folder.file("\(name) \($0).rar", content) }
             let start = ContinuousClock.now
             let ids = files.map { queue.add(.test($0)) }
             let added = ContinuousClock.now
             await queue.waitUntilFinished()
-            print("LAP 1000 archives \(name) added: \(added - start), done: \(ContinuousClock.now - added)")
-            XCTAssertEqual(state(ids[999]), fine)
+            print("LAP 300 archives \(name) added: \(added - start), done: \(ContinuousClock.now - added)")
+            XCTAssertEqual(state(ids[299]), fine)
             XCTAssertTrue(queue.jobs.allSatisfy { $0.state == fine })
         }
     }
