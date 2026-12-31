@@ -101,6 +101,13 @@ impl Sources {
             Err(note) => return vec![note],
         };
         let mut notes = Vec::new();
+        // A program for RAR can put one of them in the place of the other.
+        if sum.format == ArchiveFormat::Rar {
+            let mut names = HashSet::new();
+            let name = |path: &Path| path.file_name().map(|name| name.to_string_lossy().to_lowercase());
+            let twice = self.inputs.iter().filter(|path| !names.insert(name(path)));
+            notes.extend(twice.map(|path| note(path, "has the same name as another one, and may not be in the archive")));
+        }
         for (path, entry) in &self.entries {
             match now.get(path) {
                 None => notes.push(note(path, "is missing since the archive was made")),
@@ -451,6 +458,19 @@ mod tests {
             assert!(fx.record(&[input], output, false).is_err(), "{input} {output}");
         }
         assert!(fx.record(&["to-src"], "outside/a.zip", false).is_ok());
+    }
+
+    /// The engine makes an error of that, but another program may keep only one of them.
+    #[test]
+    fn two_sources_with_one_name_stay_after_a_rar() {
+        let fx = Fixture::new(&["src/a.txt", "one/b.txt", "two/B.txt"]);
+        let (_, mut sum) = fx.pack(|| {});
+        sum.format = ArchiveFormat::Rar;
+        let sources = fx.record(&["one/b.txt", "two/B.txt"], "a.rar", false).unwrap();
+        let found = reasons(&sources, &sum);
+        assert!(found.len() == 1 && found[0].contains("B.txt: has the same name"), "{found:?}");
+        let sources = fx.record(&["one", "two"], "a.rar", false).unwrap();
+        assert_eq!(reasons(&sources, &sum), [""; 0]);
     }
 
     /// Most disks of a Mac take these for the same name.
