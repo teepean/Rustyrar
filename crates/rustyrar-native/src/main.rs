@@ -2,6 +2,7 @@
 
 #[cfg(windows)]
 mod context_menu;
+mod delete_source;
 #[cfg(windows)]
 mod drag_out;
 mod dialogs;
@@ -23,6 +24,7 @@ use rustyrar_core::{
     ArchiveListing, CancelToken, CompressionLevel, CreateOptions, ExtractOptions, ExtractTarget, NameEncoding,
     OperationSummary, PreviewContent, ProgressTracker, RustyRarError, TestSummary, SkippedEntry,
 };
+use delete_source::Sources;
 use i18n::Language;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -527,6 +529,7 @@ fn merge_split_paths(raw: Vec<PathBuf>) -> Vec<PathBuf> {
 /// Result of "compress and delete" when the job was cancelled at the end.
 const SOURCE_KEPT: &str = "Archive created. The original files were not deleted.";
 const DELETE_FAILED: &str = "Archive created, but the source was not deleted";
+const DELETE_STOPPED: &str = "Archive created, but only a part of the original files was deleted";
 /// Start of an extraction error that names files that are not where they were.
 const LEFT_FILES: &str = "Some files were left behind";
 
@@ -554,6 +557,7 @@ fn stays_visible(message: &str, lang: Language) -> bool {
     let kept = message.strip_prefix(&i18n::tr_ui(lang, SOURCE_KEPT));
     kept.is_some_and(|notes| !notes.is_empty())
         || message.starts_with(i18n::tr(lang, DELETE_FAILED))
+        || message.starts_with(DELETE_STOPPED)
         || message.starts_with(LEFT_FILES)
 }
 
@@ -1911,7 +1915,6 @@ impl RustyRarApp {
         delete_source: bool,
         test_after: bool,
     ) {
-        let to_delete = delete_source.then(|| inputs.clone());
         self.cancel = CancelToken::new();
         self.quick_close_at = None;
         let cancel = self.cancel.clone();
@@ -1940,7 +1943,17 @@ impl RustyRarApp {
         }
         thread::spawn(move || {
             let password_for_test = password.clone();
-            let res = if format == ArchiveFormat::Rar {
+            let is_split = volume_size.is_some();
+            let to_delete = delete_source
+                .then(|| Sources::record(&inputs, &output_path, format, is_split, &cancel))
+                .transpose();
+            let (to_delete, refused) = match to_delete {
+                Ok(sources) => (sources, None),
+                Err(message) => (None, Some(message)),
+            };
+            let res = if let Some(message) = refused {
+                Err(message)
+            } else if format == ArchiveFormat::Rar {
                 match rar_exe {
                     Some(exe) if exe.is_file() => Self::create_rar_external(
                         lang,
@@ -1989,8 +2002,8 @@ impl RustyRarApp {
             };
             // The source goes away only after the archive is complete, and has all of it.
             let res = match (res, to_delete) {
-                (Ok(sum), Some(paths)) => {
-                    Self::delete_sources(&paths, &sum.skipped, &cancel, lang).map(|()| sum)
+                (Ok(sum), Some(sources)) => {
+                    Self::delete_sources(&sources, &sum, &cancel, lang).map(|()| sum)
                 }
                 (other, _) => other,
             };
@@ -2028,29 +2041,22 @@ impl RustyRarApp {
     /// A job that is cancelled by then keeps them all, and so does one with notes: then something
     /// is not in the archive, or not as it is on the disk.
     fn delete_sources(
-        inputs: &[PathBuf],
-        skipped: &[SkippedEntry],
+        sources: &Sources,
+        sum: &OperationSummary,
         cancel: &CancelToken,
         lang: Language,
     ) -> Result<(), String> {
-        if let Some(message) = source_kept(skipped, cancel, lang) {
+        let mut notes = sum.skipped.clone();
+        if !cancel.is_cancelled() {
+            notes.extend(sources.reasons_to_keep(sum, cancel));
+        }
+        if let Some(message) = source_kept(&notes, cancel, lang) {
             return Err(message);
         }
-        for p in inputs {
-            let res = if p.is_dir() {
-                std::fs::remove_dir_all(p)
-            } else {
-                std::fs::remove_file(p)
-            };
-            if let Err(e) = res {
-                return Err(format!(
-                    "{}: {}: {e}",
-                    i18n::tr(lang, DELETE_FAILED),
-                    p.display()
-                ));
-            }
-        }
-        Ok(())
+        sources.delete().map_err(|stopped| {
+            let start = if stopped.deleted_some { DELETE_STOPPED } else { i18n::tr(lang, DELETE_FAILED) };
+            format!("{start}: {}", stopped.reason)
+        })
     }
 
     /// Saves a copy of the open ZIP archive with UTF-8 names, then opens the copy.
@@ -2388,8 +2394,7 @@ impl RustyRarApp {
             LaunchMode::Normal(_) | LaunchMode::AddToArchive { .. } => return,
         };
         // Rar.exe writes .rar archives on its own and cannot be paused from here. A job that deletes
-        // the source cannot be paused either: a file changed during the pause would be deleted
-        // without its changes being in the archive.
+        // the source cannot be paused either: a file changed during the pause would keep all of it.
         let can_pause = !matches!(&self.mode, LaunchMode::QuickCreate { output, delete_source, .. }
             if *delete_source
                 || rustyrar_core::detect_by_extension(output).is_ok_and(|f| f == ArchiveFormat::Rar));
@@ -5306,6 +5311,8 @@ mod dir_view_tests {
         for lang in [Language::En, Language::ZhHant] {
             let failed = format!("{}: x", i18n::tr(lang, DELETE_FAILED));
             assert_eq!(after_cancel(failed.clone(), lang), failed);
+            let stopped = format!("{DELETE_STOPPED}: x");
+            assert_eq!(after_cancel(stopped.clone(), lang), stopped);
         }
     }
 
@@ -5337,11 +5344,11 @@ mod dir_view_tests {
 
     #[test]
     fn cancelled_job_keeps_the_source() {
-        let file = std::env::temp_dir().join(format!("rustyrar-keep-{}.txt", std::process::id()));
-        std::fs::write(&file, "data").unwrap();
+        let (_tmp, sources, sum) = finished_job(Vec::new());
         let delete = |cancel: &CancelToken| {
-            RustyRarApp::delete_sources(std::slice::from_ref(&file), &[], cancel, Language::En)
+            RustyRarApp::delete_sources(&sources, &sum, cancel, Language::En)
         };
+        let file = sum.output_path.with_file_name("a.txt");
 
         let cancel = CancelToken::new();
         cancel.cancel();
@@ -5350,26 +5357,25 @@ mod dir_view_tests {
 
         assert_eq!(delete(&CancelToken::new()), Ok(()));
         assert!(!file.exists());
-        // It is gone now, so the real error is reported.
-        assert!(delete(&CancelToken::new()).unwrap_err().starts_with(DELETE_FAILED));
+        assert!(sum.output_path.exists());
+        // It is gone now, so there is something to tell.
+        assert!(delete(&CancelToken::new()).unwrap_err().starts_with(SOURCE_KEPT));
     }
 
     /// Something that is not in the archive, or not as it is on the disk, must not be lost.
     #[test]
     fn a_job_with_notes_keeps_the_source() {
-        let file = std::env::temp_dir().join(format!("rustyrar-notes-{}.txt", std::process::id()));
-        std::fs::write(&file, "data").unwrap();
         let note = |path: &str| SkippedEntry {
             path: path.to_owned(),
             reason: "not a regular file".to_owned(),
         };
-        let notes = [note("pipe"), note("socket")];
+        let (_tmp, sources, sum) = finished_job(vec![note("pipe"), note("socket")]);
+        let file = sum.output_path.with_file_name("a.txt");
         let cancelled = CancelToken::new();
         cancelled.cancel();
         for cancel in [CancelToken::new(), cancelled] {
             for lang in [Language::En, Language::ZhHant] {
-                let inputs = std::slice::from_ref(&file);
-                let error = RustyRarApp::delete_sources(inputs, &notes, &cancel, lang).unwrap_err();
+                let error = RustyRarApp::delete_sources(&sources, &sum, &cancel, lang).unwrap_err();
                 assert_eq!(
                     error,
                     format!("{} pipe: not a regular file (+1)", i18n::tr_ui(lang, SOURCE_KEPT))
@@ -5380,7 +5386,24 @@ mod dir_view_tests {
             }
         }
         assert_eq!(source_kept(&[], &CancelToken::new(), Language::En), None);
-        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// A job that has made "a.zip" from "a.txt" in a temporary folder, with these notes.
+    fn finished_job(skipped: Vec<SkippedEntry>) -> (tempfile::TempDir, Sources, OperationSummary) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (file, output_path) = (tmp.path().join("a.txt"), tmp.path().join("a.zip"));
+        std::fs::write(&file, "data").unwrap();
+        let opts = CreateOptions {
+            inputs: vec![file],
+            output_path,
+            ..Default::default()
+        };
+        let cancel = CancelToken::new();
+        let sources =
+            Sources::record(&opts.inputs, &opts.output_path, opts.format, false, &cancel).unwrap();
+        let mut sum = create_archive(&opts, &ProgressTracker::noop("t"), &cancel).unwrap();
+        sum.skipped = skipped;
+        (tmp, sources, sum)
     }
 }
 
